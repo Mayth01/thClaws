@@ -215,7 +215,7 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
 
   return (
     <div
-      className="w-48 border-r overflow-y-auto shrink-0 text-xs select-none"
+      className="w-48 lg:w-60 border-r overflow-y-auto shrink-0 text-xs select-none"
       style={{
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",

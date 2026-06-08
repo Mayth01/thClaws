@@ -206,7 +206,15 @@ export function ChatView({ active, modalOpen }: Props) {
 
   const copyMessage = useCallback((msg: ChatMessage, index: number) => {
     if (!msg.content) return;
-    send({ type: "clipboard_write", text: msg.content });
+    // Browser (--serve) mode: use native clipboard API. Desktop (wry)
+    // mode: IPC to backend because navigator.clipboard is blocked.
+    if (typeof window !== "undefined" && !window.ipc && navigator.clipboard) {
+      navigator.clipboard.writeText(msg.content).catch((err) =>
+        console.warn("[clipboard] writeText failed:", err),
+      );
+    } else {
+      send({ type: "clipboard_write", text: msg.content });
+    }
     setCopiedMessageIndex(index);
     if (copiedTimerRef.current !== null) {
       window.clearTimeout(copiedTimerRef.current);
@@ -1172,8 +1180,13 @@ export function ChatView({ active, modalOpen }: Props) {
                   // unchecked but are rendered as text. Don't add HTML
                   // pass-through plugins or dangerouslySetInnerHTML
                   // here without rethinking that threat model.
-                  <div className="markdown-body">
-                    <ReactMarkdown
+                  //
+                  // Defensive: skip rendering if both content and
+                  // thinking are empty (streaming glitch / backend
+                  // edge case — prevents blank bubbles).
+                  msg.content || msg.thinking ? (
+                    <div className="markdown-body">
+                      <ReactMarkdown
                       remarkPlugins={[remarkGfm]}
                       rehypePlugins={[rehypeHighlight]}
                       components={{
@@ -1214,6 +1227,7 @@ export function ChatView({ active, modalOpen }: Props) {
                       {stripThinkBlocks(msg.content)}
                     </ReactMarkdown>
                   </div>
+                  ) : null
                 ) : isError ? (
                   <span>
                     <span aria-hidden="true" style={{ marginRight: 6 }}>
