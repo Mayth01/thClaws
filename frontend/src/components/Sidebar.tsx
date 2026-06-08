@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Plus } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
 import { ModelPickerDropdown } from "./ModelPickerDropdown";
 import { KmsCreateModal, type KmsCreateMode } from "./KmsCreateModal";
@@ -71,9 +71,11 @@ function platformConfirm(opts: {
 /// state and renders `KmsBrowserSidebar` accordingly.
 interface SidebarProps {
   onBrowseKms?: (name: string) => void;
+  onClose?: () => void;
+  isDrawer?: boolean;
 }
 
-export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
+export function Sidebar({ onBrowseKms, onClose, isDrawer }: SidebarProps = {}) {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string>("");
   const [activeProvider, setActiveProvider] = useState("anthropic");
@@ -215,12 +217,25 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
 
   return (
     <div
-      className="w-48 lg:w-60 border-r overflow-y-auto shrink-0 text-xs select-none"
+      className="w-64 border-r overflow-y-auto shrink-0 text-xs select-none"
       style={{
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",
       }}
     >
+      {/* Mobile close button */}
+      {isDrawer && onClose && (
+        <div className="flex justify-end px-2 pt-2">
+          <button
+            onClick={onClose}
+            className="p-1 rounded hover:bg-white/10 transition-colors"
+            title="Close sidebar"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
       {/* Provider */}
       <Section title="Provider">
         <div className="px-2 py-1 relative">

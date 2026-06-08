@@ -369,3 +369,27 @@ html, body, #root {
 .running-chip .running-chip-dot {
   animation: running-chip-pulse 1.6s ease-in-out infinite;
 }
+
+/* ── Mobile responsive (< 768px) ───────────────────────────────────── */
+@media (max-width: 767px) {
+  /* Status bar path — tighter truncation */
+  .status-bar-path {
+    max-width: 120px;
+  }
+
+  /* Modals — full width on small screens */
+  .rounded-lg.shadow-2xl {
+    margin: 0.5rem;
+    max-width: calc(100vw - 1rem) !important;
+  }
+
+  /* Chat input area — prevent iOS zoom on focus (font < 16px triggers it) */
+  textarea, input[type="text"] {
+    font-size: 16px !important;
+  }
+
+  /* Prevent horizontal overflow on the root */
+  body, #root {
+    overflow-x: hidden;
+  }
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Terminal, MessageSquare, FolderTree, Users, FolderOpen, Folder, Settings, Sparkles, Layout, Maximize2 } from "lucide-react";
+import { Terminal, MessageSquare, FolderTree, Users, FolderOpen, Folder, Settings, Sparkles, Layout, Maximize2, Menu } from "lucide-react";
+import { useIsMobile } from "./hooks/useIsMobile";
 import { TerminalView } from "./components/TerminalView";
 import { ChatView } from "./components/ChatView";
 import { FilesView } from "./components/FilesView";
@@ -490,6 +491,9 @@ export default function App() {
     };
   }, []);
 
+  const isMobile = useIsMobile();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
   const [started, setStarted] = useState(false);
   const [currentCwd, setCurrentCwd] = useState("");
   // Default tab is terminal; backend overrides via `initial_tab` on
@@ -681,6 +685,17 @@ export default function App() {
           borderColor: "var(--border)",
         }}
       >
+        {/* Hamburger — mobile only */}
+        {isMobile && (
+          <button
+            onClick={() => setSidebarOpen((v) => !v)}
+            className="flex items-center justify-center px-3 py-2"
+            title="Toggle sidebar"
+            style={{ color: "var(--text-secondary)", flexShrink: 0 }}
+          >
+            <Menu size={16} />
+          </button>
+        )}
         {TABS.map((tab) => (
           <button
             key={tab.id}
@@ -694,7 +709,7 @@ export default function App() {
               setBrowsingKms(null);
               setGraphKms(null);
             }}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium transition-colors"
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors"
             style={{
               color:
                 effectiveTab === tab.id
@@ -709,7 +724,7 @@ export default function App() {
             }}
           >
             {tab.icon}
-            {tab.label}
+            {!isMobile && tab.label}
           </button>
         ))}
         <div className="flex-1" />
@@ -730,8 +745,38 @@ export default function App() {
       )}
 
       {/* Main content */}
-      <div className="flex flex-1 min-h-0">
-        {!fullscreen && <Sidebar onBrowseKms={(name) => setBrowsingKms(name)} />}
+      <div className="flex flex-1 min-h-0 relative">
+        {/* Sidebar — inline on desktop, slide-in drawer on mobile */}
+        {!fullscreen && (
+          <>
+            {isMobile ? (
+              <>
+                {/* Backdrop */}
+                {sidebarOpen && (
+                  <div
+                    className="fixed inset-0 z-20 bg-black/50"
+                    onClick={() => setSidebarOpen(false)}
+                  />
+                )}
+                {/* Drawer */}
+                <div
+                  className="fixed inset-y-0 left-0 z-30 transition-transform duration-200"
+                  style={{
+                    transform: sidebarOpen ? "translateX(0)" : "translateX(-100%)",
+                  }}
+                >
+                  <Sidebar
+                    onBrowseKms={(name) => { setBrowsingKms(name); setSidebarOpen(false); }}
+                    onClose={() => setSidebarOpen(false)}
+                    isDrawer
+                  />
+                </div>
+              </>
+            ) : (
+              <Sidebar onBrowseKms={(name) => setBrowsingKms(name)} />
+            )}
+          </>
+        )}
         <div className="flex-1 min-w-0 relative">
           {/* Keep every tab panel mounted AND full-sized via absolute+inset-0.
               Inactive panels get `invisible` + `pointer-events-none` so they
@@ -780,66 +825,38 @@ export default function App() {
             />
           )}
         </div>
-        {/* Goal-state sidebar (M6.29 Phase A). Compact 240px column
-            mounted to the LEFT of the plan sidebar. Renders nothing
-            when no /goal is active. Independent from plan-state — a
-            session can carry both, one, or neither. */}
-        <GoalSidebar />
-        {/* Todo-list sidebar. Mirrors PlanSidebar's right-edge layout
-            but displays the `TodoWrite` scratchpad — display-only, no
-            action buttons. Hidden until the first `chat_todo_update`
-            envelope lands; the worker hydrates from
-            `.thclaws/todos.md` at boot so reopening a project shows
-            the prior list immediately. */}
-        <TodoSidebar />
-        {/* Plan-mode sidebar (M1). Renders nothing when no plan is
-            active — plan_state's broadcaster fires `chat_plan_update`
-            with `null` to clear it on `/new` / `/load` of a plan-less
-            session. Mounted on the right by design (Cowork pattern). */}
-        <PlanSidebar />
-        {/* Research sidebar (M6.39.5). Mirrors PlanSidebar's
-            right-edge layout but shows /research pipeline progression
-            verbosely — current phase, iteration progress, score
-            history, phase log, accumulated source count. Renders
-            nothing until at least one research job has been observed
-            via `research_update`. */}
-        <ResearchSidebar />
-        {/* Background-agents sidebar. Subscribes to
-            `chat_side_channel_*` envelopes and shows currently-running
-            side-channel agents (/dream, /translator, etc.) with live
-            elapsed time. The inline chat bubble can scroll out of
-            view during long runs; this sidebar is the persistent
-            "is it still running?" answer. Renders nothing until at
-            least one agent has been spawned in this session. */}
-        <BackgroundAgentsSidebar />
-        {/* KMS browser sidebar (M6.39.9). Activated by clicking a
-            KMS row's title in the left sidebar. Lists pages +
-            sources; click an entry to open the viewer overlay. */}
-        {browsingKms && (
-          <KmsBrowserSidebar
-            kmsName={browsingKms}
-            selected={viewerTarget}
-            onClose={() => {
-              // M6.39.12: closing the browser sidebar also closes the
-              // viewer pane underneath. The user's focus has moved
-              // away from this KMS — the viewer would just be
-              // orphaned content with no visible browser to re-open
-              // it from.
-              setBrowsingKms(null);
-              setViewerTarget(null);
-              setGraphKms(null);
-            }}
-            onOpenFile={(target) => {
-              setGraphKms(null);
-              setViewerTarget(target);
-            }}
-            onOpenGraph={(name) => {
-              setViewerTarget(null);
-              setGraphKms((cur) => (cur === name ? null : name));
-            }}
-            graphActive={graphKms === browsingKms}
-          />
-        )}
+        {/* Right sidebars — inline on desktop, overlay on mobile */}
+        <div
+          className={isMobile ? "fixed inset-0 z-20 pointer-events-none" : "contents"}
+        >
+          <div className={isMobile ? "absolute inset-y-0 right-0 flex pointer-events-auto" : "contents"}>
+            <GoalSidebar />
+            <TodoSidebar />
+            <PlanSidebar />
+            <ResearchSidebar />
+            <BackgroundAgentsSidebar />
+            {browsingKms && (
+              <KmsBrowserSidebar
+                kmsName={browsingKms}
+                selected={viewerTarget}
+                onClose={() => {
+                  setBrowsingKms(null);
+                  setViewerTarget(null);
+                  setGraphKms(null);
+                }}
+                onOpenFile={(target) => {
+                  setGraphKms(null);
+                  setViewerTarget(target);
+                }}
+                onOpenGraph={(name) => {
+                  setViewerTarget(null);
+                  setGraphKms((cur) => (cur === name ? null : name));
+                }}
+                graphActive={graphKms === browsingKms}
+              />
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Status bar — hidden in full-screen UI mode */}
