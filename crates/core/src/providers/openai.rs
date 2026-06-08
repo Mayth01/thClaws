@@ -206,6 +206,9 @@ impl OpenAIProvider {
                     msg["content"] = json!(content_text);
                 } else if has_tools {
                     msg["content"] = Value::Null;
+                } else {
+                    // has_reasoning only: provider requires a content field
+                    msg["content"] = json!("");
                 }
                 if has_tools {
                     msg["tool_calls"] = json!(tool_calls);
@@ -1640,5 +1643,39 @@ mod tests {
             assistant_plain.get("reasoning_content").is_none(),
             "non-thinking model must not see reasoning_content; got {assistant_plain:?}"
         );
+    }
+
+    /// THC-BUG-7: thinking model produces a reasoning block but no visible
+    /// text and no tool calls. Provider rejects with HTTP 400 when content
+    /// field is absent. Fix: emit content="" as fallback.
+    #[test]
+    fn messages_to_openai_reasoning_only_emits_empty_content() {
+        let history = vec![
+            Message::user("think silently"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Thinking {
+                    content: "internal monologue".into(),
+                    signature: None,
+                }],
+            },
+            Message::user("ok next"),
+        ];
+        let req = StreamRequest {
+            model: "deepseek/deepseek-v4-flash".into(),
+            system: None,
+            messages: history,
+            tools: vec![],
+            max_tokens: 100,
+            thinking_budget: None,
+            stream_chunk_timeout_override: None,
+        };
+        let msgs = OpenAIProvider::messages_to_openai(&req);
+        let assistant = msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(
+            assistant["content"], "",
+            "reasoning-only assistant message must have content=\"\" not missing"
+        );
+        assert_eq!(assistant["reasoning_content"], "internal monologue");
     }
 }
