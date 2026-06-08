@@ -62,7 +62,7 @@ url = "2"
 urlencoding = "2"
 fs2 = "0.4"
 uuid = { version = "1", features = ["v4"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 arboard = "3"
 # PDF generation backing the PdfCreate tool. Embedded Noto Sans + Noto Sans
