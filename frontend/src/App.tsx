@@ -496,10 +496,10 @@ export default function App() {
 
   const [started, setStarted] = useState(false);
   const [currentCwd, setCurrentCwd] = useState("");
-  // Default tab is terminal; backend overrides via `initial_tab` on
-  // current_cwd when `guiShell.tabDefault` is set in settings.json so
-  // the workspace lands on the GUI shell instead of terminal.
-  const [activeTab, setActiveTab] = useState<Tab>("terminal");
+  // Default tab: chat on mobile (terminal not useful on phone), terminal
+  // on desktop. Backend overrides via `initial_tab` on current_cwd when
+  // `guiShell.tabDefault` is set in settings.json.
+  const [activeTab, setActiveTab] = useState<Tab>(isMobile ? "chat" : "terminal");
   // Full-screen UI mode — hides tab strip, sidebar, status bar so the
   // GUI shell fills the viewport (the cloud equivalent of running
   // `thclaws --serve --gui-shell <id>`). Auto-enters when the backend
@@ -671,7 +671,7 @@ export default function App() {
   const renderTab = fullscreen ? "ui" : effectiveTab;
 
   return (
-    <div className="flex flex-col h-screen">
+    <div className="flex flex-col h-dvh overflow-hidden">
       <FrontendReadyBeacon />
       {fullscreen && (
         <FullscreenExitHint onExit={() => setFullscreen(false)} />
@@ -679,7 +679,7 @@ export default function App() {
       {/* Tab bar — hidden in full-screen UI mode */}
       {!fullscreen && (
       <div
-        className="flex items-center gap-0 border-b select-none shrink-0"
+        className="flex items-center gap-0 border-b select-none shrink-0 sticky top-0 z-10"
         style={{
           background: "var(--bg-secondary)",
           borderColor: "var(--border)",
@@ -709,7 +709,7 @@ export default function App() {
               setBrowsingKms(null);
               setGraphKms(null);
             }}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium transition-colors"
+            className={`flex items-center gap-1 font-medium transition-colors ${isMobile ? "flex-col px-3 py-1.5 text-[10px]" : "flex-row px-4 py-2 gap-1.5 text-xs"}`}
             style={{
               color:
                 effectiveTab === tab.id
@@ -724,7 +724,7 @@ export default function App() {
             }}
           >
             {tab.icon}
-            {!isMobile && tab.label}
+            <span>{isMobile ? tab.label.slice(0, 4) : tab.label}</span>
           </button>
         ))}
         <div className="flex-1" />
