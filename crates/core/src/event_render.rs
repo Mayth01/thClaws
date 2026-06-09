@@ -102,6 +102,9 @@ pub fn render_chat_dispatches(ev: &ViewEvent) -> Vec<String> {
         })
         .to_string()],
         ViewEvent::TurnDone => vec![serde_json::json!({"type": "chat_done"}).to_string()],
+        ViewEvent::TeamTurnStart => {
+            vec![serde_json::json!({"type": "chat_team_turn_start"}).to_string()]
+        }
         ViewEvent::BusyChanged => {
             // Snapshot busy state inline so subscribers don't need a
             // follow-up `gui_busy_query` round-trip. Time is emitted
@@ -560,6 +563,7 @@ pub fn render_terminal_ansi(state: &mut TerminalRenderState, ev: &ViewEvent) -> 
             ))
         }
         ViewEvent::TurnDone => None,
+        ViewEvent::TeamTurnStart => None,
         ViewEvent::BusyChanged => None,
         ViewEvent::HistoryReplaced(messages) => {
             let mut out = String::from("\x1b[3J\x1b[2J\x1b[H");

@@ -595,6 +595,10 @@ export function ChatView({ active, modalOpen }: Props) {
           }
           break;
         }
+        case "chat_team_turn_start":
+          // Lead is processing a teammate report batch — show Stop button.
+          setStreaming(true);
+          break;
         case "new_session_ack":
           setMessages([]);
           setStreaming(false);

@@ -282,6 +282,12 @@ pub enum ViewEvent {
         revision: u32,
     },
     TurnDone,
+    /// Fired just before `handle_team_messages` starts a new lead turn
+    /// in response to teammate reports. Tells the frontend to show the
+    /// Stop button (set streaming=true) so the user can interrupt the
+    /// lead while it processes teammate results. Pairs with `TurnDone`
+    /// which fires at the end of the same turn (or on cancel).
+    TeamTurnStart,
     /// The process-wide agent_activity busy state transitioned. The
     /// event-translator turns this into a `gui_busy_changed` IPC
     /// envelope carrying the current `busy_meta()` so the workspace
@@ -2006,8 +2012,18 @@ async fn run_worker(
                 break;
             }
             ShellInput::TeamMessages(msgs) => {
-                cancel.reset();
-                handle_team_messages(msgs, &mut state, &events_tx, &cancel).await;
+                // If the user clicked Stop (on the lead's previous turn OR
+                // between team turns), honour it: skip this batch and clear
+                // the flag so the next user-initiated turn starts clean.
+                // Without this check the unconditional cancel.reset() below
+                // would silently eat the stop request and run the turn anyway.
+                if cancel.is_cancelled() {
+                    cancel.reset();
+                } else {
+                    cancel.reset();
+                    let _ = events_tx.send(ViewEvent::TeamTurnStart);
+                    handle_team_messages(msgs, &mut state, &events_tx, &cancel).await;
+                }
             }
             ShellInput::McpReady {
                 server_name,
