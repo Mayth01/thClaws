@@ -245,6 +245,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "shell_cancel" => {
             // Worker observes ctrl-C / cancel via the cancel token.
             ctx.shared.request_cancel();
+            // If this session is the team lead, also kill all teammate
+            // subprocesses. Without this, clicking Stop only halts the
+            // lead's current turn — teammates keep running and their next
+            // mailbox report re-starts the lead, making Stop appear broken.
+            if crate::team::is_team_lead() {
+                crate::team::kill_my_teammates();
+            }
         }
 
         // GUI Shell (dev-plan/33 Tier 1) — same input/cancel plumbing as
