@@ -121,6 +121,38 @@ pub fn kill_my_teammates() {
         .status();
 }
 
+/// SIGSTOP a single teammate by name. Updates the agent's status.json to
+/// "paused" immediately so the UI reflects the change before the process's
+/// own heartbeat could catch up. No-op if team dir is unknown.
+pub fn pause_teammate(name: &str) {
+    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
+        Some(d) => d,
+        None => return,
+    };
+    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
+    let _ = std::process::Command::new("pkill")
+        .args(["-STOP", "-f", &pattern])
+        .status();
+    // Write paused status immediately — the stopped process can't update itself.
+    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
+    let _ = mb.write_status(name, "paused", None);
+}
+
+/// SIGCONT a previously paused teammate. Writes "active" to status.json so
+/// the UI updates before the process's next heartbeat.
+pub fn resume_teammate(name: &str) {
+    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
+        Some(d) => d,
+        None => return,
+    };
+    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
+    let _ = std::process::Command::new("pkill")
+        .args(["-CONT", "-f", &pattern])
+        .status();
+    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
+    let _ = mb.write_status(name, "active", None);
+}
+
 /// True when (a) a git merge is currently in progress in the repo that
 /// `path` lives in, AND (b) `path` itself currently contains conflict
 /// markers. Used by Write/Edit to grant the team lead a narrow exception

@@ -16,6 +16,7 @@ import { GoalSidebar } from "./components/GoalSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
 import { BackgroundAgentsSidebar } from "./components/BackgroundAgentsSidebar";
+import { TeamStatusSidebar } from "./components/TeamStatusSidebar";
 import {
   KmsBrowserSidebar,
   type ViewerTarget,
@@ -835,6 +836,7 @@ export default function App() {
             <PlanSidebar />
             <ResearchSidebar />
             <BackgroundAgentsSidebar />
+            <TeamStatusSidebar />
             {browsingKms && (
               <KmsBrowserSidebar
                 kmsName={browsingKms}

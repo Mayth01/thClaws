@@ -2738,6 +2738,22 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             }
         }
 
+        "team_pause" => {
+            if let Some(agent) = msg.get("agent").and_then(|v| v.as_str()) {
+                if crate::team::is_valid_agent_name(agent) {
+                    crate::team::pause_teammate(agent);
+                }
+            }
+        }
+
+        "team_resume" => {
+            if let Some(agent) = msg.get("agent").and_then(|v| v.as_str()) {
+                if crate::team::is_valid_agent_name(agent) {
+                    crate::team::resume_teammate(agent);
+                }
+            }
+        }
+
         "team_list" => {
             // Find the team dir — could be in cwd or a subdirectory.
             let team_dir = {
