@@ -182,7 +182,10 @@ impl OpenAIProvider {
             let has_tools = !tool_calls.is_empty();
             let has_inline_images = !inline_user_images.is_empty();
 
-            if has_text || has_tools || has_reasoning || has_inline_images {
+            // Build the primary message for this turn. Held as an Option
+            // so it can be deferred past the tool messages when needed
+            // (see defer_primary below).
+            let primary_msg: Option<Value> = if has_text || has_tools || has_reasoning || has_inline_images {
                 let mut msg = json!({"role": role});
                 if has_inline_images {
                     // Mixed text + image_url content array. OpenAI
@@ -219,7 +222,25 @@ impl OpenAIProvider {
                 if has_reasoning {
                     msg["reasoning_content"] = json!(reasoning_text);
                 }
-                out.push(msg);
+                Some(msg)
+            } else {
+                None
+            };
+
+            // When the agent loop drains its injection queue mid-tool
+            // (agent.rs push_injection path), injected text blocks land
+            // in the SAME user message as the tool_result blocks. If we
+            // emitted the user text before the tool messages, providers
+            // would reject with "insufficient tool messages following
+            // tool_calls" — they require tool messages to immediately
+            // follow the assistant's tool_calls with no other role
+            // interleaved. Defer the user text until after tool messages.
+            let defer_primary = role == "user" && !trailing_tool_results.is_empty();
+
+            if !defer_primary {
+                if let Some(ref msg) = primary_msg {
+                    out.push(msg.clone());
+                }
             }
 
             // Emit ALL tool messages back-to-back first. OpenAI's
@@ -281,6 +302,14 @@ impl OpenAIProvider {
                     "role": "user",
                     "content": user_content,
                 }));
+            }
+
+            // Emit the deferred user text/image message AFTER all tool
+            // messages so the wire sequence is valid for every provider.
+            if defer_primary {
+                if let Some(msg) = primary_msg {
+                    out.push(msg);
+                }
             }
         }
 
@@ -1381,6 +1410,61 @@ mod tests {
         // assistant(tool_use), tool(text) — no synthetic user.
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[1]["role"], "tool");
+    }
+
+    /// Regression for the injection-queue mixed-message bug:
+    /// When push_injection adds user text to the SAME message as tool_results
+    /// (agent.rs lines ~1696-1699), messages_to_openai used to emit the user
+    /// text message BEFORE the tool messages. DeepSeek / OpenAI reject with
+    /// "insufficient tool messages following tool_calls message" because tool
+    /// messages must immediately follow the assistant's tool_calls.
+    ///
+    /// Correct sequence: assistant(tool_calls) → tool × N → user(injected text)
+    #[test]
+    fn messages_to_openai_injected_text_with_tool_result_emits_tool_first() {
+        let req = StreamRequest {
+            model: "gpt-4o".into(),
+            system: None,
+            messages: vec![
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: "call_x".into(),
+                        name: "Bash".into(),
+                        input: json!({"cmd": "ls"}),
+                        thought_signature: None,
+                    }],
+                },
+                // Simulates push_injection: tool_result + injected text in same user message
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        ContentBlock::ToolResult {
+                            tool_use_id: "call_x".into(),
+                            content: "file1\nfile2".into(),
+                            is_error: false,
+                        },
+                        ContentBlock::Text {
+                            text: "stop and reconsider".into(),
+                        },
+                    ],
+                },
+            ],
+            tools: vec![],
+            max_tokens: 100,
+            thinking_budget: None,
+            stream_chunk_timeout_override: None,
+        };
+        let msgs = OpenAIProvider::messages_to_openai(&req);
+        // Expected: assistant(tool_calls), tool(result), user(injected text)
+        // NOT:       assistant(tool_calls), user(injected text), tool(result)
+        assert_eq!(msgs.len(), 3, "expected 3 wire messages, got {msgs:#?}");
+        assert_eq!(msgs[0]["role"], "assistant");
+        assert!(msgs[0].get("tool_calls").is_some(), "first msg must have tool_calls");
+        assert_eq!(msgs[1]["role"], "tool", "tool message must follow assistant immediately");
+        assert_eq!(msgs[1]["tool_call_id"], "call_x");
+        assert_eq!(msgs[2]["role"], "user", "injected text is last");
+        assert_eq!(msgs[2]["content"], "stop and reconsider");
     }
 
     #[test]

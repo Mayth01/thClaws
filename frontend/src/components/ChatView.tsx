@@ -294,14 +294,29 @@ export function ChatView({ active, modalOpen }: Props) {
     }, 4000);
   };
 
+  const copyTextFallback = (text: string) => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  };
+
   const copyMessage = useCallback((msg: ChatMessage, index: number) => {
     if (!msg.content) return;
-    // Browser (--serve) mode: use native clipboard API. Desktop (wry)
-    // mode: IPC to backend because navigator.clipboard is blocked.
-    if (typeof window !== "undefined" && !window.ipc && navigator.clipboard) {
-      navigator.clipboard.writeText(msg.content).catch((err) =>
-        console.warn("[clipboard] writeText failed:", err),
-      );
+    // Browser (--serve) mode: native clipboard API when available (HTTPS/localhost),
+    // textarea execCommand fallback for HTTP non-localhost (e.g. Tailscale).
+    // Desktop (wry) mode: IPC to backend.
+    if (typeof window !== "undefined" && !window.ipc) {
+      if (navigator.clipboard) {
+        navigator.clipboard
+          .writeText(msg.content)
+          .catch(() => copyTextFallback(msg.content));
+      } else {
+        copyTextFallback(msg.content);
+      }
     } else {
       send({ type: "clipboard_write", text: msg.content });
     }
