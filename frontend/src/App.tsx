@@ -16,6 +16,7 @@ import { GoalSidebar } from "./components/GoalSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
 import { BackgroundAgentsSidebar } from "./components/BackgroundAgentsSidebar";
+import { TeamStatusSidebar } from "./components/TeamStatusSidebar";
 import {
   KmsBrowserSidebar,
   type ViewerTarget,
@@ -888,51 +889,24 @@ export default function App() {
             />
           )}
         </div>
-        {/* Goal-state sidebar (M6.29 Phase A). Compact 240px column
-            mounted to the LEFT of the plan sidebar. Renders nothing
-            when no /goal is active. Independent from plan-state — a
-            session can carry both, one, or neither. */}
+        {/* Goal-state sidebar (M6.29 Phase A). */}
         <GoalSidebar />
-        {/* Todo-list sidebar. Mirrors PlanSidebar's right-edge layout
-            but displays the `TodoWrite` scratchpad — display-only, no
-            action buttons. Hidden until the first `chat_todo_update`
-            envelope lands; the worker hydrates from
-            `.thclaws/todos.md` at boot so reopening a project shows
-            the prior list immediately. */}
+        {/* Todo-list sidebar. */}
         <TodoSidebar />
-        {/* Plan-mode sidebar (M1). Renders nothing when no plan is
-            active — plan_state's broadcaster fires `chat_plan_update`
-            with `null` to clear it on `/new` / `/load` of a plan-less
-            session. Mounted on the right by design (Cowork pattern). */}
+        {/* Plan-mode sidebar (M1). */}
         <PlanSidebar />
-        {/* Research sidebar (M6.39.5). Mirrors PlanSidebar's
-            right-edge layout but shows /research pipeline progression
-            verbosely — current phase, iteration progress, score
-            history, phase log, accumulated source count. Renders
-            nothing until at least one research job has been observed
-            via `research_update`. */}
+        {/* Research sidebar (M6.39.5). */}
         <ResearchSidebar />
-        {/* Background-agents sidebar. Subscribes to
-            `chat_side_channel_*` envelopes and shows currently-running
-            side-channel agents (/dream, /translator, etc.) with live
-            elapsed time. The inline chat bubble can scroll out of
-            view during long runs; this sidebar is the persistent
-            "is it still running?" answer. Renders nothing until at
-            least one agent has been spawned in this session. */}
+        {/* Background-agents sidebar. */}
         <BackgroundAgentsSidebar />
-        {/* KMS browser sidebar (M6.39.9). Activated by clicking a
-            KMS row's title in the left sidebar. Lists pages +
-            sources; click an entry to open the viewer overlay. */}
+        {/* Team status sidebar — shows active teammates, jibi animation, pause/resume. */}
+        <TeamStatusSidebar />
+        {/* KMS browser sidebar (M6.39.9). */}
         {browsingKms && (
           <KmsBrowserSidebar
             kmsName={browsingKms}
             selected={viewerTarget}
             onClose={() => {
-              // M6.39.12: closing the browser sidebar also closes the
-              // viewer pane underneath. The user's focus has moved
-              // away from this KMS — the viewer would just be
-              // orphaned content with no visible browser to re-open
-              // it from.
               setBrowsingKms(null);
               setViewerTarget(null);
               setGraphKms(null);

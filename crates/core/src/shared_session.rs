@@ -4522,7 +4522,10 @@ async fn handle_team_messages(
     let prompt = combined.join("\n\n");
 
     let lead_mb = crate::team::Mailbox::new(crate::team::Mailbox::default_dir());
-    let _ = lead_mb.write_status("lead", "working", None);
+    // Describe which teammates are reporting so the status sidebar shows
+    // "processing reports from secretary, builder" in the lead's row.
+    let task_label = format!("processing reports from {}", senders.join(", "));
+    let _ = lead_mb.write_status("lead", "working", Some(&task_label));
 
     let mut stream = Box::pin(state.agent.run_turn(prompt));
     loop {
