@@ -180,6 +180,22 @@ pub fn lead_resolving_merge_conflict(path: &Path) -> bool {
     content.contains("<<<<<<<") && content.contains("=======") && content.contains(">>>>>>>")
 }
 
+/// Returns true when the lead is allowed to write this path.
+/// Lead may write `.md` files under `KB/` or `docs/` — these are
+/// knowledge-base docs, not source code. All other paths remain blocked.
+pub fn lead_allowed_write_path(path: &Path) -> bool {
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return false;
+    }
+    let s = path.to_string_lossy();
+    s.contains("/KB/") || s.contains("/docs/")
+}
+
 /// Walk up from `start` to find the `.git` directory (or `.git` file for
 /// worktrees, in which case follow the gitdir pointer). Returns the path
 /// to the canonical git dir for that repo / worktree.
