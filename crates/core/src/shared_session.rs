@@ -938,7 +938,7 @@ pub fn spawn_with_roots(
     // fallback for users who want to force a reload.
     spawn_settings_watcher(input_tx.clone());
 
-    let (events_tx, _) = broadcast::channel::<ViewEvent>(256);
+    let (events_tx, _) = broadcast::channel::<ViewEvent>(2048);
     let cancel = crate::cancel::CancelToken::new();
     let ready_gate = Arc::new(ReadyGate::new());
     // Mid-turn injection queue (issue #106) — shared between the IPC

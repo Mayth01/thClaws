@@ -1128,6 +1128,7 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
                     }
                     for dispatch in render_chat_dispatches(&ev) {
                         if event_tx.send(dispatch).is_err() {
+                            eprintln!("[event_forwarder:ws] out_tx dead — forwarder exiting");
                             return;
                         }
                     }
@@ -1155,10 +1156,11 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     // Slow consumer dropped events; ignore and resume
                     // — Phase 1A reconnect-with-snapshot-replay will
                     // re-sync state on next ws drop.
+                    eprintln!("[event_forwarder:ws] lagged: dropped {n} events");
                     continue;
                 }
                 Err(_) => break,
