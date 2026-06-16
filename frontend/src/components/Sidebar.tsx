@@ -307,7 +307,7 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
 
   return (
     <div
-      className="border-r shrink-0 text-xs select-none relative flex"
+      className="border-r shrink-0 text-xs select-none relative hidden sm:flex"
       style={{
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",
