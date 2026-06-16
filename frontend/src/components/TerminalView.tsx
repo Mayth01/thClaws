@@ -40,6 +40,7 @@ const TERMINAL_PALETTES = {
     cursor: "#e6e6e6",
     selectionBackground: "#3a4858",
     selectionInactiveBackground: "#2a3440",
+    brightYellow: "#f0c040",
   },
   light: {
     background: "#fafafa",
@@ -47,6 +48,7 @@ const TERMINAL_PALETTES = {
     cursor: "#1a1a1a",
     selectionBackground: "#b4d5fe",
     selectionInactiveBackground: "#d4e4fa",
+    brightYellow: "#b86000",
   },
 } as const;
 
@@ -176,7 +178,7 @@ export function TerminalView({ active, modalOpen }: Props) {
     const redrawLine = () => {
       term.write("\x1b[2K\r");
       writePrompt();
-      if (lineBuffer.length > 0) term.write(lineBuffer);
+      if (lineBuffer.length > 0) term.write("\x1b[93m" + lineBuffer + "\x1b[0m");
       const back = lineBuffer.length - cursorPos;
       if (back > 0) term.write(`\x1b[${back}D`);
     };
@@ -719,7 +721,7 @@ export function TerminalView({ active, modalOpen }: Props) {
             lineBuffer.slice(0, cursorPos) + ch + lineBuffer.slice(cursorPos);
           cursorPos += 1;
           if (atEnd) {
-            term.write(ch);
+            term.write("\x1b[93m" + ch + "\x1b[0m");
           } else {
             needsRedraw = true;
           }

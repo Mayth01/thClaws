@@ -776,64 +776,67 @@ export default function App() {
       {/* Tab bar — hidden in full-screen UI mode */}
       {!fullscreen && (
       <div
-        className="flex items-center gap-0 border-b select-none shrink-0"
+        className="flex items-center border-b select-none shrink-0"
         style={{
           background: "var(--bg-secondary)",
           borderColor: "var(--border)",
         }}
       >
-        {TABS.map((tab) => (
+        <div className="flex min-w-0 flex-1 overflow-x-auto" style={{ scrollbarWidth: "none" }}>
+          {TABS.map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => {
+                setActiveTab(tab.id);
+                // M6.39.12: switching tabs closes both the KMS viewer
+                // pane and the KMS browser sidebar — the user is moving
+                // back to "real work" (chat / terminal / files / team)
+                // and the KMS browse session is implicitly done.
+                setViewerTarget(null);
+                setBrowsingKms(null);
+                setGraphKms(null);
+              }}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium transition-colors shrink-0"
+              style={{
+                color:
+                  effectiveTab === tab.id
+                    ? "var(--text-primary)"
+                    : "var(--text-secondary)",
+                background:
+                  effectiveTab === tab.id ? "var(--bg-primary)" : "transparent",
+                borderBottom:
+                  effectiveTab === tab.id
+                    ? "2px solid var(--accent)"
+                    : "2px solid transparent",
+              }}
+            >
+              {tab.icon}
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center shrink-0">
+          <RunningChip />
           <button
-            key={tab.id}
             onClick={() => {
-              setActiveTab(tab.id);
-              // M6.39.12: switching tabs closes both the KMS viewer
-              // pane and the KMS browser sidebar — the user is moving
-              // back to "real work" (chat / terminal / files / team)
-              // and the KMS browse session is implicitly done.
-              setViewerTarget(null);
-              setBrowsingKms(null);
-              setGraphKms(null);
+              setActiveTab("ui");
+              setFullscreen(true);
             }}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium transition-colors"
-            style={{
-              color:
-                effectiveTab === tab.id
-                  ? "var(--text-primary)"
-                  : "var(--text-secondary)",
-              background:
-                effectiveTab === tab.id ? "var(--bg-primary)" : "transparent",
-              borderBottom:
-                effectiveTab === tab.id
-                  ? "2px solid var(--accent)"
-                  : "2px solid transparent",
-            }}
+            className="flex items-center justify-center p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
+            title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
+            style={{ color: "var(--text-secondary)", opacity: 0.7 }}
           >
-            {tab.icon}
-            {tab.label}
+            <Maximize2 size={14} />
           </button>
-        ))}
-        <div className="flex-1" />
-        <RunningChip />
-        <button
-          onClick={() => {
-            setActiveTab("ui");
-            setFullscreen(true);
-          }}
-          className="flex items-center justify-center p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
-          title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
-          style={{ color: "var(--text-secondary)", opacity: 0.7 }}
-        >
-          <Maximize2 size={14} />
-        </button>
-        {/* Hide the SSO Sign-in button on any cloud-hosted workspace
-            (gateway OR BYOK). The engine returns "hosted" from
-            secrets_backend_get whenever THCLAWS_WORKSPACE_ID (or
-            THCLAWS_GATEWAY_API_KEY) is set — the visitor is already
-            authenticated at the cloud-routing layer, so a second SSO
-            flow inside the workspace is just noise. Local desktop
-            installs keep the button. */}
-        {secretsBackend !== "hosted" && <LoginButton />}
+          {/* Hide the SSO Sign-in button on any cloud-hosted workspace
+              (gateway OR BYOK). The engine returns "hosted" from
+              secrets_backend_get whenever THCLAWS_WORKSPACE_ID (or
+              THCLAWS_GATEWAY_API_KEY) is set — the visitor is already
+              authenticated at the cloud-routing layer, so a second SSO
+              flow inside the workspace is just noise. Local desktop
+              installs keep the button. */}
+          {secretsBackend !== "hosted" && <LoginButton />}
+        </div>
       </div>
       )}
 
