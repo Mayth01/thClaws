@@ -71,6 +71,8 @@ function platformConfirm(opts: {
 /// state and renders `KmsBrowserSidebar` accordingly.
 interface SidebarProps {
   onBrowseKms?: (name: string) => void;
+  isOpen?: boolean;
+  onClose?: () => void;
 }
 
 const SIDEBAR_WIDTH_KEY = "thclaws_sidebar_width";
@@ -78,7 +80,7 @@ const SIDEBAR_WIDTH_MIN = 160;
 const SIDEBAR_WIDTH_MAX = 480;
 const SIDEBAR_WIDTH_DEFAULT = 192; // matches the original Tailwind `w-48`
 
-export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
+export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps = {}) {
   // Persisted, user-resizable width. Replaces the previous `w-48`
   // hard-cap because model/session titles longer than ~16 chars got
   // clipped (#150). Drag the 3px gutter on the right edge to resize;
@@ -306,15 +308,27 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   }, []);
 
   return (
+    <>
+      {/* Mobile backdrop — tap outside drawer to close */}
+      {isOpen && (
+        <div
+          className="fixed inset-0 z-30 sm:hidden"
+          style={{ background: "rgba(0,0,0,0.5)" }}
+          onClick={onClose}
+        />
+      )}
     <div
-      className="border-r shrink-0 text-xs select-none relative hidden sm:flex"
+      className={[
+        "border-r text-xs select-none flex shrink-0",
+        "fixed top-0 left-0 bottom-0 z-40",
+        "transition-transform duration-200 ease-in-out",
+        "sm:relative sm:z-auto sm:translate-x-0",
+        isOpen ? "translate-x-0" : "-translate-x-full",
+      ].join(" ")}
       style={{
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",
         width: sidebarWidth,
-        // Disable pointer events inside the sidebar while dragging so
-        // mid-drag mouseover doesn't accidentally fire button hovers /
-        // selection — feels noticeably crisper on a fast drag.
         cursor: resizing ? "col-resize" : undefined,
       }}
     >
@@ -1048,6 +1062,7 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
         }}
       />
     </div>
+    </>
   );
 }
 

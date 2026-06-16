@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Terminal, MessageSquare, FolderTree, Users, FolderOpen, Folder, Settings, Sparkles, Layout, Maximize2, Globe } from "lucide-react";
+import { Terminal, MessageSquare, FolderTree, Users, FolderOpen, Folder, Settings, Sparkles, Layout, Maximize2, Globe, Menu } from "lucide-react";
 import { TerminalView } from "./components/TerminalView";
 import { ChatView } from "./components/ChatView";
 import { FilesView } from "./components/FilesView";
@@ -586,6 +586,7 @@ export default function App() {
   }, [fullscreen]);
   const [showSettings, setShowSettings] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showLineConnect, setShowLineConnect] = useState(false);
   const [showTelegramConnect, setShowTelegramConnect] = useState(false);
   const [showMessengerConnect, setShowMessengerConnect] = useState(false);
@@ -765,7 +766,10 @@ export default function App() {
   const renderTab = fullscreen ? "ui" : effectiveTab;
 
   return (
-    <div className="flex flex-col h-screen">
+    <div
+      className="flex flex-col h-[100dvh]"
+      style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}
+    >
       <FrontendReadyBeacon />
       {fullscreen && (
         <FullscreenExitChrome
@@ -776,12 +780,21 @@ export default function App() {
       {/* Tab bar — hidden in full-screen UI mode */}
       {!fullscreen && (
       <div
-        className="flex items-center border-t sm:border-t-0 sm:border-b select-none shrink-0 order-last sm:order-first"
+        className="flex items-center border-b select-none shrink-0"
         style={{
           background: "var(--bg-secondary)",
           borderColor: "var(--border)",
         }}
       >
+        {/* Hamburger — mobile only, opens sidebar drawer */}
+        <button
+          className="sm:hidden p-2 flex items-center justify-center shrink-0"
+          onClick={() => setSidebarOpen((v) => !v)}
+          title="Menu"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <Menu size={18} />
+        </button>
         <div className="flex min-w-0 flex-1 overflow-x-auto" style={{ scrollbarWidth: "none" }}>
           {TABS.map((tab) => (
             <button
@@ -842,7 +855,13 @@ export default function App() {
 
       {/* Main content */}
       <div className="flex flex-1 min-h-0">
-        {!fullscreen && <Sidebar onBrowseKms={(name) => setBrowsingKms(name)} />}
+        {!fullscreen && (
+          <Sidebar
+            isOpen={sidebarOpen}
+            onClose={() => setSidebarOpen(false)}
+            onBrowseKms={(name) => setBrowsingKms(name)}
+          />
+        )}
         <div className="flex-1 min-w-0 relative">
           {/* Keep every tab panel mounted AND full-sized via absolute+inset-0.
               Inactive panels get `invisible` + `pointer-events-none` so they
