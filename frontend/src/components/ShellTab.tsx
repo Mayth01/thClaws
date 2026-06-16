@@ -181,7 +181,11 @@ export function ShellTab({ active }: Props) {
           shell: {errorMsg}
         </div>
       )}
-      <div ref={ref} className="flex-1 min-h-0" />
+      <div
+        ref={ref}
+        className="flex-1 min-h-0"
+        onClick={() => termRef.current?.focus()}
+      />
     </div>
   );
 }
