@@ -776,7 +776,7 @@ export default function App() {
       {/* Tab bar — hidden in full-screen UI mode */}
       {!fullscreen && (
       <div
-        className="flex items-center border-b select-none shrink-0"
+        className="flex items-center border-t sm:border-t-0 sm:border-b select-none shrink-0 order-last sm:order-first"
         style={{
           background: "var(--bg-secondary)",
           borderColor: "var(--border)",
