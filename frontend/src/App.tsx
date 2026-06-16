@@ -796,7 +796,7 @@ export default function App() {
                 setBrowsingKms(null);
                 setGraphKms(null);
               }}
-              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium transition-colors shrink-0"
+              className="flex items-center gap-1.5 px-3 sm:px-4 py-2 text-xs font-medium transition-colors shrink-0"
               style={{
                 color:
                   effectiveTab === tab.id
@@ -811,7 +811,7 @@ export default function App() {
               }}
             >
               {tab.icon}
-              {tab.label}
+              <span className="hidden sm:inline">{tab.label}</span>
             </button>
           ))}
         </div>
