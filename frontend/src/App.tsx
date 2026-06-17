@@ -766,10 +766,7 @@ export default function App() {
   const renderTab = fullscreen ? "ui" : effectiveTab;
 
   return (
-    <div
-      className="flex flex-col h-[100dvh]"
-      style={{ paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}
-    >
+    <div className="flex flex-col h-[100dvh]">
       <FrontendReadyBeacon />
       {fullscreen && (
         <FullscreenExitChrome
