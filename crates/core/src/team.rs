@@ -197,7 +197,7 @@ pub fn lead_allowed_write_path(path: &Path) -> bool {
         return false;
     }
     let s = path.to_string_lossy();
-    s.contains("/KB/") || s.contains("/docs/")
+    s.contains("/KB/") || s.contains("/docs/") || s.contains("/.thclaws/agents/")
 }
 
 /// Walk up from `start` to find the `.git` directory (or `.git` file for
@@ -599,18 +599,30 @@ impl TaskQueue {
         })
     }
 
-    /// Release a task back to pending.
-    pub fn release(&self, task_id: &str) -> Result<()> {
+    /// Release a task back to pending (must be the current owner).
+    pub fn release(&self, task_id: &str, agent_id: &str) -> Result<TeamTask> {
         let path = self.task_path(task_id);
         with_file_lock(&path, || {
             let contents = std::fs::read_to_string(&path)
                 .map_err(|_| Error::Tool(format!("task {task_id} not found")))?;
             let mut task: TeamTask = serde_json::from_str(&contents)?;
-            task.owner = None;
+            if task.status != TaskStatus::InProgress {
+                return Err(Error::Tool(format!(
+                    "task #{task_id} is not in_progress (status: {:?})",
+                    task.status
+                )));
+            }
+            if task.owner.as_deref() != Some(agent_id) {
+                return Err(Error::Tool(format!(
+                    "task #{task_id} is owned by {:?}, not '{agent_id}'",
+                    task.owner
+                )));
+            }
             task.status = TaskStatus::Pending;
+            task.owner = None;
             task.updated_at = now_secs();
             std::fs::write(&path, serde_json::to_string_pretty(&task)?)?;
-            Ok(())
+            Ok(task)
         })
     }
 
@@ -1927,6 +1939,52 @@ impl Tool for TeamTaskCompleteTool {
     }
 }
 
+// ── TeamTaskRelease ─────────────────────────────────────────────────
+
+pub struct TeamTaskReleaseTool {
+    mailbox: Arc<Mailbox>,
+    my_name: String,
+}
+
+#[async_trait]
+impl Tool for TeamTaskReleaseTool {
+    fn name(&self) -> &'static str {
+        "TeamTaskRelease"
+    }
+    fn description(&self) -> &'static str {
+        "Release a task you claimed but cannot complete. Sets the task back to \
+         pending so another agent or re-assignment can pick it up. Send a message \
+         to the lead explaining why before releasing."
+    }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task ID to release"},
+                "reason": {"type": "string", "description": "Why you cannot complete this task"}
+            },
+            "required": ["task_id", "reason"]
+        })
+    }
+    async fn call(&self, input: Value) -> Result<String> {
+        let task_id = crate::tools::req_str(&input, "task_id")?;
+        let reason = input.get("reason").and_then(Value::as_str).unwrap_or("no reason given");
+        let tq = self.mailbox.task_queue();
+        let task = tq.release(task_id, &self.my_name)?;
+        // Notify lead.
+        let msg = format!(
+            "{{\"type\":\"task_released\",\"from\":\"{}\",\"task_id\":\"{}\",\"reason\":\"{}\"}}",
+            self.my_name, task.id, reason
+        );
+        let notification = TeamMessage::new(&self.my_name, &msg);
+        let _ = self.mailbox.write_to_mailbox("lead", notification);
+        Ok(format!(
+            "Task #{} '{}' released back to pending. Lead notified.",
+            task.id, task.subject
+        ))
+    }
+}
+
 // ── TeamMerge (lead-only) ───────────────────────────────────────────
 
 pub struct TeamMergeTool {
@@ -2194,6 +2252,10 @@ pub fn register_team_tools(registry: &mut ToolRegistry, my_name: &str) -> Arc<Ma
         my_name: name.clone(),
     }));
     registry.register(Arc::new(TeamTaskCompleteTool {
+        mailbox: mailbox.clone(),
+        my_name: name.clone(),
+    }));
+    registry.register(Arc::new(TeamTaskReleaseTool {
         mailbox: mailbox.clone(),
         my_name: name.clone(),
     }));
