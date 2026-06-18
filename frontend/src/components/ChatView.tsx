@@ -264,6 +264,8 @@ export function ChatView({ active, modalOpen }: Props) {
   /// so the user knows the request is in flight.
   const [waitingFirstByte, setWaitingFirstByte] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true); // start at bottom on load
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -824,7 +826,11 @@ export function ChatView({ active, modalOpen }: Props) {
   }, [active, modalOpen]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    // Only auto-scroll if the user was already pinned to the bottom.
+    // If they scrolled up to read history, stay where they are.
+    if (isAtBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
   }, [messages]);
 
   useEffect(() => {
@@ -1414,8 +1420,16 @@ export function ChatView({ active, modalOpen }: Props) {
     <div className="flex flex-col h-full">
       {/* Messages */}
       <div
+        ref={messagesContainerRef}
         className="flex-1 overflow-y-auto p-4 space-y-3"
         style={{ background: "var(--bg-primary)" }}
+        onScroll={() => {
+          const el = messagesContainerRef.current;
+          if (!el) return;
+          const threshold = 64; // px from bottom to consider "at bottom"
+          isAtBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+        }}
       >
         {/* Empty-state hero — count only user/assistant turns. System
             bubbles (MCP "connected" notices, slash-output, skill model
