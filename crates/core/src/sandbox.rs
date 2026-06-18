@@ -74,6 +74,11 @@ impl Sandbox {
     fn enforce_write_policy(root: &Path, resolved: PathBuf) -> Result<PathBuf> {
         let protected = root.join(".thclaws");
         if resolved == protected || resolved.starts_with(&protected) {
+            // Agent definition files are writable — agents need to update their
+            // own instructions/model frontmatter between spawns.
+            if resolved.starts_with(protected.join("agents")) {
+                return Ok(resolved);
+            }
             return Err(Error::Tool(format!(
                 "access denied: {} is inside .thclaws/ — that directory is reserved for team \
                  state (settings, agents, inboxes, tasks). Write shared artifacts to the \
