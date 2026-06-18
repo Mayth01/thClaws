@@ -369,3 +369,7 @@ html, body, #root {
 .running-chip .running-chip-dot {
   animation: running-chip-pulse 1.6s ease-in-out infinite;
 }
+/* idle state — no animation */
+.running-chip:not(:has(.running-chip-dot[style*="pulse"])) .running-chip-dot {
+  animation: none;
+}

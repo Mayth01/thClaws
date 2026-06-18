@@ -24,17 +24,13 @@ function fmtElapsed(startedAtMs: number): string {
 }
 
 export function RunningChip() {
-  const { busy, sessionId, startedAtMs, lastProgress } = useBusyState();
-  // Force a re-render every second so the elapsed-time label ticks
-  // without polling the engine. Only mounts the interval when busy.
+  const { busy, sessionId, startedAtMs } = useBusyState();
   const [, setTick] = useState(0);
   useEffect(() => {
     if (!busy) return;
     const id = window.setInterval(() => setTick((t) => t + 1), 1000);
     return () => window.clearInterval(id);
   }, [busy]);
-
-  if (!busy) return null;
 
   const elapsed = startedAtMs ? fmtElapsed(startedAtMs) : "";
   const onClick = () => {
@@ -48,16 +44,24 @@ export function RunningChip() {
       onClick={onClick}
       title={
         sessionId
-          ? `Running session ${sessionId} — click to attach`
-          : "Agent running"
+          ? `Running ${elapsed} — session ${sessionId} — click to attach`
+          : busy
+            ? "Agent running"
+            : "Idle"
       }
-      className="running-chip flex items-center gap-1.5 px-2 py-0.5 mr-2 rounded text-xs font-medium"
+      className="running-chip flex items-center gap-1.5 rounded text-xs font-medium"
       style={{
-        background: "rgba(95, 179, 179, 0.15)",
-        color: "var(--accent, #5fb3b3)",
-        border: "1px solid rgba(95, 179, 179, 0.45)",
+        background: busy
+          ? "rgba(95, 179, 179, 0.15)"
+          : "rgba(128, 128, 128, 0.08)",
+        color: busy ? "var(--accent, #5fb3b3)" : "#555",
+        border: busy
+          ? "1px solid rgba(95, 179, 179, 0.45)"
+          : "1px solid rgba(128, 128, 128, 0.15)",
         cursor: sessionId ? "pointer" : "default",
-        maxWidth: 480,
+        padding: "1px 6px",
+        minWidth: 24,
+        justifyContent: "center",
       }}
     >
       <span
@@ -68,24 +72,10 @@ export function RunningChip() {
           height: 7,
           borderRadius: "50%",
           background: "currentColor",
+          animation: busy ? "running-chip-pulse 1.6s ease-in-out infinite" : "none",
         }}
       />
-      <span>running</span>
-      {elapsed && <span style={{ opacity: 0.8 }}>· {elapsed}</span>}
-      {lastProgress && (
-        <span
-          style={{
-            opacity: 0.75,
-            fontFamily: "ui-monospace, SFMono-Regular, monospace",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            maxWidth: 320,
-          }}
-        >
-          · {lastProgress}
-        </span>
-      )}
+      {elapsed}
     </button>
   );
 }
