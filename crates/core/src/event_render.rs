@@ -494,7 +494,7 @@ pub fn render_terminal_ansi(state: &mut TerminalRenderState, ev: &ViewEvent) -> 
             state.last_tool_count = 0;
             state.merging = false;
             state.pending_newline_after_tool = false;
-            return Some(format!("\r\n\x1b[2m[tool: {label}]\x1b[0m"));
+            return Some(format!("\r\n\x1b[36m[tool: {label}]\x1b[0m"));
         }
         ViewEvent::ToolCallResult { output, .. } => {
             state.last_was_thinking = false;
@@ -529,7 +529,7 @@ pub fn render_terminal_ansi(state: &mut TerminalRenderState, ev: &ViewEvent) -> 
 
     let inner = match ev {
         ViewEvent::UserPrompt(text) => {
-            let marker = "\x1b[2m> \x1b[0m";
+            let marker = "\x1b[1;32m❯ \x1b[0m";
             let indent = "  ";
             let mut lines = text.split('\n');
             let mut body = String::new();
@@ -596,7 +596,7 @@ pub fn render_terminal_ansi(state: &mut TerminalRenderState, ev: &ViewEvent) -> 
                         // boundaries scannable. The very first
                         // message doesn't need it (no scroll above).
                         let lead = if i == 0 { "" } else { "\r\n" };
-                        let marker = "\x1b[2m> \x1b[0m";
+                        let marker = "\x1b[32m❯ \x1b[0m";
                         let indent = "  ";
                         let mut lines = m.content.split('\n');
                         let mut body = String::from(lead);
