@@ -57,6 +57,7 @@ impl PtySession {
             .map_err(|e| format!("openpty: {e}"))?;
 
         let mut builder = CommandBuilder::new(cmd);
+        builder.env("TERM", "xterm-256color");
         for a in args {
             builder.arg(a);
         }
