@@ -608,7 +608,6 @@ export default function App() {
   }, [fullscreen]);
   const [showSettings, setShowSettings] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showLineConnect, setShowLineConnect] = useState(false);
   const [showTelegramConnect, setShowTelegramConnect] = useState(false);
   const [showMessengerConnect, setShowMessengerConnect] = useState(false);
