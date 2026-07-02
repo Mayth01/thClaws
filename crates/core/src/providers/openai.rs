@@ -255,7 +255,7 @@ impl OpenAIProvider {
                 }));
             }
 
-            if has_text || has_tools || has_reasoning || has_inline_images {
+            let primary_msg = if has_text || has_tools || has_reasoning || has_inline_images {
                 let mut msg = json!({"role": role});
                 if has_inline_images {
                     // Mixed text + image_url content array. OpenAI
@@ -414,28 +414,6 @@ impl OpenAIProvider {
             .send()
             .await
             .map_err(|e| Error::Provider(format!("http: {e}")))
-    }
-}
-
-/// Strip the routing prefix from a stored model id before sending it
-/// upstream. Normally just removes `prefix` (e.g. `openrouter/` →
-/// `anthropic/claude-…`, `lmstudio/llama` → `llama`).
-///
-/// Special case for OpenRouter: its own router models (`openrouter/fusion`,
-/// `openrouter/auto`) have vendor == "openrouter", colliding with the
-/// `openrouter/` routing prefix. A real OpenRouter id is always
-/// `vendor/model` (contains a slash); if stripping `openrouter/` leaves a
-/// bare single segment, the original `openrouter/<x>` already WAS the
-/// correct upstream id — keep it. Sending the vendor-less `<x>` 404s with
-/// "No endpoints found that support tool use".
-fn strip_wire_prefix(model: &str, strip_prefix: Option<&str>) -> String {
-    let Some(prefix) = strip_prefix else {
-        return model.to_string();
-    };
-    match model.strip_prefix(prefix) {
-        Some(rest) if prefix == "openrouter/" && !rest.contains('/') => model.to_string(),
-        Some(rest) => rest.to_string(),
-        None => model.to_string(),
     }
 }
 

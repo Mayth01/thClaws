@@ -1041,7 +1041,7 @@ impl Mailbox {
                 Some(s) => s.status == "stopped" || s.is_stale(),
                 None => true, // no status file → owner never existed / gone
             };
-            if dead && tq.release(&task.id).is_ok() {
+            if dead && tq.release(&task.id, owner).is_ok() {
                 eprintln!(
                     "[team] reaped stale task {} (owner '{owner}' is dead) → back to Pending",
                     task.id
