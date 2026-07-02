@@ -20,10 +20,13 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod agent_cli;
+pub mod agent_scaffold;
 pub mod client;
 pub mod cmd;
 pub mod manifest;
 pub mod pack;
+pub mod wssync;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://thclaws.cloud";
 

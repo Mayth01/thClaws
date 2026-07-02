@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
+import { resolveAssetSrc } from "../lib/fileAsset";
 import { Check, Copy, Paperclip } from "lucide-react";
 import { basePath, send, subscribe } from "../hooks/useIPC";
 import { useTheme } from "../hooks/useTheme";
@@ -264,8 +265,11 @@ export function ChatView({ active, modalOpen }: Props) {
   /// so the user knows the request is in flight.
   const [waitingFirstByte, setWaitingFirstByte] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  // Auto-scroll only when the user is parked at the bottom. When they
+  // scroll up to read history, streamed tokens must NOT yank them back
+  // down (issue #170). Updated by the messages container's onScroll.
   const messagesContainerRef = useRef<HTMLDivElement>(null);
-  const isAtBottomRef = useRef(true); // start at bottom on load
+  const isAtBottomRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -296,32 +300,9 @@ export function ChatView({ active, modalOpen }: Props) {
     }, 4000);
   };
 
-  const copyTextFallback = (text: string) => {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    document.body.removeChild(ta);
-  };
-
   const copyMessage = useCallback((msg: ChatMessage, index: number) => {
     if (!msg.content) return;
-    // Browser (--serve) mode: native clipboard API when available (HTTPS/localhost),
-    // textarea execCommand fallback for HTTP non-localhost (e.g. Tailscale).
-    // Desktop (wry) mode: IPC to backend.
-    if (typeof window !== "undefined" && !window.ipc) {
-      if (navigator.clipboard) {
-        navigator.clipboard
-          .writeText(msg.content)
-          .catch(() => copyTextFallback(msg.content));
-      } else {
-        copyTextFallback(msg.content);
-      }
-    } else {
-      send({ type: "clipboard_write", text: msg.content });
-    }
+    send({ type: "clipboard_write", text: msg.content });
     setCopiedMessageIndex(index);
     if (copiedTimerRef.current !== null) {
       window.clearTimeout(copiedTimerRef.current);
@@ -668,6 +649,15 @@ export function ChatView({ active, modalOpen }: Props) {
             { role: "system", content: msg.text as string },
           ]);
           break;
+        case "chat_turn_usage":
+          // Per-turn token/cost footer (parity with the CLI REPL's
+          // `[tokens: …in/…out · …s · $… session]`). Rendered as the same
+          // muted system line as skill notes / slash output.
+          setMessages((prev) => [
+            ...prev,
+            { role: "system", content: msg.text as string },
+          ]);
+          break;
         case "chat_done":
           setStreaming(false);
           setAskPrompt(null);
@@ -687,10 +677,6 @@ export function ChatView({ active, modalOpen }: Props) {
           }
           break;
         }
-        case "chat_team_turn_start":
-          // Lead is processing a teammate report batch — show Stop button.
-          setStreaming(true);
-          break;
         case "new_session_ack":
           setMessages([]);
           setStreaming(false);
@@ -826,8 +812,7 @@ export function ChatView({ active, modalOpen }: Props) {
   }, [active, modalOpen]);
 
   useEffect(() => {
-    // Only auto-scroll if the user was already pinned to the bottom.
-    // If they scrolled up to read history, stay where they are.
+    // Only follow new content if the user hasn't scrolled up to read.
     if (isAtBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: "smooth" });
     }
@@ -1090,7 +1075,7 @@ export function ChatView({ active, modalOpen }: Props) {
             return (
               <div key={i} className="flex justify-start">
                 <div
-                  className={`group flex max-w-[80%] flex-col gap-1 ${widget || todos ? "w-[80%]" : ""}`}
+                  className={`group flex max-w-[92%] sm:max-w-[80%] flex-col gap-1 ${widget || todos ? "w-[92%] sm:w-[80%]" : ""}`}
                   style={{
                     color: "var(--text-secondary)",
                     fontFamily:
@@ -1220,7 +1205,7 @@ export function ChatView({ active, modalOpen }: Props) {
               className={`flex ${msg.role === "user" ? "justify-end" : isSystem || isError ? "justify-center" : "justify-start"}${needsTurnGap ? " pt-4" : ""}`}
             >
               <div
-                className={`group relative max-w-[80%] rounded-lg py-2 pl-3 pr-9 text-sm ${isAssistant ? "" : "whitespace-pre-wrap"}`}
+                className={`group relative max-w-[92%] sm:max-w-[80%] rounded-lg py-2 pl-3 pr-9 text-sm ${isAssistant ? "" : "whitespace-pre-wrap"}`}
                 style={{
                   background:
                     msg.role === "user"
@@ -1295,13 +1280,8 @@ export function ChatView({ active, modalOpen }: Props) {
                   // unchecked but are rendered as text. Don't add HTML
                   // pass-through plugins or dangerouslySetInnerHTML
                   // here without rethinking that threat model.
-                  //
-                  // Defensive: skip rendering if both content and
-                  // thinking are empty (streaming glitch / backend
-                  // edge case — prevents blank bubbles).
-                  msg.content || msg.thinking ? (
-                    <div className="markdown-body">
-                      <ReactMarkdown
+                  <div className="markdown-body">
+                    <ReactMarkdown
                       remarkPlugins={[remarkGfm]}
                       rehypePlugins={[rehypeHighlight]}
                       components={{
@@ -1321,14 +1301,20 @@ export function ChatView({ active, modalOpen }: Props) {
                           </a>
                         ),
                         // Markdown `![alt](url)` images render inline.
-                        // Click-to-zoom isn't needed: MCP-Apps tools
-                        // produce their own iframe widgets, and any
-                        // other inline image (e.g. attached by the
-                        // user) is already shown at full bubble width.
+                        // A workspace-relative src (e.g. `output/img-….jpg`
+                        // written by TextToImage) is routed through
+                        // /file-asset via resolveAssetSrc — otherwise the
+                        // browser resolves it against the page origin and
+                        // 404s. Click-to-zoom isn't needed: MCP-Apps tools
+                        // produce their own iframe widgets, and any other
+                        // inline image (e.g. attached by the user) is
+                        // already shown at full bubble width.
                         img: ({ src, alt, ...rest }) => (
                           <img
                             {...rest}
-                            src={src}
+                            src={resolveAssetSrc(
+                              typeof src === "string" ? src : undefined,
+                            )}
                             alt={alt}
                             style={{
                               maxWidth: "100%",
@@ -1342,7 +1328,6 @@ export function ChatView({ active, modalOpen }: Props) {
                       {wrapBareJsonBlocks(stripThinkBlocks(msg.content))}
                     </ReactMarkdown>
                   </div>
-                  ) : null
                 ) : isError ? (
                   <span>
                     <span aria-hidden="true" style={{ marginRight: 6 }}>
@@ -1426,9 +1411,10 @@ export function ChatView({ active, modalOpen }: Props) {
         onScroll={() => {
           const el = messagesContainerRef.current;
           if (!el) return;
-          const threshold = 64; // px from bottom to consider "at bottom"
+          // Within 64px of the bottom counts as "pinned" — so smooth
+          // scrolls and 1px rounding don't unpin the follow behavior.
           isAtBottomRef.current =
-            el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+            el.scrollHeight - el.scrollTop - el.clientHeight < 64;
         }}
       >
         {/* Empty-state hero — count only user/assistant turns. System

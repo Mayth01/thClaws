@@ -71,8 +71,6 @@ function platformConfirm(opts: {
 /// state and renders `KmsBrowserSidebar` accordingly.
 interface SidebarProps {
   onBrowseKms?: (name: string) => void;
-  isOpen?: boolean;
-  onClose?: () => void;
 }
 
 const SIDEBAR_WIDTH_KEY = "thclaws_sidebar_width";
@@ -80,7 +78,7 @@ const SIDEBAR_WIDTH_MIN = 160;
 const SIDEBAR_WIDTH_MAX = 480;
 const SIDEBAR_WIDTH_DEFAULT = 192; // matches the original Tailwind `w-48`
 
-export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps = {}) {
+export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   // Persisted, user-resizable width. Replaces the previous `w-48`
   // hard-cap because model/session titles longer than ~16 chars got
   // clipped (#150). Drag the 3px gutter on the right edge to resize;
@@ -123,8 +121,12 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
 
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string>("");
-  const [activeProvider, setActiveProvider] = useState("anthropic");
-  const [activeModel, setActiveModel] = useState("claude-sonnet-4-5");
+  // Start blank, not a hardcoded default: the Sidebar unmounts in
+  // full-screen and remounts with empty state, so a literal default here
+  // would flash the wrong provider/model until config_poll corrects it.
+  // We request config_poll on mount (below) to fill these immediately.
+  const [activeProvider, setActiveProvider] = useState("");
+  const [activeModel, setActiveModel] = useState("");
   const [providerReady, setProviderReady] = useState(true);
   // Inline model picker dropdown anchored to the Provider section.
   // null means closed; opens on click of the active model row. #49.
@@ -242,6 +244,10 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
     // rendered blank until some worker push refired sessions_list.
     // Ask for a fresh list on every mount.
     send({ type: "sessions_request" });
+    // Same remount problem for the Provider/Model section: without this
+    // it would show blank (or, pre-fix, a wrong hardcoded default) until
+    // the periodic 5 s config_poll fires. Ask for it immediately.
+    send({ type: "config_poll" });
     return unsub;
   }, []);
 
@@ -308,27 +314,15 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
   }, []);
 
   return (
-    <>
-      {/* Mobile backdrop — tap outside drawer to close */}
-      {isOpen && (
-        <div
-          className="fixed inset-0 z-30 sm:hidden"
-          style={{ background: "rgba(0,0,0,0.5)" }}
-          onClick={onClose}
-        />
-      )}
     <div
-      className={[
-        "border-r text-xs select-none flex shrink-0",
-        "fixed top-0 left-0 bottom-0 z-40",
-        "transition-transform duration-200 ease-in-out",
-        "sm:relative sm:z-auto sm:translate-x-0",
-        isOpen ? "translate-x-0" : "-translate-x-full",
-      ].join(" ")}
+      className="border-r shrink-0 text-xs select-none relative flex"
       style={{
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",
         width: sidebarWidth,
+        // Disable pointer events inside the sidebar while dragging so
+        // mid-drag mouseover doesn't accidentally fire button hovers /
+        // selection — feels noticeably crisper on a fast drag.
         cursor: resizing ? "col-resize" : undefined,
       }}
     >
@@ -847,7 +841,7 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
           }}
         >
           <div
-            className="rounded-lg border shadow-xl w-80"
+            className="rounded-lg border shadow-xl w-80 max-w-[92vw]"
             style={{
               background: "var(--bg-primary)",
               borderColor: "var(--border)",
@@ -959,7 +953,7 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
           }}
         >
           <div
-            className="rounded-lg border shadow-xl w-80"
+            className="rounded-lg border shadow-xl w-80 max-w-[92vw]"
             style={{
               background: "var(--bg-primary)",
               borderColor: "var(--border)",
@@ -1062,7 +1056,6 @@ export function Sidebar({ onBrowseKms, isOpen = false, onClose }: SidebarProps =
         }}
       />
     </div>
-    </>
   );
 }
 

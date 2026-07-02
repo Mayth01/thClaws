@@ -36,9 +36,11 @@ use crate::uploads::{
     ensure_target_dir, ensure_uploads_dir, render_upload_message, unique_path, UploadedFile,
     UPLOADS_DIRNAME, UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES,
 };
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Multipart, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Multipart, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -89,6 +91,18 @@ pub struct MultiTenantMode {
     pub max_users: usize,
     /// Idle-TTL for session eviction.
     pub idle_timeout: std::time::Duration,
+    /// dev-plan/42: when `Some`, each user gets their own working
+    /// directory `<workspaces_base>/workspace-<user_id>/` (the "a
+    /// workspace per user" model). `None` keeps the dev-plan/35 layout
+    /// (one shared cwd + per-user state subtrees).
+    pub workspaces_base: Option<std::path::PathBuf>,
+    /// dev-plan/42: read-only agent-def source seeded into each new
+    /// per-user workspace (frozen snapshot). `None` → empty workspaces.
+    pub def_source: Option<std::path::PathBuf>,
+    /// dev-plan/42 Phase 5: the workspace owner's user id — their seeded
+    /// def is writable (they author + publish); everyone else's is
+    /// read-only. `None` → all read-only.
+    pub owner_user_id: Option<String>,
 }
 
 impl std::fmt::Debug for MultiTenantMode {
@@ -98,6 +112,9 @@ impl std::fmt::Debug for MultiTenantMode {
             .field("hmac_secret", &"<redacted>")
             .field("max_users", &self.max_users)
             .field("idle_timeout", &self.idle_timeout)
+            .field("workspaces_base", &self.workspaces_base)
+            .field("def_source", &self.def_source)
+            .field("owner_user_id", &self.owner_user_id)
             .finish()
     }
 }
@@ -170,6 +187,11 @@ struct ServeState {
     /// cloud reaper is then free to pause the workspace after its
     /// idle-timeout window.
     ws_connections: Arc<AtomicUsize>,
+    /// One-line notice surfaced to each connecting client when the
+    /// configured permission mode had to be overridden (e.g. a multiuser
+    /// pod where "ask" can't be routed per-user, so it falls back to
+    /// auto-approve). `None` when nothing was overridden.
+    permission_notice: Option<String>,
 }
 
 /// State derived from [`MultiTenantMode`] at server bootstrap. Held
@@ -243,7 +265,7 @@ pub async fn run(config: ServeConfig) -> crate::error::Result<()> {
         }
     }
 
-    let (approver, _approval_rx) = crate::permissions::GuiApprover::new();
+    let (approver, mut approval_rx) = crate::permissions::GuiApprover::new();
     let shared = Arc::new(crate::shared_session::spawn_with_approver(approver.clone()));
     // The frontend's "I'm ready" handshake unblocks deferred startup
     // (MCP spawn, etc.). Without a UI to wait on, signal immediately
@@ -293,6 +315,33 @@ pub async fn run(config: ServeConfig) -> crate::error::Result<()> {
         });
     }
 
+    // Approval bridge — the fix for the serve hang. Pre-fix this rx was
+    // dropped (`_approval_rx`), so when a tool required approval (any time
+    // the permission mode is Ask) `GuiApprover::approve()` sent the request
+    // into an unserviced channel and blocked on its oneshot FOREVER: a hung
+    // turn with no file written. We now drain the channel and broadcast each
+    // `approval_request` to every WS client; the frontend renders the modal
+    // and the decision returns via `handle_ipc`'s `approval_response` arm,
+    // which calls `approver.resolve(id, decision)`. Mirrors the AskUser
+    // bridge above (the responder oneshots live inside the GuiApprover, so
+    // no `pending_asks` bookkeeping is needed here).
+    {
+        let approval_broadcast = ask_broadcast.clone();
+        tokio::spawn(async move {
+            while let Some(req) = approval_rx.recv().await {
+                let payload = serde_json::json!({
+                    "type": "approval_request",
+                    "id": req.id,
+                    "tool_name": req.tool_name,
+                    "input": req.input,
+                    "summary": req.summary,
+                    "originator": req.originator,
+                });
+                let _ = approval_broadcast.send(payload.to_string());
+            }
+        });
+    }
+
     run_with_engine(config, approver, shared, pending_asks, ask_broadcast).await
 }
 
@@ -312,6 +361,40 @@ pub async fn run_with_engine(
         None => std::env::current_dir()
             .map_err(|e| crate::error::Error::Tool(format!("workspace cwd unavailable: {e}")))?,
     };
+    // dev-plan/42: flag the process as multiuser so global cwd/sandbox
+    // mutators (IPC `set_cwd`) stay no-ops — per-session roots come from
+    // the task-local working dir, not process-global state.
+    let mut permission_notice: Option<String> = None;
+    if config.multi_tenant.is_some() {
+        crate::workdir::set_multiuser(true);
+        // MULTIUSER approval safety net. One shared worker processes every
+        // user's turns and ShellInput carries no user_id, so an approval
+        // request can't be routed to the user who triggered it: broadcasting
+        // it pod-wide would leak one user's prompt to another, and blocking
+        // would hang. Auto-approve instead — multiuser isolates each user in
+        // their own `workspace-<user_id>/` folder, so an auto-approved tool
+        // is bounded to that user's own sandbox. `spawn_with_approver` set
+        // the mode from config.permissions; override it to Auto here.
+        let was_ask = crate::permissions::current_mode() == crate::permissions::PermissionMode::Ask;
+        crate::permissions::set_current_mode(crate::permissions::PermissionMode::Auto);
+        if was_ask {
+            // The pod was configured for "ask" — surface why it isn't honored
+            // (rare, but shouldn't be silent).
+            permission_notice = Some(
+                "“ask” permission mode isn't supported in shared (multiuser) workspaces — \
+                 tool approvals can't be routed to an individual user, so thClaws uses \
+                 auto-approve here. Your files stay isolated to your own workspace folder."
+                    .to_string(),
+            );
+            eprintln!(
+                "\x1b[33m[serve] multiuser: configured 'ask' overridden to auto-approve (not per-user routable)\x1b[0m"
+            );
+        } else {
+            eprintln!(
+                "\x1b[36m[serve] multiuser: auto-approve (folder-isolated; approvals aren't per-user routable)\x1b[0m"
+            );
+        }
+    }
     // dev-plan/35 Tier 1: construct the multi-tenant registry +
     // background evictor when multi-tenant mode is configured.
     let multi_tenant_state = config.multi_tenant.as_ref().map(|cfg| {
@@ -324,6 +407,10 @@ pub async fn run_with_engine(
                 // <workspace>/.thclaws/users/<user_id>/... so a pod
                 // restart preserves every user's session.
                 project_root: workspace.clone(),
+                // dev-plan/42: per-user working dirs + def seed source.
+                workspaces_base: cfg.workspaces_base.clone(),
+                def_source: cfg.def_source.clone(),
+                owner_user_id: cfg.owner_user_id.clone(),
             });
         // Sweep every 30s — fine for 30m default idle_timeout, will
         // need re-tuning if Tier 3 wants sub-minute sessions.
@@ -346,6 +433,7 @@ pub async fn run_with_engine(
         workspace: Arc::new(workspace),
         multi_tenant: multi_tenant_state,
         ws_connections: ws_connections.clone(),
+        permission_notice,
     };
 
     // Cloud heartbeat: when running inside a thclaws.cloud workspace
@@ -402,8 +490,39 @@ pub async fn run_with_engine(
             // pod, so no cross-user concern (multi-tenant adds the
             // HMAC layer in build_shell_router).
             .route("/file-asset/{*rel}", get(serve_file_asset))
+            // Workspace sync (dev-plan/51): /cloud push|pull against the
+            // workspace dir. Same auth surface as /upload — the cloud ingress
+            // ForwardAuth gates hosted runners (and the multiuser_auth layer
+            // below covers multiuser pods); local --serve relies on
+            // api_v1/loopback. push raises the body limit for the tarball.
+            .route("/workspace/sync/stat", get(sync_stat))
+            .route("/workspace/sync/pull", get(sync_pull))
+            .route(
+                "/workspace/sync/push",
+                post(sync_push).layer(DefaultBodyLimit::max(300 * 1024 * 1024)),
+            )
+            // P2 incremental: manifest diff + per-subset transfer/trash.
+            .route("/workspace/sync/manifest", get(sync_manifest))
+            .route(
+                "/workspace/sync/export",
+                post(sync_export).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
+            .route(
+                "/workspace/sync/trash",
+                post(sync_trash).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            )
             .with_state(state)
             .merge(crate::api_v1::router())
+    };
+
+    // dev-plan/42: gate the ENTIRE surface behind HMAC identity in a
+    // multiuser pod (both router shapes above), so no route is reachable
+    // without a verified user. /healthz stays open for k8s probes.
+    let app = if let Some(mt) = config.multi_tenant.as_ref() {
+        let secret = Arc::new(mt.hmac_secret.clone());
+        app.layer(axum::middleware::from_fn_with_state(secret, multiuser_auth))
+    } else {
+        app
     };
 
     let listener = tokio::net::TcpListener::bind(&config.bind)
@@ -420,6 +539,140 @@ pub async fn run_with_engine(
         .await
         .map_err(|e| crate::error::Error::Tool(format!("serve: {e}")))?;
     Ok(())
+}
+
+// ---- Workspace sync handlers (dev-plan/51) ----
+// Tar/untar the workspace dir for `/cloud push|pull`. Reachable wherever the
+// engine serves; auth is the serving layer's job (cloud ingress ForwardAuth for
+// hosted runners — single- or multi-tenant — and api_v1/loopback for a local
+// `--serve`), same as the adjacent /upload route.
+
+#[derive(serde::Serialize)]
+struct SyncStatResp {
+    file_count: usize,
+    bytes: u64,
+    empty: bool,
+    busy: bool,
+    engine_version: &'static str,
+    workspace_id: Option<String>,
+}
+
+async fn sync_stat(State(state): State<ServeState>) -> Response {
+    let root = state.workspace.as_path();
+    match crate::cloud::wssync::stat_workspace(root) {
+        Ok(s) => Json(SyncStatResp {
+            file_count: s.file_count,
+            bytes: s.bytes,
+            empty: crate::cloud::wssync::is_empty(root).unwrap_or(false),
+            busy: crate::agent_activity::busy_count() > 0,
+            engine_version: env!("CARGO_PKG_VERSION"),
+            workspace_id: crate::cloud::wssync::read_binding(root).workspace_id,
+        })
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PullQuery {
+    #[serde(default)]
+    include_runtime: bool,
+}
+
+async fn sync_pull(State(state): State<ServeState>, Query(q): Query<PullQuery>) -> Response {
+    if crate::agent_activity::busy_count() > 0 {
+        return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
+    }
+    match crate::cloud::wssync::tar_workspace(state.workspace.as_path(), q.include_runtime) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PushQuery {
+    #[serde(default)]
+    delete: bool,
+    workspace_id: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct PushResp {
+    written: usize,
+    deleted: usize,
+    trashed: bool,
+}
+
+async fn sync_push(
+    State(state): State<ServeState>,
+    Query(q): Query<PushQuery>,
+    body: Bytes,
+) -> Response {
+    if crate::agent_activity::busy_count() > 0 {
+        return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
+    }
+    let root = state.workspace.as_path();
+    match crate::cloud::wssync::untar_workspace(&body, root, q.delete) {
+        Ok(r) => {
+            let mut b = crate::cloud::wssync::read_binding(root);
+            if let Some(id) = q.workspace_id {
+                b.workspace_id = Some(id);
+            }
+            b.last_push = Some(unix_now_string());
+            let _ = crate::cloud::wssync::write_binding(root, &b);
+            Json(PushResp {
+                written: r.written,
+                deleted: r.deleted,
+                trashed: r.trash_dir.is_some(),
+            })
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+fn unix_now_string() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_default()
+}
+
+// P2 incremental endpoints.
+
+async fn sync_manifest(State(state): State<ServeState>) -> Response {
+    if crate::agent_activity::busy_count() > 0 {
+        return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
+    }
+    match crate::cloud::wssync::build_manifest(state.workspace.as_path()) {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn sync_export(State(state): State<ServeState>, Json(paths): Json<Vec<String>>) -> Response {
+    if crate::agent_activity::busy_count() > 0 {
+        return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
+    }
+    match crate::cloud::wssync::tar_paths(state.workspace.as_path(), &paths) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn sync_trash(State(state): State<ServeState>, Json(paths): Json<Vec<String>>) -> Response {
+    if crate::agent_activity::busy_count() > 0 {
+        return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
+    }
+    match crate::cloud::wssync::trash_paths(state.workspace.as_path(), &paths) {
+        Ok(r) => Json(PushResp {
+            written: r.written,
+            deleted: r.deleted,
+            trashed: r.trash_dir.is_some(),
+        })
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }
 
 /// Build the Mode B Axum router. Mounts the bound shell at
@@ -573,6 +826,51 @@ fn build_shell_router(
     }
 
     Ok(router)
+}
+
+/// dev-plan/42: in `--multiuser`, EVERY HTTP request must carry a valid
+/// HMAC-signed identity (the cloud routing layer injects
+/// `X-Thclaws-User` / `-ts` / `-proof`) — otherwise 401. Without this a
+/// multiuser pod would serve the index, bridge, `/upload`, and `/v1/*`
+/// to anyone, since those routes have no per-route HMAC check (only WS +
+/// file-asset did). Single-tenant `--serve` never installs this layer
+/// (keeps its `THCLAWS_API_TOKEN` Bearer model). `/healthz` is exempt so
+/// k8s liveness/readiness probes — which carry no identity — still pass.
+async fn multiuser_auth(State(secret): State<Arc<Vec<u8>>>, req: Request, next: Next) -> Response {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if multiuser_request_authed(req.uri().path(), req.headers(), secret.as_slice(), now) {
+        next.run(req).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+/// The auth decision for [`multiuser_auth`], split out so it's unit
+/// testable without driving a live router. `/healthz` is exempt (k8s
+/// probes); everything else needs a valid HMAC identity triple.
+fn multiuser_request_authed(
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    secret: &[u8],
+    now_secs: u64,
+) -> bool {
+    if path == "/healthz" {
+        return true;
+    }
+    let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    match (
+        get("x-thclaws-user"),
+        get("x-thclaws-user-ts"),
+        get("x-thclaws-user-proof"),
+    ) {
+        (Some(u), Some(ts), Some(p)) => {
+            crate::multi_tenant::verify_user_header(u, ts, p, secret, now_secs).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn is_loopback(addr: &SocketAddr) -> bool {
@@ -1073,6 +1371,9 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
             let _ = tx.send(payload);
         })
     };
+    // dev-plan/42: capture the resolved (per-user) session roots for the
+    // initial-state snapshot closure below.
+    let initial_session_roots = shared.session_roots.clone();
     let ctx = IpcContext {
         is_serve_mode: true,
         // dev-plan/35 Tier 1: `shared` here is the RESOLVED handle
@@ -1090,7 +1391,12 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
             );
         }),
         on_send_initial_state: Arc::new(move || {
-            let payload = build_initial_state_payload();
+            // dev-plan/42: per-user sessions dir from the resolved handle
+            // (multiuser) so the snapshot lists this user's history.
+            let sessions_dir = initial_session_roots
+                .as_ref()
+                .map(|r: &crate::multi_tenant::SessionRoots| r.sessions_dir.clone());
+            let payload = build_initial_state_payload(sessions_dir);
             let _ = initial_dispatch(payload);
         }),
         on_zoom: Arc::new(|_scale| {
@@ -1127,6 +1433,33 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
             }
         }
     });
+
+    // Surface a one-time permission notice (e.g. a multiuser pod where a
+    // configured "ask" was overridden to auto-approve) as a chat/system line
+    // so the user understands why their setting wasn't honored.
+    if let Some(notice) = &state.permission_notice {
+        for dispatch in render_chat_dispatches(&ViewEvent::SlashOutput(notice.clone())) {
+            let _ = out_tx.send(dispatch);
+        }
+    }
+
+    // Re-emit any STILL-PENDING approval requests to this freshly-connected
+    // client. The broadcast above only reaches tabs connected at the moment
+    // a request fires, so a browser that connects later — e.g. after the
+    // user refreshes mid-turn — would never see the modal and the turn would
+    // stay hung. Replaying the unresolved set lets the reconnected tab
+    // approve and unblock it.
+    for req in state.approver.unresolved_requests() {
+        let payload = serde_json::json!({
+            "type": "approval_request",
+            "id": req.id,
+            "tool_name": req.tool_name,
+            "input": req.input,
+            "summary": req.summary,
+            "originator": req.originator,
+        });
+        let _ = out_tx.send(payload.to_string());
+    }
 
     // M6.36 SERVE3: subscribe to the broadcast and translate every
     // ViewEvent into chat-shaped + terminal-shaped envelopes, identical
@@ -1230,7 +1563,7 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
 /// credentials but another provider does, switch + persist so the
 /// "ready" indicator in the sidebar is accurate after the user adds
 /// a key.
-fn build_initial_state_payload() -> String {
+fn build_initial_state_payload(sessions_dir: Option<std::path::PathBuf>) -> String {
     let mut config = AppConfig::load().unwrap_or_default();
     if let Some(new_model) = crate::providers::auto_fallback_model(&config) {
         let mut project = crate::config::ProjectConfig::load().unwrap_or_default();
@@ -1244,8 +1577,13 @@ fn build_initial_state_payload() -> String {
     // McpReady worker event) so reconnect-after-startup ships real
     // counts instead of the hardcoded zeros that surfaced as issue #86.
     let mcp_servers = crate::gui::build_mcp_servers_payload(&config);
-    let sessions: Vec<serde_json::Value> = SessionStore::default_path()
+    // dev-plan/42: in multiuser `--serve` the WS-connect snapshot must
+    // list THIS user's sessions (their per-user `sessions_dir`), not the
+    // process-cwd default (the owner's shared `/workspace/.thclaws/
+    // sessions/`). `None` → single-tenant default.
+    let sessions: Vec<serde_json::Value> = sessions_dir
         .map(SessionStore::new)
+        .or_else(|| SessionStore::default_path().map(SessionStore::new))
         .and_then(|store| store.list().ok())
         .unwrap_or_default()
         .into_iter()
@@ -1260,14 +1598,22 @@ fn build_initial_state_payload() -> String {
         })
         .collect();
     let kmss = build_kms_initial_payload(&config);
-    // #95(c): on WS open the frontend's mount-time `team_enabled_get`
-    // request can be dropped if the socket is still CONNECTING — the
-    // wsSend guard logs and discards (frontend/src/hooks/useIPC.ts:114).
-    // Ship the flag here so every (re)connect-driven initial_state
-    // carries it and the Team tab heals automatically without the user
-    // having to open Settings to incidentally refire the get.
-    let team_enabled = crate::config::ProjectConfig::load()
+    // #95(c) + #168: the frontend's mount-time tab-visibility `*_get`
+    // requests (team / shell / browser) can be dropped if the socket is
+    // still CONNECTING — the wsSend guard logs and discards
+    // (frontend/src/hooks/useIPC.ts). That race is far more likely over a
+    // high-latency tunnel (e.g. ngrok), which left the Browser/Shell tabs
+    // hidden there but visible on localhost. Ship every flag in the
+    // (re)connect-driven initial_state so the tabs self-heal regardless of
+    // WS timing, without the user re-firing the get via Settings.
+    let project = crate::config::ProjectConfig::load();
+    let team_enabled = project
+        .as_ref()
         .and_then(|c| c.team_enabled)
+        .unwrap_or(false);
+    let shell_tab_enabled = project
+        .as_ref()
+        .and_then(|c| c.shell_tab_enabled)
         .unwrap_or(false);
     serde_json::json!({
         "type": "initial_state",
@@ -1278,6 +1624,8 @@ fn build_initial_state_payload() -> String {
         "sessions": sessions,
         "kmss": kmss,
         "team_enabled": team_enabled,
+        "shell_tab_enabled": shell_tab_enabled,
+        "browser_enabled": config.browser_enabled,
         "version": crate::version::VERSION,
     })
     .to_string()
@@ -1718,6 +2066,7 @@ mod tests {
             workspace: std::sync::Arc::new(std::env::temp_dir()),
             multi_tenant,
             ws_connections: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            permission_notice: None,
         }
     }
 
@@ -1732,6 +2081,9 @@ mod tests {
                 // checks that never write per-user state — temp_dir
                 // is fine, nothing lands on disk.
                 project_root: std::env::temp_dir(),
+                workspaces_base: None,
+                def_source: None,
+                owner_user_id: None,
             });
         MultiTenantState {
             registry,
@@ -1750,6 +2102,46 @@ mod tests {
         headers.insert("x-thclaws-user-ts", ts.to_string().parse().unwrap());
         headers.insert("x-thclaws-user-proof", proof.parse().unwrap());
         headers
+    }
+
+    // dev-plan/42: the global multiuser auth gate.
+    #[test]
+    fn multiuser_auth_requires_valid_identity_on_every_route() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let empty = HeaderMap::new();
+
+        // No identity → rejected on a normal route.
+        assert!(!multiuser_request_authed("/", &empty, TEST_SECRET, now));
+        assert!(!multiuser_request_authed(
+            "/v1/chat/completions",
+            &empty,
+            TEST_SECRET,
+            now
+        ));
+        // Health probe is exempt (k8s has no identity to present).
+        assert!(multiuser_request_authed(
+            "/healthz",
+            &empty,
+            TEST_SECRET,
+            now
+        ));
+        // Valid signed identity → allowed.
+        assert!(multiuser_request_authed(
+            "/",
+            &headers_for("alice"),
+            TEST_SECRET,
+            now
+        ));
+        // Wrong secret → forged → rejected.
+        assert!(!multiuser_request_authed(
+            "/",
+            &headers_for("alice"),
+            b"a-different-secret",
+            now
+        ));
     }
 
     #[test]

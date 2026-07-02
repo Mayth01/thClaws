@@ -24,6 +24,7 @@
 //! build their own `IpcContext` flavor and call [`handle_ipc`] uniformly.
 //! The body of [`handle_ipc`] is identical regardless of transport.
 
+use crate::bridge::BridgeConfig;
 use crate::permissions::{
     AgentOrigin, ApprovalDecision, ApprovalRequest, ApprovalSink, GuiApprover,
 };
@@ -63,6 +64,23 @@ pub type SendInitialStateFn = Arc<dyn Fn() + Send + Sync>;
 /// `webview.zoom(scale)`; the WS layer forwards the scale to the
 /// client (the browser's CSS zoom handles the rest).
 pub type ZoomFn = Arc<dyn Fn(f64) + Send + Sync>;
+
+/// dev-plan/42: resolve the session store for IPC session ops. In
+/// multiuser `--serve` the handle carries per-user `session_roots`, so
+/// session list/rename/delete must hit THAT user's `sessions_dir` — not
+/// `SessionStore::default_path()` (process-cwd-relative = the owner's
+/// shared `/workspace/.thclaws/sessions/`, which leaked every user the
+/// owner's sessions and made the listed ids unloadable by the per-user
+/// worker). Falls back to the default path for single-tenant.
+fn ipc_session_store(ctx: &IpcContext) -> Option<crate::session::SessionStore> {
+    ctx.shared
+        .session_roots
+        .as_ref()
+        .map(|r| crate::session::SessionStore::new(r.sessions_dir.clone()))
+        .or_else(|| {
+            crate::session::SessionStore::default_path().map(crate::session::SessionStore::new)
+        })
+}
 
 /// Everything the IPC dispatch needs from its surrounding transport.
 /// Construct one per session in the transport's setup; pass `&` to
@@ -105,6 +123,37 @@ fn strip_wrapping_quotes(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// Whether the installed shell `shell_id` declares `perm` in its
+/// manifest. Used to enforce the `model.read` / `model.write` flags on
+/// the `gui_shell_model_*` arms (a shell can't switch the app model
+/// without explicitly asking for it).
+fn shell_has_permission(shell_id: &str, perm: &str) -> bool {
+    if shell_id.is_empty() {
+        return false;
+    }
+    crate::gui_shell::ShellRegistry::new()
+        .resolve(shell_id)
+        .map(|s| s.manifest().permissions.iter().any(|p| p == perm))
+        .unwrap_or(false)
+}
+
+/// Serialise a research `JobView` for the `thclaws.research.*` bridge
+/// API (JobStatus/SystemTime aren't Serialize, so map by hand).
+fn job_view_json(v: &crate::research::JobView) -> serde_json::Value {
+    serde_json::json!({
+        "id": v.id,
+        "query": v.query,
+        "status": v.status.as_str(),
+        "phase": v.phase,
+        "iterations_done": v.iterations_done,
+        "source_count": v.source_count,
+        "score": v.last_score,
+        "kms_target": v.kms_target,
+        "result_page": v.result_page,
+        "error": v.error,
+    })
 }
 
 /// Dispatch a single inbound IPC message. Routes by `msg.type` to one
@@ -349,6 +398,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 || crate::config::AppConfig::load()
                     .map(|c| c.image_tools_enabled)
                     .unwrap_or(false);
+            let hal_enabled = crate::config::AppConfig::load()
+                .map(|c| c.hal_enabled)
+                .unwrap_or(false);
             let dispatch = ctx.dispatch.clone();
             let approver = ctx.approver.clone();
             std::thread::spawn(move || {
@@ -363,6 +415,11 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         registry.register(Arc::new(crate::tools::TextToVideoTool));
                         registry.register(Arc::new(crate::tools::ImageToVideoTool));
                         registry.register(Arc::new(crate::tools::MediaJobStatusTool));
+                    }
+
+                    if hal_enabled {
+                        registry.register(Arc::new(crate::tools::YouTubeTranscriptTool::new()));
+                        registry.register(Arc::new(crate::tools::WebScrapeTool::new()));
                     }
                     let tool = registry
                         .get(&tool_name)
@@ -538,6 +595,239 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     "replyTo": request_id,
                     "error": e.to_string(),
                 }),
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        // GUI Shell model widget (thclaws.model.*). Gated by manifest
+        // permissions: `model.read` for get/list, `model.write` for set.
+        // A shell that doesn't declare them gets an error and <thc-model>
+        // renders nothing.
+        "gui_shell_model_get" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if !shell_has_permission(shell_id, "model.read") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'model.read' not granted in manifest",
+                })
+            } else {
+                let cfg = crate::config::AppConfig::load().unwrap_or_default();
+                let provider = cfg.detect_provider().unwrap_or("unknown");
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "result": {
+                        "provider": provider,
+                        "model": cfg.model,
+                        "writable": shell_has_permission(shell_id, "model.write"),
+                    },
+                })
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        "gui_shell_model_list" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let shell_id = msg
+                .get("shellId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !shell_has_permission(&shell_id, "model.read") {
+                (ctx.dispatch)(
+                    serde_json::json!({
+                        "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                        "error": "permission 'model.read' not granted in manifest",
+                    })
+                    .to_string(),
+                );
+            } else {
+                // Full cross-provider catalogue — the same grouped payload
+                // the main-app sidebar picker uses, so a shell can switch
+                // provider AND model. build_all_models_payload is async
+                // (live-polls local runtimes), so reply from a task.
+                let dispatch = ctx.dispatch.clone();
+                tokio::spawn(async move {
+                    let payload = crate::providers::build_all_models_payload().await;
+                    let groups = serde_json::from_str::<serde_json::Value>(&payload)
+                        .ok()
+                        .and_then(|v| v.get("groups").cloned())
+                        .unwrap_or_else(|| serde_json::Value::Array(vec![]));
+                    let cfg = crate::config::AppConfig::load().unwrap_or_default();
+                    let reply = serde_json::json!({
+                        "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                        "result": { "current": cfg.model, "groups": groups },
+                    });
+                    dispatch(reply.to_string());
+                });
+            }
+        }
+
+        "gui_shell_model_set" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let model = msg
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let reply = if !shell_has_permission(shell_id, "model.write") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'model.write' not granted in manifest",
+                })
+            } else if model.is_empty() {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "gui_shell_model_set: missing 'model'",
+                })
+            } else {
+                // Same path as the `model_set` arm: persist, reload, and
+                // broadcast provider_update so the sidebar + every shell's
+                // thclaws.model.onChange see the switch.
+                let mut project = crate::config::ProjectConfig::load().unwrap_or_default();
+                project.set_model(&model);
+                let _ = project.save();
+                let new_cfg = crate::config::AppConfig::load().unwrap_or_default();
+                let provider_name = new_cfg.detect_provider().unwrap_or("unknown");
+                let ready = crate::providers::provider_has_credentials(&new_cfg);
+                (ctx.dispatch)(
+                    serde_json::json!({
+                        "type": "provider_update",
+                        "provider": provider_name,
+                        "model": new_cfg.model,
+                        "provider_ready": ready,
+                    })
+                    .to_string(),
+                );
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::ReloadConfig);
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "result": { "ok": true, "model": new_cfg.model },
+                })
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        // Deterministic KMS API (thclaws.kms.*) — no LLM. Gated by
+        // `kms.read`. list = knowledge bases; browse = one base's pages.
+        "gui_shell_kms_list" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if !shell_has_permission(shell_id, "kms.read") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'kms.read' not granted in manifest",
+                })
+            } else {
+                let payload = crate::kms::build_update_payload();
+                let mut kmss = payload
+                    .get("kmss")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                // Enrich each base with a deterministic page count so a
+                // shell can render it without a browse round-trip per base.
+                for k in kmss.iter_mut() {
+                    if let Some(name) = k.get("name").and_then(|v| v.as_str()) {
+                        let pages = crate::kms::browse(name).map(|l| l.pages.len()).unwrap_or(0);
+                        k["pages"] = serde_json::json!(pages);
+                    }
+                }
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "result": { "kmss": kmss },
+                })
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        "gui_shell_kms_browse" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if !shell_has_permission(shell_id, "kms.read") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'kms.read' not granted in manifest",
+                })
+            } else {
+                match crate::kms::browse(name) {
+                    Some(l) => serde_json::json!({
+                        "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                        "result": { "kms": l.kms, "pages": l.pages, "sources": l.sources },
+                    }),
+                    None => serde_json::json!({
+                        "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                        "error": format!("no KMS named '{name}'"),
+                    }),
+                }
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        // Deterministic research-job API (thclaws.research.*) — no LLM.
+        // Gated by `research.read`. Reads the live job registry (running +
+        // recently-completed), the real source of {status, score, …}.
+        "gui_shell_research_list" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if !shell_has_permission(shell_id, "research.read") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'research.read' not granted in manifest",
+                })
+            } else {
+                let jobs: Vec<serde_json::Value> = crate::research::manager()
+                    .list()
+                    .iter()
+                    .map(job_view_json)
+                    .collect();
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "result": { "jobs": jobs },
+                })
+            };
+            (ctx.dispatch)(reply.to_string());
+        }
+
+        "gui_shell_research_get" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            let job_id = msg.get("jobId").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = if !shell_has_permission(shell_id, "research.read") {
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "error": "permission 'research.read' not granted in manifest",
+                })
+            } else {
+                let job = crate::research::manager()
+                    .get(job_id)
+                    .map(|v| job_view_json(&v))
+                    .unwrap_or(serde_json::Value::Null);
+                serde_json::json!({
+                    "type": "gui_shell_event", "sessionId": session_id, "replyTo": request_id,
+                    "result": { "job": job },
+                })
             };
             (ctx.dispatch)(reply.to_string());
         }
@@ -1144,6 +1434,63 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             (ctx.dispatch)(payload.to_string());
         }
 
+        // ── Phone-home tunnel wiring (dev-plan/44 Tier 1) ──────────
+        // The cloud-token pairing that writes `.thclaws/phone-home.json`
+        // is a follow-up; `phone_home_connect` reconnects an existing
+        // binding (the worker also auto-reconnects one on boot).
+        "phone_home_connect" => {
+            let payload = match crate::phone_home::PhoneHomeConfig::load() {
+                Ok(Some(cfg)) => {
+                    let _ = ctx
+                        .shared
+                        .input_tx
+                        .send(crate::shared_session::ShellInput::PhoneHomeConnect(cfg));
+                    serde_json::json!({ "type": "phone_home_connect_ack", "ok": true })
+                }
+                Ok(None) => serde_json::json!({
+                    "type": "phone_home_connect_ack",
+                    "ok": false,
+                    "error": "no phone-home binding on disk — pair first",
+                }),
+                Err(e) => serde_json::json!({
+                    "type": "phone_home_connect_ack",
+                    "ok": false,
+                    "error": e.to_string(),
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+        "phone_home_disconnect" => {
+            let _ = ctx
+                .shared
+                .input_tx
+                .send(crate::shared_session::ShellInput::PhoneHomeDisconnect);
+            let payload = serde_json::json!({
+                "type": "phone_home_disconnect_ack",
+                "ok": true,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+        "phone_home_pair" => {
+            // Exchange the stored cloud CLI token for a phone-home binding,
+            // then connect. The worker does the network round-trip; we
+            // ack immediately (with a clear error if not logged in).
+            let payload = if crate::cloud::token().is_some() {
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::PhoneHomePair);
+                serde_json::json!({ "type": "phone_home_pair_ack", "ok": true, "pending": true })
+            } else {
+                serde_json::json!({
+                    "type": "phone_home_pair_ack",
+                    "ok": false,
+                    "error": "log in to thClaws.cloud first (Settings → thClaws.cloud)",
+                })
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+
         // ── Telegram bridge wiring (dev-plan/29 Tier 1) ────────────
         // The GUI TelegramConnectModal hits these; the polling session
         // itself lives on the worker so its cancel token sits on one
@@ -1386,6 +1733,14 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         }
 
         "set_cwd" => {
+            // dev-plan/42: in a multiuser serve pod, switching the
+            // *process* cwd would relocate every tenant's working dir.
+            // Refuse — each user's root is fixed to their workspace-<id>/
+            // via the task-local scope. (Desktop / single-tenant serve is
+            // unaffected.)
+            if crate::workdir::is_multiuser() {
+                return true;
+            }
             if let Some(path) = msg.get("path").and_then(|v| v.as_str()) {
                 let p = std::path::Path::new(path);
                 if p.is_dir() {
@@ -1467,6 +1822,46 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let payload = serde_json::json!({
                 "type": "instructions_save_result",
                 "scope": scope,
+                "path": path,
+                "ok": ok,
+                "error": error,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // ── Agent editor (/agent new · /agent edit) ────────────────
+        "agent_save" => {
+            // Frontend AgentEditorModal submits the full `.md` body
+            // (YAML frontmatter + system prompt). Always write the
+            // project-scoped path `.thclaws/agents/<name>.md` — edits to
+            // a user-scoped or built-in agent land here as an override.
+            let raw_name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let body = msg.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let (ok, error, path) = match crate::agent_defs::sanitize_agent_name(raw_name) {
+                None => (
+                    false,
+                    "invalid agent name (letters, digits, '-' or '_' only)".to_string(),
+                    None,
+                ),
+                Some(name) => {
+                    let path = crate::agent_defs::AgentDefsConfig::project_agent_path(&name);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::write(&path, body) {
+                        Ok(()) => (true, String::new(), Some(path.display().to_string())),
+                        Err(e) => (false, e.to_string(), Some(path.display().to_string())),
+                    }
+                }
+            };
+            // Reload the worker's def snapshot so the new/edited agent is
+            // usable in-session (side-channel spawns + existence checks).
+            if ok {
+                let _ = ctx.shared.input_tx.send(ShellInput::AgentDefsChanged);
+            }
+            let payload = serde_json::json!({
+                "type": "agent_save_result",
+                "name": raw_name,
                 "path": path,
                 "ok": ok,
                 "error": error,
@@ -1783,6 +2178,8 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         "env_set": matches!(s.env_source, crate::secrets::KeySource::Environment),
                         "key_length": s.key_length,
                         "kind": s.kind,
+                        "featured": s.featured,
+                        "default_model": s.default_model,
                     })
                 })
                 .collect();
@@ -2424,6 +2821,105 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             (ctx.dispatch)(payload.to_string());
         }
 
+        // Mirror of team_enabled_get/set for the opt-in media-generation
+        // tools (`imageToolsEnabled` / `mediaToolsEnabled`). Off by
+        // default; the tools also self-hide without a GEMINI/GOOGLE key.
+        "media_tools_enabled_get" => {
+            let enabled = crate::config::ProjectConfig::load()
+                .and_then(|c| c.image_tools_enabled)
+                .unwrap_or(false);
+            let payload = serde_json::json!({
+                "type": "media_tools_enabled",
+                "enabled": enabled,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        "media_tools_enabled_set" => {
+            let enabled = msg
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut cfg = crate::config::ProjectConfig::load().unwrap_or_default();
+            cfg.image_tools_enabled = Some(enabled);
+            let (ok, error) = match cfg.save() {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e.to_string()),
+            };
+            let payload = serde_json::json!({
+                "type": "media_tools_enabled_result",
+                "enabled": enabled,
+                "ok": ok,
+                "error": error,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        "hal_enabled_get" => {
+            let enabled = crate::config::ProjectConfig::load()
+                .and_then(|c| c.hal_enabled)
+                .unwrap_or(false);
+            let payload = serde_json::json!({
+                "type": "hal_enabled",
+                "enabled": enabled,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        "hal_enabled_set" => {
+            let enabled = msg
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut cfg = crate::config::ProjectConfig::load().unwrap_or_default();
+            cfg.hal_enabled = Some(enabled);
+            let (ok, error) = match cfg.save() {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e.to_string()),
+            };
+            let payload = serde_json::json!({
+                "type": "hal_enabled_result",
+                "enabled": enabled,
+                "ok": ok,
+                "error": error,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // Browser tools (`browserEnabled`) — the INVERSE of the
+        // media/team toggles: opt-OUT, default ON. Same get/set shape so
+        // the Settings menu can flip it; the Playwright MCP is injected at
+        // startup, so a change needs a restart to add/remove its tools.
+        "browser_enabled_get" => {
+            let enabled = crate::config::ProjectConfig::load()
+                .and_then(|c| c.browser_enabled)
+                .unwrap_or(true);
+            let payload = serde_json::json!({
+                "type": "browser_enabled",
+                "enabled": enabled,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        "browser_enabled_set" => {
+            // Default to ON (true) on a malformed payload — matches the
+            // opt-out default so a bad message can't silently disable it.
+            let enabled = msg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut cfg = crate::config::ProjectConfig::load().unwrap_or_default();
+            cfg.browser_enabled = Some(enabled);
+            let (ok, error) = match cfg.save() {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e.to_string()),
+            };
+            let payload = serde_json::json!({
+                "type": "browser_enabled_result",
+                "enabled": enabled,
+                "ok": ok,
+                "error": error,
+            });
+            (ctx.dispatch)(payload.to_string());
+        }
+
         "openrouter_free_only_get" => {
             let enabled = crate::config::AppConfig::load()
                 .map(|c| c.openrouter_free_only)
@@ -2599,23 +3095,15 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let payload = serde_json::json!({
                 "type": "gateway_settings",
                 "base_url": crate::providers::thclaws_gateway::GATEWAY_BASE_URL,
-                "use_for": cfg.gateway_use_for,
+                "proxy": cfg.gateway_proxy,
+                "has_cli_token": crate::providers::thclaws_gateway::has_access_key(),
             });
             (ctx.dispatch)(payload.to_string());
         }
         "gateway_settings_set" => {
-            let use_for: Vec<String> = msg
-                .get("use_for")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let proxy = msg.get("proxy").and_then(|v| v.as_bool()).unwrap_or(false);
             let mut cfg = crate::config::ProjectConfig::load().unwrap_or_default();
-            cfg.set_gateway_use_for(use_for.clone());
+            cfg.set_gateway_proxy(proxy);
             let (ok, error) = match cfg.save() {
                 Ok(()) => (true, String::new()),
                 Err(e) => (false, e.to_string()),
@@ -2623,7 +3111,8 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let payload = serde_json::json!({
                 "type": "gateway_settings_result",
                 "base_url": crate::providers::thclaws_gateway::GATEWAY_BASE_URL,
-                "use_for": use_for,
+                "proxy": proxy,
+                "has_cli_token": crate::providers::thclaws_gateway::has_access_key(),
                 "ok": ok,
                 "error": error,
             });
@@ -3156,6 +3645,11 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     serde_json::json!({
                         "name": a.agent,
                         "status": a.status,
+                        // `alive=false` when the heartbeat is stale (crashed /
+                        // never booted) so the Team tab can flag it; the raw
+                        // status word alone freezes on its last value.
+                        "alive": a.agent == "lead" || a.status == "stopped" || !a.is_stale(),
+                        "last_heartbeat": a.last_heartbeat,
                         "task": a.current_task,
                         "output": output,
                     })
@@ -3726,6 +4220,132 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             (ctx.dispatch)(payload.to_string());
         }
 
+        // Upload a dropped file (Files-tab drag-and-drop). Content arrives
+        // base64-encoded so arbitrary binary (images, PDFs, …) round-trips
+        // intact — `file_write` is text-only. Sandbox-checked; refuses to
+        // clobber an existing name, like `file_create`. Echoes `id` so the
+        // frontend can match the result to its per-upload listener.
+        "file_upload" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let data_b64 = msg.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
+            {
+                Ok(path) => {
+                    if path.exists() {
+                        (false, Some("a file with that name already exists".into()))
+                    } else {
+                        use base64::Engine;
+                        match base64::engine::general_purpose::STANDARD.decode(data_b64) {
+                            Ok(bytes) => {
+                                let parent_made = match path.parent() {
+                                    Some(parent) => std::fs::create_dir_all(parent)
+                                        .map_err(|e| format!("mkdir parent: {e}")),
+                                    None => Ok(()),
+                                };
+                                match parent_made {
+                                    Err(e) => (false, Some(e)),
+                                    Ok(()) => match std::fs::write(&path, &bytes) {
+                                        Ok(()) => (true, None),
+                                        Err(e) => (false, Some(format!("write: {e}"))),
+                                    },
+                                }
+                            }
+                            Err(e) => (false, Some(format!("decode: {e}"))),
+                        }
+                    }
+                }
+                Err(e) => (false, Some(format!("access denied: {e}"))),
+            };
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "file_upload_result",
+                    "id": id,
+                    "path": raw_path,
+                    "ok": ok,
+                    "error": error,
+                })
+                .to_string(),
+            );
+        }
+
+        // Delete a file or folder (Files-tab entry context menu). Sandbox-
+        // checked; folders are removed recursively. Echoes `id` so the
+        // frontend matches the result to its per-delete listener.
+        "file_delete" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
+            {
+                Ok(path) => {
+                    if !path.exists() {
+                        (false, Some("path no longer exists".into()))
+                    } else {
+                        let res = if path.is_dir() {
+                            std::fs::remove_dir_all(&path)
+                        } else {
+                            std::fs::remove_file(&path)
+                        };
+                        match res {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, Some(format!("delete: {e}"))),
+                        }
+                    }
+                }
+                Err(e) => (false, Some(format!("access denied: {e}"))),
+            };
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "file_delete_result",
+                    "id": id,
+                    "path": raw_path,
+                    "ok": ok,
+                    "error": error,
+                })
+                .to_string(),
+            );
+        }
+
+        // Rename / move a file or folder (Files-tab entry context menu).
+        // Both endpoints are sandbox-checked; refuses to clobber an existing
+        // destination. Echoes `id` + the new path for the frontend listener.
+        "file_rename" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let from_raw = msg.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to_raw = msg.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            let (ok, error): (bool, Option<String>) = match (
+                crate::sandbox::Sandbox::check(from_raw),
+                crate::sandbox::Sandbox::check(to_raw),
+            ) {
+                (Ok(from), Ok(to)) => {
+                    if !from.exists() {
+                        (false, Some("source no longer exists".into()))
+                    } else if to.exists() {
+                        (
+                            false,
+                            Some("a file or folder with that name already exists".into()),
+                        )
+                    } else {
+                        match std::fs::rename(&from, &to) {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, Some(format!("rename: {e}"))),
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
+            };
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "file_rename_result",
+                    "id": id,
+                    "to": to_raw,
+                    "ok": ok,
+                    "error": error,
+                })
+                .to_string(),
+            );
+        }
+
         // Create a new directory (Files-tab explorer context menu).
         // Sandbox-checked; refuses to clobber an existing path.
         "file_mkdir" => {
@@ -3817,9 +4437,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let (ok, error) = if id.is_empty() {
                 (false, "id required".to_string())
             } else {
-                match crate::session::SessionStore::default_path()
-                    .map(crate::session::SessionStore::new)
-                {
+                match ipc_session_store(ctx) {
                     Some(store) => match store.rename(id, title) {
                         Ok(_) => (true, String::new()),
                         Err(e) => (false, e.to_string()),
@@ -3844,8 +4462,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         title: title.to_string(),
                     },
                 );
-                let store = crate::session::SessionStore::default_path()
-                    .map(crate::session::SessionStore::new);
+                let store = ipc_session_store(ctx);
                 (ctx.dispatch)(crate::shared_session::build_session_list(&store, ""));
             }
         }
@@ -3856,8 +4473,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             // `initial_state` snapshot already passed — answer with a
             // fresh list so the history isn't blank until the next
             // worker-side push.
-            let store =
-                crate::session::SessionStore::default_path().map(crate::session::SessionStore::new);
+            let store = ipc_session_store(ctx);
             (ctx.dispatch)(crate::shared_session::build_session_list(&store, ""));
         }
 
@@ -3866,9 +4482,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let (ok, error) = if id.is_empty() {
                 (false, "id required".to_string())
             } else {
-                match crate::session::SessionStore::default_path()
-                    .map(crate::session::SessionStore::new)
-                {
+                match ipc_session_store(ctx) {
                     Some(store) => match store.delete(id) {
                         Ok(()) => (true, String::new()),
                         Err(e) => (false, e.to_string()),
@@ -3891,8 +4505,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         id: id.to_string(),
                     },
                 );
-                let store = crate::session::SessionStore::default_path()
-                    .map(crate::session::SessionStore::new);
+                let store = ipc_session_store(ctx);
                 (ctx.dispatch)(crate::shared_session::build_session_list(&store, ""));
             }
         }

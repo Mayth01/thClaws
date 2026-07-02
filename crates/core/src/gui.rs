@@ -470,13 +470,19 @@ fn serve_gui_shell_asset(
 /// manually. If no `<head>` is present (rare — shells are encouraged to
 /// declare one), prepend a minimal head wrapper at the top of the body.
 fn inject_bridge_script(html: &[u8]) -> Vec<u8> {
-    const TAG: &[u8] = b"<script src=\"thclaws://localhost/gui-shell-bridge.js\"></script>";
+    // Bridge (external, custom-protocol asset) + the shared theme/chrome
+    // runtime inlined right after it — same head injection in every serve
+    // path (Mode A here, Mode B/C in gui_shell::serve).
+    let mut tag: Vec<u8> =
+        b"<script src=\"thclaws://localhost/gui-shell-bridge.js\"></script>".to_vec();
+    tag.extend_from_slice(crate::gui_shell::shared_chrome_head().as_bytes());
+    let tag = tag.as_slice();
     let lower = html.to_ascii_lowercase();
     if let Some(idx) = find_subslice(&lower, b"<head>") {
         let insert_at = idx + b"<head>".len();
-        let mut out = Vec::with_capacity(html.len() + TAG.len());
+        let mut out = Vec::with_capacity(html.len() + tag.len());
         out.extend_from_slice(&html[..insert_at]);
-        out.extend_from_slice(TAG);
+        out.extend_from_slice(tag);
         out.extend_from_slice(&html[insert_at..]);
         out
     } else if let Some(idx) = find_subslice(&lower, b"<head ") {
@@ -486,17 +492,17 @@ fn inject_bridge_script(html: &[u8]) -> Vec<u8> {
             .position(|&b| b == b'>')
             .map(|p| idx + p + 1)
             .unwrap_or(idx);
-        let mut out = Vec::with_capacity(html.len() + TAG.len());
+        let mut out = Vec::with_capacity(html.len() + tag.len());
         out.extend_from_slice(&html[..after_open]);
-        out.extend_from_slice(TAG);
+        out.extend_from_slice(tag);
         out.extend_from_slice(&html[after_open..]);
         out
     } else {
         // No head — prepend one. Wraps the bridge in <head> so a strict
         // parser still treats the rest as body.
-        let mut out = Vec::with_capacity(html.len() + TAG.len() + b"<head></head>".len());
+        let mut out = Vec::with_capacity(html.len() + tag.len() + b"<head></head>".len());
         out.extend_from_slice(b"<head>");
-        out.extend_from_slice(TAG);
+        out.extend_from_slice(tag);
         out.extend_from_slice(b"</head>");
         out.extend_from_slice(html);
         out
@@ -558,10 +564,12 @@ fn request_gui_shutdown(
         }
     }
     let _ = shared.input_tx.send(ShellInput::SaveAndQuit);
-    // Kill any spawned teammate processes.
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "team-agent"])
-        .status();
+    // Kill ONLY this session's teammate processes (scoped by absolute
+    // --team-dir). The old broad `pkill -f team-agent` killed teammates of
+    // other thClaws sessions/projects. Teammates run in tmux-server-owned
+    // panes, so they are NOT reclaimed when the GUI process exits — the
+    // explicit scoped kill is required.
+    crate::team::kill_my_teammates();
     // Snapshot browser cookies and kill the engine-managed Chromium so
     // it doesn't orphan — a surviving orphan breaks the next launch's
     // playwright-mcp CDP attach ("Browser context management is not
@@ -795,7 +803,7 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                             "type": "approval_request",
                             "id": req.id,
                             "tool_name": req.tool_name,
-                            "input": req.input,
+                            "input": crate::tool_display::redact_json_value(&req.input),
                             "summary": req.summary,
                             "originator": req.originator,
                         });
@@ -808,7 +816,7 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                     "type": "approval_request",
                     "id": req.id,
                     "tool_name": req.tool_name,
-                    "input": req.input,
+                    "input": crate::tool_display::redact_json_value(&req.input),
                     "summary": req.summary,
                     "originator": req.originator,
                 });
@@ -913,6 +921,12 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                                 "gif" => "image/gif",
                                 "webp" => "image/webp",
                                 "ico" => "image/x-icon",
+                                // PDFs render in an <iframe src=/file-asset>;
+                                // the WebView only invokes its built-in PDF
+                                // viewer when the Content-Type is correct —
+                                // octet-stream gave a blank/black pane.
+                                "pdf" => "application/pdf",
+                                "epub" => "application/epub+zip",
                                 "woff" => "font/woff",
                                 "woff2" => "font/woff2",
                                 "ttf" => "font/ttf",

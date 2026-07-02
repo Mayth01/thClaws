@@ -10,13 +10,13 @@ import { BrowserView } from "./components/BrowserView";
 import { LoginButton } from "./components/LoginButton";
 import { RunningChip } from "./components/RunningChip";
 import { useBusyState } from "./hooks/useBusyState";
+import { useTheme } from "./hooks/useTheme";
 import { Sidebar } from "./components/Sidebar";
 import { PlanSidebar } from "./components/PlanSidebar";
 import { GoalSidebar } from "./components/GoalSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
 import { BackgroundAgentsSidebar } from "./components/BackgroundAgentsSidebar";
-import { TeamStatusSidebar } from "./components/TeamStatusSidebar";
 import {
   KmsBrowserSidebar,
   type ViewerTarget,
@@ -32,6 +32,8 @@ import { InstructionsEditorModal } from "./components/InstructionsEditorModal";
 import { SecretsBackendDialog } from "./components/SecretsBackendDialog";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ScheduleAddModal } from "./components/ScheduleAddModal";
+import { AgentEditorModal } from "./components/AgentEditorModal";
+import { MarketplaceModal } from "./components/MarketplaceModal";
 import { ModelPickerModal, type PickerModel } from "./components/ModelPickerModal";
 import { ContextWarningBanner } from "./components/ContextWarningBanner";
 import { useEditingShortcuts } from "./hooks/useEditingShortcuts";
@@ -414,6 +416,11 @@ export default function App() {
   // to paste.
   useEditingShortcuts();
 
+  // Lets a full-screen GUI shell flip the app theme from its own navbar
+  // (the host's theme switch is hidden in full-screen). Persists + syncs
+  // app-wide, same as Settings → Theme.
+  const { setMode } = useTheme();
+
   // dev-plan/36 — auto-attach to the right session on tab open. Two
   // cases, handled by a SINGLE auto-load that fires ONCE per mount:
   //
@@ -464,6 +471,16 @@ export default function App() {
     // The engine sends sessions sorted most-recent-first (per
     // SessionStore::list ordering). Skip empty ones so a freshly-
     // spawned default session doesn't shadow a real prior session.
+    //
+    // Desktop is excluded: a fresh app launch should land on the clean
+    // session the worker just minted, NOT silently inherit the previous
+    // conversation's history (otherwise `session_load` runs the engine's
+    // LoadSession → agent.set_history(previous), and the agent answers
+    // "what were we talking about?" from the old chat even though the UI
+    // shows a new session). Case 1 still reconnects to an actively-busy
+    // agent. This auto-resume stays for the --serve/web surface, where
+    // reopening a browser tab reconnects to a still-running engine.
+    if (typeof window !== "undefined" && window.ipc) return;
     if (!knownSessions.length) return;
     const target = knownSessions.find((s) => (s.messages ?? 0) > 0);
     if (!target) return;
@@ -542,6 +559,11 @@ export default function App() {
         setExitControlClaimed(true);
         return;
       }
+      // Shell asked to switch the app theme (its navbar theme toggle).
+      if (data.type === "ui" && data.key === "set-theme") {
+        if (data.mode === "light" || data.mode === "dark") setMode(data.mode);
+        return;
+      }
       if (data.type !== "hotkey") return;
       // Explicit exit (shell's own exit button) vs toggle (⌘⇧U).
       if (data.key === "exit-fullscreen-ui") {
@@ -560,7 +582,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown, { capture: true });
       window.removeEventListener("message", onMessage);
     };
-  }, []);
+  }, [setMode]);
 
   const [started, setStarted] = useState(false);
   const [currentCwd, setCurrentCwd] = useState("");
@@ -664,6 +686,10 @@ export default function App() {
   // Engine-managed Playwright browser (docs/browser Phase 1). The tab
   // only appears when `browserEnabled` is set in settings.json.
   const [browserEnabled, setBrowserEnabled] = useState(false);
+  // Mobile-only: the sidebar is an off-canvas drawer below the `sm`
+  // breakpoint (toggled by the hamburger in the tab bar). On `sm:`+ it's
+  // the normal inline column, so this flag is ignored there.
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   useEffect(() => {
     const unsub = subscribe((msg) => {
@@ -692,17 +718,24 @@ export default function App() {
         send({ type: "team_enabled_get" });
         send({ type: "shell_tab_enabled_get" });
         send({ type: "browser_status_get" });
-      } else if (
-        msg.type === "initial_state" &&
-        typeof msg.team_enabled === "boolean"
-      ) {
-        // #95(c): the explicit `team_enabled_get` below races the WS
-        // CONNECTING state on first mount in --serve mode — wsSend
-        // drops the message if the socket isn't OPEN yet. initial_state
-        // fires on every WS (re)connect from the backend, so picking it
-        // up here heals the Team-tab-hidden race without requiring the
-        // user to open Settings to incidentally re-trigger the get.
-        setTeamEnabled(msg.team_enabled as boolean);
+      } else if (msg.type === "initial_state") {
+        // #95(c) + #168: the explicit `*_get` requests below race the WS
+        // CONNECTING state on first mount in --serve mode — wsSend drops
+        // the message if the socket isn't OPEN yet (far more likely over
+        // a high-latency tunnel like ngrok, which hid these tabs there
+        // but not on localhost). initial_state fires on every WS
+        // (re)connect from the backend, so reading the tab-visibility
+        // flags here self-heals the Team/Shell/Browser tabs regardless
+        // of WS timing — no need to re-trigger the get via Settings.
+        if (typeof msg.team_enabled === "boolean") {
+          setTeamEnabled(msg.team_enabled as boolean);
+        }
+        if (typeof msg.shell_tab_enabled === "boolean") {
+          setShellTabEnabled(msg.shell_tab_enabled as boolean);
+        }
+        if (typeof msg.browser_enabled === "boolean") {
+          setBrowserEnabled(msg.browser_enabled as boolean);
+        }
       }
     });
     send({ type: "team_enabled_get" });
@@ -766,6 +799,12 @@ export default function App() {
   const renderTab = fullscreen ? "ui" : effectiveTab;
 
   return (
+    // h-[100dvh] (dynamic viewport height), not h-screen (100vh): on mobile
+    // Chrome/Safari 100vh is the *large* viewport (address bar hidden), so
+    // when the address bar is visible the container overshoots and the top
+    // tab bar / bottom input get clipped behind the browser chrome. dvh
+    // tracks the actual visible height as the bar shows/hides (issue #168;
+    // Chrome 108+ / Safari 15.4+ — all current mobile devices).
     <div className="flex flex-col h-[100dvh]">
       <FrontendReadyBeacon />
       {fullscreen && (
@@ -783,16 +822,19 @@ export default function App() {
           borderColor: "var(--border)",
         }}
       >
-        {/* Hamburger — mobile only, opens sidebar drawer */}
+        {/* Hamburger — opens the sidebar drawer on mobile only. */}
         <button
-          className="sm:hidden p-2 flex items-center justify-center shrink-0"
           onClick={() => setSidebarOpen((v) => !v)}
+          className="sm:hidden flex items-center justify-center p-2 shrink-0"
           title="Menu"
+          aria-label="Toggle sidebar"
           style={{ color: "var(--text-secondary)" }}
         >
           <Menu size={18} />
         </button>
-        <div className="flex min-w-0 flex-1 overflow-x-auto" style={{ scrollbarWidth: "none" }}>
+        {/* Tabs — horizontally scrollable when they don't fit (mobile);
+            labels collapse to icons below `sm`. */}
+        <div className="flex items-center overflow-x-auto no-scrollbar">
           {TABS.map((tab) => (
             <button
               key={tab.id}
@@ -806,7 +848,7 @@ export default function App() {
                 setBrowsingKms(null);
                 setGraphKms(null);
               }}
-              className="flex items-center gap-1.5 px-3 sm:px-4 py-2 text-xs font-medium transition-colors shrink-0"
+              className="flex items-center gap-1.5 px-3 sm:px-4 py-2.5 sm:py-2 text-xs font-medium transition-colors shrink-0"
               style={{
                 color:
                   effectiveTab === tab.id
@@ -825,39 +867,61 @@ export default function App() {
             </button>
           ))}
         </div>
-        <div className="flex items-center shrink-0">
-          <RunningChip />
-          <button
-            onClick={() => {
-              setActiveTab("ui");
-              setFullscreen(true);
-            }}
-            className="flex items-center justify-center p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
-            title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
-            style={{ color: "var(--text-secondary)", opacity: 0.7 }}
-          >
-            <Maximize2 size={14} />
-          </button>
-          {/* Hide the SSO Sign-in button on any cloud-hosted workspace
-              (gateway OR BYOK). The engine returns "hosted" from
-              secrets_backend_get whenever THCLAWS_WORKSPACE_ID (or
-              THCLAWS_GATEWAY_API_KEY) is set — the visitor is already
-              authenticated at the cloud-routing layer, so a second SSO
-              flow inside the workspace is just noise. Local desktop
-              installs keep the button. */}
-          {secretsBackend !== "hosted" && <LoginButton />}
-        </div>
+        <div className="flex-1" />
+        <RunningChip />
+        <button
+          onClick={() => {
+            setActiveTab("ui");
+            setFullscreen(true);
+          }}
+          className="flex items-center justify-center p-2 sm:p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
+          title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
+          style={{ color: "var(--text-secondary)", opacity: 0.7 }}
+        >
+          <Maximize2 size={14} />
+        </button>
+        {/* Hide the SSO Sign-in button on any cloud-hosted workspace
+            (gateway OR BYOK). The engine returns "hosted" from
+            secrets_backend_get whenever THCLAWS_WORKSPACE_ID (or
+            THCLAWS_GATEWAY_API_KEY) is set — the visitor is already
+            authenticated at the cloud-routing layer, so a second SSO
+            flow inside the workspace is just noise. Local desktop
+            installs keep the button. */}
+        {secretsBackend !== "hosted" && <LoginButton />}
       </div>
       )}
 
       {/* Main content */}
       <div className="flex flex-1 min-h-0">
         {!fullscreen && (
-          <Sidebar
-            isOpen={sidebarOpen}
-            onClose={() => setSidebarOpen(false)}
-            onBrowseKms={(name) => setBrowsingKms(name)}
-          />
+          <>
+            {/* Drawer backdrop (mobile only) — tap to dismiss. */}
+            {sidebarOpen && (
+              <div
+                className="fixed inset-0 z-30 sm:hidden"
+                style={{ background: "rgba(0,0,0,0.45)" }}
+                onClick={() => setSidebarOpen(false)}
+              />
+            )}
+            {/* Sidebar: off-canvas slide-in drawer below `sm`, normal
+                inline column at `sm:`+. `flex` lets the inner Sidebar
+                stretch to full height inside the fixed drawer. */}
+            <div
+              className={
+                "flex z-40 max-sm:fixed max-sm:inset-y-0 max-sm:left-0 max-sm:shadow-2xl max-sm:transition-transform " +
+                (sidebarOpen
+                  ? "max-sm:translate-x-0"
+                  : "max-sm:-translate-x-full")
+              }
+            >
+              <Sidebar
+                onBrowseKms={(name) => {
+                  setBrowsingKms(name);
+                  setSidebarOpen(false);
+                }}
+              />
+            </div>
+          </>
         )}
         <div className="flex-1 min-w-0 relative">
           {/* Keep every tab panel mounted AND full-sized via absolute+inset-0.
@@ -918,8 +982,6 @@ export default function App() {
         <ResearchSidebar />
         {/* Background-agents sidebar. */}
         <BackgroundAgentsSidebar />
-        {/* Team status sidebar — shows active teammates, jibi animation, pause/resume. */}
-        <TeamStatusSidebar />
         {/* KMS browser sidebar (M6.39.9). */}
         {browsingKms && (
           <KmsBrowserSidebar
@@ -962,7 +1024,7 @@ export default function App() {
             setStarted(false);
             setCurrentCwd("");
           }}
-          className="p-1 rounded hover:bg-white/10 transition-colors"
+          className="p-2 sm:p-1 rounded hover:bg-white/10 transition-colors"
           title="Change working directory"
           style={{ flexShrink: 0 }}
         >
@@ -976,7 +1038,7 @@ export default function App() {
           <button
             ref={settingsButtonRef}
             onClick={() => setShowSettingsMenu((v) => !v)}
-            className="p-1 rounded hover:bg-white/10 transition-colors"
+            className="p-2 sm:p-1 rounded hover:bg-white/10 transition-colors"
             title="Settings"
           >
             <Settings size={14} style={{ opacity: 0.7 }} />
@@ -1023,6 +1085,8 @@ export default function App() {
       )}
       <ApprovalModal />
       <ScheduleAddModal />
+      <AgentEditorModal />
+      <MarketplaceModal />
       <ContextWarningBanner />
       {modelPicker && (
         <ModelPickerModal

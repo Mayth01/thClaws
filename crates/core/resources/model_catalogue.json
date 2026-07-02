@@ -1,75 +1,8 @@
 {
   "schema": 4,
   "source": "baseline 2026-06-10 — pricing synced from LiteLLM (github.com/BerriAI/litellm)",
-  "fetched_at": "2026-06-14T00:00:00Z",
+  "fetched_at": "2026-06-30T00:00:00Z",
   "providers": {
-    "agentic-press": {
-      "list_url": "https://llm.artech.cloud/v1/models",
-      "default_context": 128000,
-      "models": {
-        "ap/deepseek-3.2": {
-          "context": 131072,
-          "max_output": 65536,
-          "source": "https://openrouter.ai/api/v1/models (via deepseek/deepseek-v3.2)",
-          "verified_at": "2026-04-25"
-        },
-        "ap/gemma4-12b": {
-          "context": 128000,
-          "source": "https://llm.artech.cloud/v1/models",
-          "verified_at": "2026-06-02"
-        },
-        "ap/gemma4-26b": {
-          "context": 262144,
-          "max_output": 32768,
-          "source": "derived:google/gemma-4-26b-a4b-it",
-          "verified_at": "2026-04-25"
-        },
-        "ap/gemma4-31b": {
-          "context": 262144,
-          "max_output": 32768,
-          "source": "derived:google/gemma-4-31b-it",
-          "verified_at": "2026-04-25"
-        },
-        "ap/glm-5.1": {
-          "context": 202752,
-          "max_output": 65535,
-          "source": "https://openrouter.ai/api/v1/models (via z-ai/glm-5.1)",
-          "verified_at": "2026-04-25"
-        },
-        "ap/kimi-k2.5": {
-          "context": 262144,
-          "max_output": 65535,
-          "source": "https://openrouter.ai/api/v1/models (via moonshotai/kimi-k2.5)",
-          "verified_at": "2026-04-25"
-        },
-        "ap/qwen3.6-plus": {
-          "context": 1000000,
-          "max_output": 65536,
-          "source": "https://openrouter.ai/api/v1/models (via qwen/qwen3.6-plus)",
-          "verified_at": "2026-04-25"
-        },
-        "ap/thaillm-kbtg": {
-          "context": 128000,
-          "source": "agentic-press operator note",
-          "verified_at": "2026-04-25"
-        },
-        "ap/thaillm-openthaigpt": {
-          "context": 128000,
-          "source": "agentic-press operator note",
-          "verified_at": "2026-04-25"
-        },
-        "ap/thaillm-pathumma": {
-          "context": 128000,
-          "source": "agentic-press operator note",
-          "verified_at": "2026-04-25"
-        },
-        "ap/thaillm-typhoon": {
-          "context": 128000,
-          "source": "agentic-press operator note",
-          "verified_at": "2026-04-25"
-        }
-      }
-    },
     "anthropic": {
       "list_url": "https://api.anthropic.com/v1/models",
       "default_context": 200000,
@@ -376,7 +309,8 @@
         "dashscope/ccai-pro": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         },
         "dashscope/deepseek-v3.2": {
           "context": 131072,
@@ -405,6 +339,20 @@
           "verified_at": "2026-06-09",
           "input_per_mtok": 0.86,
           "output_per_mtok": 3.154
+        },
+        "dashscope/glm-5.2": {
+          "context": 131072,
+          "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models + manual:glm-5.2",
+          "verified_at": "2026-06-26",
+          "input_per_mtok": 0.86,
+          "output_per_mtok": 3.154
+        },
+        "dashscope/kimi-k2.7-code": {
+          "context": 131072,
+          "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models + manual:kimi-k2.7-code",
+          "verified_at": "2026-06-26",
+          "input_per_mtok": 0.574,
+          "output_per_mtok": 3.011
         },
         "dashscope/qvq-max": {
           "context": 131072,
@@ -572,11 +520,6 @@
           "input_per_mtok": 0.21,
           "output_per_mtok": 0.63
         },
-        "dashscope/qwen2-7b-instruct": {
-          "context": 131072,
-          "source": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models (context unverified)",
-          "verified_at": "2026-05-13"
-        },
         "dashscope/qwen3-14b": {
           "context": 131072,
           "source": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models (context unverified) + manual:qwen3-14b",
@@ -643,22 +586,26 @@
         "dashscope/qwen3-asr-flash-2026-02-10": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         },
         "dashscope/qwen3-asr-flash-realtime": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         },
         "dashscope/qwen3-asr-flash-realtime-2025-10-27": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         },
         "dashscope/qwen3-asr-flash-realtime-2026-02-10": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         },
         "dashscope/qwen3-coder-480b-a35b-instruct": {
           "context": 131072,
@@ -705,12 +652,14 @@
         "dashscope/qwen3-livetranslate-flash": {
           "context": 131072,
           "source": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models (context unverified)",
-          "verified_at": "2026-05-13"
+          "verified_at": "2026-05-13",
+          "chat": false
         },
         "dashscope/qwen3-livetranslate-flash-2025-12-01": {
           "context": 131072,
           "source": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models (context unverified)",
-          "verified_at": "2026-05-13"
+          "verified_at": "2026-05-13",
+          "chat": false
         },
         "dashscope/qwen3-livetranslate-flash-realtime": {
           "context": 131072,
@@ -820,7 +769,8 @@
         "dashscope/qwen3-s2s-flash-realtime": {
           "context": 131072,
           "source": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models (context unverified)",
-          "verified_at": "2026-05-13"
+          "verified_at": "2026-05-13",
+          "chat": false
         },
         "dashscope/qwen3-vl-235b-a22b-instruct": {
           "context": 131072,
@@ -1126,7 +1076,8 @@
         "dashscope/tongyi-tingwu-slp": {
           "context": 131072,
           "source": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         }
       }
     },
@@ -1327,7 +1278,8 @@
         "gemini-robotics-er-1.6-preview": {
           "context": 1000000,
           "source": "https://generativelanguage.googleapis.com/v1beta/models",
-          "verified_at": "2026-06-02"
+          "verified_at": "2026-06-02",
+          "chat": false
         }
       }
     },
@@ -1395,10 +1347,10 @@
         },
         "minimax/MiniMax-M3": {
           "context": 200000,
-          "source": "https://api.minimax.io/v1/models + litellm:minimax/MiniMax-M3",
-          "verified_at": "2026-06-10",
-          "input_per_mtok": 0.6,
-          "output_per_mtok": 2.4,
+          "source": "https://api.minimax.io/v1/models + litellm:MiniMax-M3",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.3,
+          "output_per_mtok": 1.2,
           "cached_input_per_mtok": 0.12
         }
       }
@@ -2027,11 +1979,6 @@
       "list_url": "https://ollama.com/v1/models",
       "default_context": 262144,
       "models": {
-        "ollama-cloud/cogito-2.1:671b": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
         "ollama-cloud/deepseek-v3.1:671b": {
           "context": 262144,
           "source": "https://ollama.com/v1/models (context unverified)",
@@ -2044,13 +1991,17 @@
         },
         "ollama-cloud/deepseek-v4-flash": {
           "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
+          "source": "https://ollama.com/v1/models (context unverified) + litellm:deepseek-v4-flash",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.14,
+          "output_per_mtok": 0.28
         },
         "ollama-cloud/deepseek-v4-pro": {
           "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-27"
+          "source": "https://ollama.com/v1/models (context unverified) + litellm:deepseek-v4-pro",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.435,
+          "output_per_mtok": 0.87
         },
         "ollama-cloud/devstral-2:123b": {
           "context": 262144,
@@ -2090,11 +2041,6 @@
           "source": "https://ollama.com/v1/models (context unverified)",
           "verified_at": "2026-04-26"
         },
-        "ollama-cloud/glm-4.6": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
         "ollama-cloud/glm-4.7": {
           "context": 262144,
           "source": "https://ollama.com/v1/models (context unverified)",
@@ -2110,17 +2056,17 @@
           "source": "https://ollama.com/v1/models (context unverified)",
           "verified_at": "2026-04-26"
         },
+        "ollama-cloud/glm-5.2": {
+          "context": 262144,
+          "source": "https://ollama.com/v1/models",
+          "verified_at": "2026-06-17"
+        },
         "ollama-cloud/gpt-oss:120b": {
           "context": 262144,
           "source": "https://ollama.com/v1/models (context unverified)",
           "verified_at": "2026-04-26"
         },
         "ollama-cloud/gpt-oss:20b": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
-        "ollama-cloud/kimi-k2-thinking": {
           "context": 262144,
           "source": "https://ollama.com/v1/models (context unverified)",
           "verified_at": "2026-04-26"
@@ -2139,16 +2085,6 @@
           "context": 262144,
           "source": "https://ollama.com/v1/models",
           "verified_at": "2026-06-13"
-        },
-        "ollama-cloud/kimi-k2:1t": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
-        "ollama-cloud/minimax-m2": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
         },
         "ollama-cloud/minimax-m2.1": {
           "context": 262144,
@@ -2211,21 +2147,6 @@
           "verified_at": "2026-04-26"
         },
         "ollama-cloud/qwen3-coder:480b": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
-        "ollama-cloud/qwen3-next:80b": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
-        "ollama-cloud/qwen3-vl:235b": {
-          "context": 262144,
-          "source": "https://ollama.com/v1/models (context unverified)",
-          "verified_at": "2026-04-26"
-        },
-        "ollama-cloud/qwen3-vl:235b-instruct": {
           "context": 262144,
           "source": "https://ollama.com/v1/models (context unverified)",
           "verified_at": "2026-04-26"
@@ -2928,13 +2849,17 @@
       "models": {
         "opencode-go/deepseek-v4-flash": {
           "context": 131072,
-          "source": "https://opencode.ai/zen/go/v1/models (context unverified)",
-          "verified_at": "2026-05-14"
+          "source": "https://opencode.ai/zen/go/v1/models (context unverified) + litellm:deepseek-v4-flash",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.14,
+          "output_per_mtok": 0.28
         },
         "opencode-go/deepseek-v4-pro": {
           "context": 131072,
-          "source": "https://opencode.ai/zen/go/v1/models (context unverified)",
-          "verified_at": "2026-05-14"
+          "source": "https://opencode.ai/zen/go/v1/models (context unverified) + litellm:deepseek-v4-pro",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.435,
+          "output_per_mtok": 0.87
         },
         "opencode-go/glm-5": {
           "context": 131072,
@@ -2945,6 +2870,11 @@
           "context": 202752,
           "source": "https://opencode.ai/zen/go/v1/models (context: Z.ai GLM-4.6 spec; GLM-5 family carries the same window)",
           "verified_at": "2026-05-14"
+        },
+        "opencode-go/glm-5.2": {
+          "context": 131072,
+          "source": "https://opencode.ai/zen/go/v1/models",
+          "verified_at": "2026-06-20"
         },
         "opencode-go/hy3-preview": {
           "context": 131072,
@@ -5359,8 +5289,17 @@
           "verified_at": "2026-06-10",
           "free": false,
           "chat": true,
-          "input_per_mtok": -1000000.0,
-          "output_per_mtok": -1000000.0
+          "tier_billed": true,
+          "comment": "Variable-priced router — actual cost depends on the model Fusion routes to; tier_billed so cost reports as unknown rather than a sentinel."
+        },
+        "openrouter/fusion+": {
+          "context": 128000,
+          "source": "manual: thClaws pseudo-model (configurable Fusion; engine attaches openrouter:fusion tool)",
+          "verified_at": "2026-06-14",
+          "free": false,
+          "chat": true,
+          "tier_billed": true,
+          "comment": "Variable-priced router — tier_billed (see openrouter/fusion)."
         },
         "openrouter/fusion+": {
           "context": 128000,
@@ -7191,6 +7130,27 @@
           "cached_input_per_mtok": 0.11,
           "cache_creation_per_mtok": 0
         },
+        "zai/glm-4.7": {
+          "context": 200000,
+          "source": "https://api.z.ai/api/coding/paas/v4/models + litellm:glm-4.7",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.6,
+          "output_per_mtok": 2.2
+        },
+        "zai/glm-5": {
+          "context": 200000,
+          "source": "https://api.z.ai/api/coding/paas/v4/models + litellm:glm-5",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.0,
+          "output_per_mtok": 3.2
+        },
+        "zai/glm-5-turbo": {
+          "context": 131072,
+          "source": "https://api.z.ai/api/coding/paas/v4/models + manual:glm-5-turbo",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.2,
+          "output_per_mtok": 4.0
+        },
         "zai/glm-5.1": {
           "context": 202752,
           "max_output": 65535,
@@ -7198,6 +7158,138 @@
           "verified_at": "2026-06-10",
           "input_per_mtok": 1.4,
           "output_per_mtok": 4.4
+        },
+        "zai/glm-5.2": {
+          "context": 1000000,
+          "max_output": 131072,
+          "source": "https://docs.z.ai/guides/llm/glm-5.2 + manual:glm-5.2",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.4,
+          "output_per_mtok": 4.4
+        }
+      }
+    },
+    "xai": {
+      "list_url": "https://api.x.ai/v1/models",
+      "default_context": 262144,
+      "models": {
+        "xai/grok-4.20-0309-non-reasoning": {
+          "context": 262144,
+          "source": "https://api.x.ai/v1/models + manual:grok-4.20-0309-non-reasoning",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.25,
+          "output_per_mtok": 2.5
+        },
+        "xai/grok-4.20-0309-reasoning": {
+          "context": 2000000,
+          "source": "https://api.x.ai/v1/models + litellm:grok-4.20-0309-reasoning",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 2.0,
+          "output_per_mtok": 6.0
+        },
+        "xai/grok-4.20-multi-agent-0309": {
+          "context": 262144,
+          "source": "https://api.x.ai/v1/models + manual:grok-4.20-multi-agent-0309",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.25,
+          "output_per_mtok": 2.5
+        },
+        "xai/grok-4.3": {
+          "context": 1000000,
+          "source": "https://api.x.ai/v1/models + litellm:grok-4.3",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.25,
+          "output_per_mtok": 2.5
+        },
+        "xai/grok-build-0.1": {
+          "context": 262144,
+          "source": "https://api.x.ai/v1/models + manual:grok-build-0.1",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.0,
+          "output_per_mtok": 2.0
+        }
+      }
+    },
+    "moonshot": {
+      "list_url": "https://api.moonshot.ai/v1/models",
+      "default_context": 262144,
+      "models": {
+        "moonshot/kimi-k2.5": {
+          "context": 262144,
+          "source": "https://api.moonshot.ai/v1/models + litellm:kimi-k2.5",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.6,
+          "output_per_mtok": 3.0
+        },
+        "moonshot/kimi-k2.6": {
+          "context": 262144,
+          "source": "https://api.moonshot.ai/v1/models + litellm:kimi-k2.6",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.95,
+          "output_per_mtok": 4.0
+        },
+        "moonshot/kimi-k2.7-code": {
+          "context": 262144,
+          "source": "https://api.moonshot.ai/v1/models + manual:kimi-k2.7-code",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.95,
+          "output_per_mtok": 4.0
+        },
+        "moonshot/kimi-k2.7-code-highspeed": {
+          "context": 262144,
+          "source": "https://api.moonshot.ai/v1/models + manual:kimi-k2.7-code-highspeed",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.9,
+          "output_per_mtok": 8.0
+        },
+        "moonshot/moonshot-v1-128k": {
+          "context": 131072,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-128k",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 2.0,
+          "output_per_mtok": 5.0
+        },
+        "moonshot/moonshot-v1-128k-vision-preview": {
+          "context": 131072,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-128k-vision-preview",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 2.0,
+          "output_per_mtok": 5.0
+        },
+        "moonshot/moonshot-v1-32k": {
+          "context": 32768,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-32k",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.0,
+          "output_per_mtok": 3.0
+        },
+        "moonshot/moonshot-v1-32k-vision-preview": {
+          "context": 32768,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-32k-vision-preview",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 1.0,
+          "output_per_mtok": 3.0
+        },
+        "moonshot/moonshot-v1-8k": {
+          "context": 8192,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-8k",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.2,
+          "output_per_mtok": 2.0
+        },
+        "moonshot/moonshot-v1-8k-vision-preview": {
+          "context": 8192,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-8k-vision-preview",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 0.2,
+          "output_per_mtok": 2.0
+        },
+        "moonshot/moonshot-v1-auto": {
+          "context": 131072,
+          "source": "https://api.moonshot.ai/v1/models + litellm:moonshot-v1-auto",
+          "verified_at": "2026-06-17",
+          "input_per_mtok": 2.0,
+          "output_per_mtok": 5.0
         }
       }
     },
@@ -7270,6 +7362,11 @@
           "source": "https://api.tokenrouter.com/v1/models",
           "verified_at": "2026-06-14"
         },
+        "tokenrouter/bytedance-seed/seedream-5.0-lite": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-30"
+        },
         "tokenrouter/claude-haiku-4-5": {
           "context": 200000,
           "source": "https://api.tokenrouter.com/v1/models + litellm:claude-haiku-4-5",
@@ -7286,13 +7383,17 @@
         },
         "tokenrouter/deepseek/deepseek-v4-flash": {
           "context": 128000,
-          "source": "https://api.tokenrouter.com/v1/models",
-          "verified_at": "2026-06-14"
+          "source": "https://api.tokenrouter.com/v1/models + litellm:deepseek/deepseek-v4-flash",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.14,
+          "output_per_mtok": 0.28
         },
         "tokenrouter/deepseek/deepseek-v4-pro": {
           "context": 128000,
-          "source": "https://api.tokenrouter.com/v1/models",
-          "verified_at": "2026-06-14"
+          "source": "https://api.tokenrouter.com/v1/models + litellm:deepseek/deepseek-v4-pro",
+          "verified_at": "2026-06-22",
+          "input_per_mtok": 0.435,
+          "output_per_mtok": 0.87
         },
         "tokenrouter/dreamina-seedance-2-0-260128": {
           "context": 128000,
@@ -7303,6 +7404,21 @@
           "context": 128000,
           "source": "https://api.tokenrouter.com/v1/models",
           "verified_at": "2026-06-14"
+        },
+        "tokenrouter/dreamina-seedance-2-0-mini-260615": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-26"
+        },
+        "tokenrouter/dreamina-seedance-2-0-mini-ep": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-26"
+        },
+        "tokenrouter/ex/gpt-5.4": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-20"
         },
         "tokenrouter/google/gemini-3-flash-preview": {
           "context": 128000,
@@ -7338,6 +7454,11 @@
           "context": 128000,
           "source": "https://api.tokenrouter.com/v1/models",
           "verified_at": "2026-06-14"
+        },
+        "tokenrouter/kling-v3-omni": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-30"
         },
         "tokenrouter/minimax/minimax-m2-her": {
           "context": 128000,
@@ -7534,6 +7655,11 @@
           "source": "https://api.tokenrouter.com/v1/models",
           "verified_at": "2026-06-14"
         },
+        "tokenrouter/sakana/fugu-ultra": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-26"
+        },
         "tokenrouter/seed-2-0-code-preview-260328": {
           "context": 128000,
           "source": "https://api.tokenrouter.com/v1/models",
@@ -7653,6 +7779,11 @@
           "context": 128000,
           "source": "https://api.tokenrouter.com/v1/models",
           "verified_at": "2026-06-14"
+        },
+        "tokenrouter/z-ai/glm-5.2": {
+          "context": 128000,
+          "source": "https://api.tokenrouter.com/v1/models",
+          "verified_at": "2026-06-17"
         }
       }
     }

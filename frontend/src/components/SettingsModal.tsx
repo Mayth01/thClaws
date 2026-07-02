@@ -15,6 +15,11 @@ type KeyStatus = {
   env_set: boolean;
   key_length: number;
   kind?: "provider" | "service";
+  // Featured-tier (gateway-routable) provider — drives the modal's
+  // "Featured" vs "Additional" grouping. Representative default model shown
+  // as a hint, mirroring `/providers`.
+  featured?: boolean;
+  default_model?: string;
 };
 
 type EndpointStatus = {
@@ -39,7 +44,6 @@ function isSentinel(s: string): boolean {
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
-  "agentic-press": "Agentic Press LLM",
   anthropic: "Anthropic",
   openai: "OpenAI",
   openrouter: "OpenRouter",
@@ -49,6 +53,9 @@ const PROVIDER_LABELS: Record<string, string> = {
   "ollama-anthropic": "Ollama (Anthropic-compatible)",
   "ollama-cloud": "Ollama Cloud",
   "opencode-go": "OpenCode Go",
+  moonshot: "Moonshot AI (Kimi)",
+  xai: "xAI (Grok)",
+  minimax: "MiniMax",
   azure: "Azure AI Foundry",
   "openai-compat": "OpenAI-Compatible (custom endpoint)",
   tavily: "Tavily Search",
@@ -185,6 +192,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const llmEntries = Array.from(providers.entries()).filter(
     ([, row]) => (row.key?.kind ?? "provider") !== "service",
   );
+  // Group LLM providers like `/providers`: Featured (gateway-routable) first,
+  // then Additional (BYOK). Backend already returns them in display order, so
+  // each filter preserves it. Endpoint-only providers (no key row) are BYOK.
+  const featuredEntries = llmEntries.filter(([, row]) => row.key?.featured === true);
+  const additionalEntries = llmEntries.filter(([, row]) => row.key?.featured !== true);
   const serviceEntries = Array.from(providers.entries()).filter(
     ([, row]) => row.key?.kind === "service",
   );
@@ -290,13 +302,47 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         </p>
 
         <div className="flex flex-col gap-3">
-          <GatewaySettingsSection />
-          <DeployTargetSection />
           <CloudSection />
           <AgentIdentitySection />
           <AutoLearnSection />
 
-          {llmEntries.map(([provider, row]) =>
+          {featuredEntries.length > 0 && (
+            <div className="flex items-center justify-between mt-2 gap-3">
+              <div
+                className="text-[10px] uppercase tracking-wider"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                Featured (gateway-routable)
+              </div>
+              <GatewayProxyToggle />
+            </div>
+          )}
+          {featuredEntries.map(([provider, row]) =>
+            renderProviderCard(
+              provider,
+              row,
+              keyDrafts,
+              setKeyDrafts,
+              urlDrafts,
+              setUrlDrafts,
+              handleSaveKey,
+              handleClearKey,
+              handleSaveUrl,
+              handleClearUrl,
+              busy,
+              flash,
+            ),
+          )}
+
+          {additionalEntries.length > 0 && (
+            <div
+              className="text-[10px] uppercase tracking-wider mt-2"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              Additional (bring your own key)
+            </div>
+          )}
+          {additionalEntries.map(([provider, row]) =>
             renderProviderCard(
               provider,
               row,
@@ -367,8 +413,19 @@ function renderProviderCard(
       style={{ background: "var(--bg-tertiary)", border: "1px solid var(--border)" }}
     >
       <div className="flex items-center justify-between mb-2">
-        <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
-          {label}
+        <div className="flex items-baseline gap-2">
+          <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+            {label}
+          </div>
+          {row.key?.default_model && (
+            <span
+              className="text-[10px] font-mono truncate"
+              style={{ color: "var(--text-secondary)", opacity: 0.7 }}
+              title={`Default model: ${row.key.default_model}`}
+            >
+              → {row.key.default_model}
+            </span>
+          )}
         </div>
       </div>
 
@@ -403,25 +460,9 @@ function renderProviderCard(
       )}
 
       {provider === "openrouter" && <OpenRouterFreeOnlyToggle />}
-      {GATEWAY_PROVIDERS.has(provider) && <GatewayPerProviderToggle provider={provider} />}
     </div>
   );
 }
-
-/// Provider names that have an upstream route on the thClaws Gateway.
-/// Must match `crate::providers::thclaws_gateway::provider_segment`.
-const GATEWAY_PROVIDERS = new Set([
-  "openai",
-  "anthropic",
-  "gemini",
-  "openrouter",
-  "dashscope",
-  "qwen-cloud",
-  "zai",
-  "deepseek",
-  "minimax",
-  "thaillm",
-]);
 
 /// OpenRouter-only inline toggle. When on, both the model picker
 /// and the `/models` slash command hide non-free rows. Persisted
@@ -451,25 +492,14 @@ function OpenRouterFreeOnlyToggle() {
   );
 }
 
-/// Frontend provider id → gateway path segment. Must mirror
-/// `crate::providers::thclaws_gateway::provider_segment`.
-const PROVIDER_TO_GATEWAY_SEGMENT: Record<string, string> = {
-  openai: "openai",
-  anthropic: "anthropic",
-  gemini: "google",
-  openrouter: "openrouter",
-  // Compat providers: frontend id == gateway segment.
-  dashscope: "dashscope",
-  "qwen-cloud": "qwen-cloud",
-  zai: "zai",
-  deepseek: "deepseek",
-  minimax: "minimax",
-  thaillm: "thaillm",
-};
 
 type GatewaySettings = {
   base_url: string;
-  use_for: string[];
+  // Single proxy flag (was a per-provider list). When on + a CLI token exists,
+  // every gateway-routable provider routes through the thClaws Gateway.
+  proxy: boolean;
+  // Whether a CLI access token is present — the toggle is enabled only then.
+  has_cli_token: boolean;
 };
 
 let cachedGatewaySettings: GatewaySettings | null = null;
@@ -485,11 +515,11 @@ function ensureGatewaySubscription() {
   (ensureGatewaySubscription as { inited?: boolean }).inited = true;
   subscribe((msg) => {
     if (msg.type === "gateway_settings" || msg.type === "gateway_settings_result") {
-      const settings = {
+      applyGatewaySettings({
         base_url: String((msg as { base_url?: string }).base_url ?? ""),
-        use_for: ((msg as { use_for?: string[] }).use_for ?? []).map((s) => String(s)),
-      };
-      applyGatewaySettings(settings);
+        proxy: Boolean((msg as { proxy?: boolean }).proxy),
+        has_cli_token: Boolean((msg as { has_cli_token?: boolean }).has_cli_token),
+      });
     }
   });
   send({ type: "gateway_settings_get" });
@@ -497,7 +527,7 @@ function ensureGatewaySubscription() {
 
 function useGatewaySettings(): GatewaySettings {
   const [state, setState] = useState<GatewaySettings>(
-    () => cachedGatewaySettings ?? { base_url: "", use_for: [] },
+    () => cachedGatewaySettings ?? { base_url: "", proxy: false, has_cli_token: false },
   );
   useEffect(() => {
     ensureGatewaySubscription();
@@ -510,109 +540,43 @@ function useGatewaySettings(): GatewaySettings {
   return state;
 }
 
-function persistGatewaySettings(use_for: string[]) {
-  // Base URL is fixed on the backend; the IPC echoes it back in
-  // gateway_settings_result so we always render the current value.
-  const current = cachedGatewaySettings?.base_url ?? "";
-  applyGatewaySettings({ base_url: current, use_for });
-  send({ type: "gateway_settings_set", use_for });
+function persistGatewaySettings(proxy: boolean) {
+  applyGatewaySettings({
+    base_url: cachedGatewaySettings?.base_url ?? "",
+    proxy,
+    has_cli_token: cachedGatewaySettings?.has_cli_token ?? false,
+  });
+  send({ type: "gateway_settings_set", proxy });
 }
 
-/// Top-of-modal card: access key field for the fixed thClaws Gateway.
-/// Access key persists to the keychain via the existing api_key_set
-/// IPC (provider name "gateway"). The gateway base URL is hard-coded
-/// on the backend (see `providers::thclaws_gateway::GATEWAY_BASE_URL`)
-/// — users only paste their key and flip the per-provider toggles.
-function GatewaySettingsSection() {
+/// Single global "Use thClaws Gateway proxy" switch. Enabled only when a CLI
+/// access token is present (no token, no proxy). When on, every gateway-routable
+/// provider routes through the gateway for featured (priced) models; everything
+/// else stays BYOK. Replaces the old per-provider checkboxes.
+function GatewayProxyToggle() {
   const settings = useGatewaySettings();
-  const [keyDraft, setKeyDraft] = useState("");
-  const onSaveKey = () => {
-    const trimmed = keyDraft.trim();
-    if (!trimmed) return;
-    send({ type: "api_key_set", provider: "gateway", key: trimmed });
-    setKeyDraft("");
-  };
-  return (
-    <div
-      className="rounded-lg p-3"
-      style={{ background: "var(--bg-tertiary)", border: "1px solid var(--border)" }}
-    >
-      <div className="flex items-center gap-2 mb-1">
-        <LinkIcon size={12} style={{ color: "var(--accent)" }} />
-        <span className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-          thClaws Gateway
-        </span>
-      </div>
-      <p className="text-xs mb-2" style={{ color: "var(--text-secondary)" }}>
-        Route per-provider traffic through <span className="font-mono">{settings.base_url}</span>.
-        Paste your access key here, then flip "Use thClaws Gateway" on the provider cards below.
-      </p>
-      <FieldLabel icon={<KeyRound size={11} />} text="Access key" env="THCLAWS_GATEWAY_API_KEY" />
-      <div className="flex gap-1.5">
-        <input
-          type="password"
-          placeholder="Paste gateway access key (gw_v1_…)"
-          className="flex-1 px-2.5 py-1.5 rounded text-xs font-mono outline-none"
-          style={{
-            background: "var(--bg-primary)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-          value={keyDraft}
-          onChange={(e) => setKeyDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSaveKey();
-          }}
-          autoComplete="off"
-        />
-        <button
-          type="button"
-          onClick={onSaveKey}
-          disabled={!keyDraft.trim()}
-          className="px-2 py-1.5 rounded text-xs"
-          style={{
-            background: keyDraft.trim() ? "var(--accent)" : "var(--bg-primary)",
-            color: keyDraft.trim() ? "var(--accent-fg)" : "var(--text-secondary)",
-            border: "1px solid var(--border)",
-            cursor: keyDraft.trim() ? "pointer" : "not-allowed",
-          }}
-        >
-          Save
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/// Per-provider "Use thClaws Gateway" checkbox in the provider card.
-/// Always enabled — gateway routing kicks in once the user has also
-/// pasted the access key (overlay returns None and falls back to the
-/// upstream when the key is missing, so toggling without a key is a
-/// no-op rather than an error).
-function GatewayPerProviderToggle({ provider }: { provider: string }) {
-  const settings = useGatewaySettings();
-  const segment = PROVIDER_TO_GATEWAY_SEGMENT[provider];
-  const on = !!segment && settings.use_for.includes(segment);
-  const onChange = (checked: boolean) => {
-    if (!segment) return;
-    const next = new Set(settings.use_for);
-    if (checked) next.add(segment);
-    else next.delete(segment);
-    persistGatewaySettings(Array.from(next));
-  };
+  const disabled = !settings.has_cli_token;
   return (
     <label
-      className="flex items-center gap-2 mt-2 text-xs select-none cursor-pointer"
-      style={{ color: "var(--text-secondary)" }}
-      title={`Route ${provider} traffic through the thClaws Gateway.`}
+      className="flex items-center gap-2 text-xs select-none"
+      style={{
+        color: "var(--text-secondary)",
+        cursor: disabled ? "not-allowed" : "pointer",
+        opacity: disabled ? 0.5 : 1,
+      }}
+      title={
+        disabled
+          ? "Sign in to thClaws Cloud (CLI token) to use the gateway proxy."
+          : "Route featured models through the thClaws Gateway (billed to your cloud account). Other models stay BYOK."
+      }
     >
       <input
         type="checkbox"
-        checked={on}
-        disabled={!segment}
-        onChange={(e) => onChange(e.target.checked)}
+        checked={settings.proxy && !disabled}
+        disabled={disabled}
+        onChange={(e) => persistGatewaySettings(e.target.checked)}
       />
-      <span>Use thClaws Gateway</span>
+      <span>Use Gateway Proxy{disabled ? " (needs CLI token)" : ""}</span>
     </label>
   );
 }
@@ -813,201 +777,10 @@ function FlashLine({ flash }: { flash?: { ok: boolean; msg: string } }) {
   );
 }
 
-// ── Deploy target (dev-plan/28) ──────────────────────────────────────
-// Pairs with /deploy slash command. URL persists to settings.json;
-// token persists to the OS keychain bundle (same as provider API keys).
-// Either can be set independently. Token-set shows ••••• and a Clear
-// button.
-interface RemoteAgentConfig {
-  url: string | null;
-  has_token: boolean;
-  token_length: number;
-  env_var_set: boolean;
-  keychain_writable: boolean;
-}
-
-function DeployTargetSection() {
-  const [cfg, setCfg] = useState<RemoteAgentConfig>({
-    url: null,
-    has_token: false,
-    token_length: 0,
-    env_var_set: false,
-    keychain_writable: true,
-  });
-  const [urlDraft, setUrlDraft] = useState("");
-  const [tokenDraft, setTokenDraft] = useState("");
-  const [flash, setFlash] = useState<{ ok: boolean; msg: string } | undefined>(undefined);
-
-  useEffect(() => {
-    const unsub = subscribe((msg) => {
-      if (msg.type === "remote_agent_config") {
-        const next = msg as unknown as RemoteAgentConfig & { type: string };
-        setCfg({
-          url: next.url ?? null,
-          has_token: !!next.has_token,
-          token_length: typeof next.token_length === "number" ? next.token_length : 0,
-          env_var_set: !!next.env_var_set,
-          keychain_writable: !!next.keychain_writable,
-        });
-      } else if (msg.type === "remote_agent_result") {
-        const r = msg as {
-          url_ok?: boolean;
-          url_error?: string;
-          token_ok?: boolean;
-          token_error?: string;
-        };
-        if (r.url_ok === false || r.token_ok === false) {
-          const parts: string[] = [];
-          if (r.url_ok === false) parts.push(`URL: ${r.url_error ?? "failed"}`);
-          if (r.token_ok === false) parts.push(`Token: ${r.token_error ?? "failed"}`);
-          setFlash({ ok: false, msg: parts.join(" · ") });
-        } else {
-          setFlash({ ok: true, msg: "saved" });
-          // Reset drafts so the URL field re-pre-fills with the saved
-          // value and the token field re-shows the sentinel — matches
-          // the post-save state of the provider rows.
-          setUrlDraft("");
-          setTokenDraft("");
-          setTimeout(() => setFlash(undefined), 2500);
-        }
-        send({ type: "remote_agent_get" });
-      }
-    });
-    send({ type: "remote_agent_get" });
-    return unsub;
-  }, []);
-
-  const onSaveUrl = () => {
-    const trimmed = urlDraft.trim();
-    if (!trimmed) return;
-    send({ type: "remote_agent_set", url: trimmed });
-  };
-  const onClearUrl = () => {
-    send({ type: "remote_agent_set", url: "" });
-    setUrlDraft("");
-  };
-  const onSaveToken = () => {
-    const trimmed = tokenDraft.trim();
-    if (!trimmed || isSentinel(trimmed)) return;
-    send({ type: "remote_agent_set", token: trimmed });
-  };
-  const onClearToken = () => {
-    send({ type: "remote_agent_set", token: "" });
-    setTokenDraft("");
-  };
-
-  // URL field pre-fills with the saved value so the user can edit in
-  // place; Save is "dirty when draft != saved" (mirrors UrlRow).
-  const urlValue = urlDraft || cfg.url || "";
-  const urlDirty = urlValue.trim() !== (cfg.url ?? "").trim() && urlValue.trim().length > 0;
-
-  // Token field shows a ••••• sentinel sized to match other rows when
-  // stored. Save is "dirty when the user typed a new non-sentinel
-  // value." Mirrors KeyRow.
-  const tokenSentinel = cfg.has_token
-    ? cfg.token_length > 0
-      ? sentinelFor(cfg.token_length)
-      : FALLBACK_SENTINEL
-    : "";
-  const tokenValue = tokenDraft || tokenSentinel;
-  const tokenDirty = tokenDraft.trim().length > 0 && !isSentinel(tokenDraft.trim());
-
-  return (
-    <div
-      className="rounded-lg p-3"
-      style={{ background: "var(--bg-tertiary)", border: "1px solid var(--border)" }}
-    >
-      <div className="flex items-center gap-2 mb-1">
-        <LinkIcon size={12} style={{ color: "var(--accent)" }} />
-        <span className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-          Deploy target
-        </span>
-      </div>
-      <p className="text-xs mb-2" style={{ color: "var(--text-secondary)" }}>
-        Default pod for the <span className="font-mono">/deploy</span> slash command.
-        Ship <span className="font-mono">.thclaws/</span> to a remote
-        <span className="font-mono"> thclaws --serve</span> instance with one word.
-      </p>
-
-      <FieldLabel
-        icon={<LinkIcon size={11} />}
-        text="Pod URL"
-        env="remoteAgentUrl in settings.json"
-      />
-      <div className="flex gap-1.5 mb-2">
-        <input
-          type="text"
-          placeholder="https://agent-name.thcompany.ai"
-          className="flex-1 px-2.5 py-1.5 rounded text-xs font-mono outline-none"
-          style={{
-            background: "var(--bg-primary)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-          value={urlValue}
-          onChange={(e) => setUrlDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSaveUrl();
-          }}
-          autoComplete="off"
-        />
-        <SaveButton onClick={onSaveUrl} disabled={!urlDirty} />
-        <ClearButton
-          onClick={onClearUrl}
-          disabled={!cfg.url}
-          title="Clear configured URL"
-        />
-      </div>
-
-      <FieldLabel
-        icon={<KeyRound size={11} />}
-        text="Bearer token"
-        env="THCLAWS_REMOTE_AGENT_TOKEN"
-      />
-      <div className="flex gap-1.5">
-        <input
-          // Same trick as KeyRow: while the sentinel is showing we use
-          // `text` so the literal asterisks render at the actual token
-          // length; once the user starts typing a real value we flip
-          // to `password` so the new characters mask.
-          type={isSentinel(tokenValue) ? "text" : "password"}
-          placeholder="Paste pod's API token"
-          className="flex-1 px-2.5 py-1.5 rounded text-xs font-mono outline-none"
-          style={{
-            background: "var(--bg-primary)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border)",
-          }}
-          value={tokenValue}
-          onChange={(e) => setTokenDraft(e.target.value)}
-          onFocus={(e) => {
-            // Clicking the sentinel selects it so typing replaces it
-            // in one go (matches KeyRow's UX — no manual select-all).
-            if (isSentinel(e.currentTarget.value)) e.currentTarget.select();
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSaveToken();
-          }}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <SaveButton onClick={onSaveToken} disabled={!tokenDirty} />
-        <ClearButton
-          onClick={onClearToken}
-          disabled={!cfg.has_token}
-          title="Clear stored token"
-        />
-      </div>
-      <FlashLine flash={flash} />
-    </div>
-  );
-}
-
 // ── thClaws.cloud (dev-plan/34) ──────────────────────────────────────
 // URL persists to settings.json::cloud.url; CLI token persists to the
-// active secrets backend (keychain or ~/.config/thclaws/.env). Same
-// shape as DeployTargetSection — the engine ipc handler pair is
-// cloud_config_get / cloud_config_set.
+// active secrets backend (keychain or ~/.config/thclaws/.env). The engine
+// ipc handler pair is cloud_config_get / cloud_config_set.
 interface CloudConfig {
   url: string | null;
   default_url: string;
@@ -1015,6 +788,28 @@ interface CloudConfig {
   token_length: number;
   env_var_set: boolean;
   token_writable: boolean;
+}
+
+// dev-plan/51 P3b: runs a `/cloud push|pull` slash command in the shared
+// session (output streams to Chat) — pure convenience over typing the slash.
+function SyncButton({ label, cmd, enabled }: { label: string; cmd: string; enabled: boolean }) {
+  return (
+    <button
+      onClick={() => send({ type: "shell_input", text: cmd })}
+      disabled={!enabled}
+      className="px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap"
+      style={{
+        background: enabled ? "var(--accent)" : "var(--bg-primary)",
+        color: enabled ? "#fff" : "var(--text-secondary)",
+        border: "1px solid var(--border)",
+        cursor: enabled ? "pointer" : "default",
+        opacity: enabled ? 1 : 0.6,
+      }}
+      title={enabled ? `Run ${cmd} (watch output in Chat)` : "Save a thClaws.cloud CLI token above first"}
+    >
+      {label}
+    </button>
+  );
 }
 
 function CloudSection() {
@@ -1029,6 +824,11 @@ function CloudSection() {
   const [urlDraft, setUrlDraft] = useState("");
   const [tokenDraft, setTokenDraft] = useState("");
   const [flash, setFlash] = useState<{ ok: boolean; msg: string } | undefined>(undefined);
+  // dev-plan/44: phone-home pairing status (the ack from the IPC layer;
+  // the actual pair → connect runs on the worker and streams to chat).
+  const [phoneHome, setPhoneHome] = useState<{ pending: boolean; msg?: string }>({
+    pending: false,
+  });
 
   useEffect(() => {
     const unsub = subscribe((msg) => {
@@ -1042,6 +842,10 @@ function CloudSection() {
           env_var_set: !!next.env_var_set,
           token_writable: !!next.token_writable,
         });
+      } else if (msg.type === "phone_home_pair_ack") {
+        const r = msg as { ok?: boolean; error?: string; pending?: boolean };
+        if (r.ok && r.pending) setPhoneHome({ pending: true, msg: "pairing… (see chat)" });
+        else if (!r.ok) setPhoneHome({ pending: false, msg: r.error ?? "pairing failed" });
       } else if (msg.type === "cloud_config_result") {
         const r = msg as {
           url_ok?: boolean;
@@ -1084,6 +888,10 @@ function CloudSection() {
   const onClearToken = () => {
     send({ type: "cloud_config_set", token: "" });
     setTokenDraft("");
+  };
+  const onPhoneHome = () => {
+    setPhoneHome({ pending: true, msg: "pairing…" });
+    send({ type: "phone_home_pair" });
   };
 
   const urlValue = urlDraft || cfg.url || "";
@@ -1179,6 +987,63 @@ function CloudSection() {
         />
       </div>
       <FlashLine flash={flash} />
+
+      {/* dev-plan/44: phone home — let thClaws.cloud reach this machine's
+          agent over an outbound tunnel (no public IP / inbound port). */}
+      <div className="mt-3 pt-3" style={{ borderTop: "1px solid var(--border)" }}>
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+              📡 thClaws Remote
+            </div>
+            <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              Let thClaws.cloud reach this machine&apos;s agent — outbound tunnel, no public
+              IP or open port.
+            </div>
+          </div>
+          <button
+            onClick={onPhoneHome}
+            disabled={!cfg.has_token || phoneHome.pending}
+            className="px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap"
+            style={{
+              background: cfg.has_token ? "var(--accent)" : "var(--bg-primary)",
+              color: cfg.has_token ? "#fff" : "var(--text-secondary)",
+              border: "1px solid var(--border)",
+              cursor: cfg.has_token && !phoneHome.pending ? "pointer" : "default",
+              opacity: cfg.has_token && !phoneHome.pending ? 1 : 0.6,
+            }}
+            title={
+              cfg.has_token
+                ? "Pair this machine with your thClaws.cloud account"
+                : "Save a thClaws.cloud CLI token above first"
+            }
+          >
+            {phoneHome.pending ? "Enabling…" : "Enable"}
+          </button>
+        </div>
+        {phoneHome.msg && (
+          <div className="text-xs mt-1" style={{ color: "var(--text-secondary)" }}>
+            {phoneHome.msg}
+          </div>
+        )}
+      </div>
+
+      {/* dev-plan/51: workspace sync — mirror this folder to/from a hosted
+          cloud workspace. Runs /cloud push|pull in the shared session; output
+          streams to Chat (close Settings to watch). */}
+      <div className="mt-3 pt-3" style={{ borderTop: "1px solid var(--border)" }}>
+        <div className="text-xs font-semibold mb-1" style={{ color: "var(--text-primary)" }}>
+          🔄 Workspace sync
+        </div>
+        <div className="text-xs mb-2" style={{ color: "var(--text-secondary)" }}>
+          Mirror this folder to/from your hosted cloud workspace. Runs in Chat —
+          close Settings to watch the result.
+        </div>
+        <div className="flex gap-1.5">
+          <SyncButton label="⬆ Push to cloud" cmd="/cloud push" enabled={cfg.has_token} />
+          <SyncButton label="⬇ Pull from cloud" cmd="/cloud pull" enabled={cfg.has_token} />
+        </div>
+      </div>
     </div>
   );
 }
