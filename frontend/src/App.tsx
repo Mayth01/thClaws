@@ -16,7 +16,6 @@ import { PlanSidebar } from "./components/PlanSidebar";
 import { GoalSidebar } from "./components/GoalSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
-import { TeamStatusSidebar } from "./components/TeamStatusSidebar";
 import {
   KmsBrowserSidebar,
   type ViewerTarget,
@@ -979,8 +978,6 @@ export default function App() {
         <PlanSidebar />
         {/* Research sidebar (M6.39.5). */}
         <ResearchSidebar />
-        {/* Team status sidebar — jibi blobs, agent status, pause/resume. */}
-        <TeamStatusSidebar />
         {/* KMS browser sidebar (M6.39.9). */}
         {browsingKms && (
           <KmsBrowserSidebar
