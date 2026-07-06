@@ -1,6 +1,6 @@
 [package]
 name = "thclaws-core"
-version = "0.84.0"
+version = "0.87.0"
 edition = "2021"
 description = "thClaws — native Rust AI agent workspace with CLI and desktop GUI."
 license = "MIT OR Apache-2.0"
@@ -57,6 +57,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 walkdir = "2"
 getrandom = "0.2"
 shell-words = "1"
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 url = "2"
 urlencoding = "2"

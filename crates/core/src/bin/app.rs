@@ -592,7 +592,10 @@ enum ScheduleCmd {
 /// Hide the console allocated for the Windows console-subsystem binary when
 /// the user is launching the GUI. CLI mode keeps the console attached so
 /// `thclaws --cli` can read keys normally from PowerShell/CMD.
+// Called only from the `#[cfg(feature = "gui")]` launch paths below, so a
+// CLI-only build (`cargo build` without `--features gui`) never reaches it.
 #[cfg(windows)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn detach_console_for_gui() {
     use windows_sys::Win32::System::Console::FreeConsole;
 
@@ -604,12 +607,16 @@ fn detach_console_for_gui() {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn detach_console_for_gui() {}
 
 /// Parse a TTL string like "30d" / "12h" / "60m" / "120s" / "never"
 /// into seconds. Used by `--gui-shell-token-ttl`. Returns `None` for
 /// "never" (no expiry) or any unparseable input — the caller falls
 /// back to the manifest / launcher default.
+// Only reached from the `#[cfg(feature = "gui")]` serve path, so a
+// CLI-only build wouldn't otherwise use it.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn parse_ttl_secs(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.eq_ignore_ascii_case("never") || s.is_empty() {
@@ -809,6 +816,14 @@ async fn main() {
     // before the scheduler + /v1 loopback so they don't bind ports in
     // the doomed parent. See `respawn_detached_for_gui_if_needed`.
     respawn_detached_for_gui_if_needed(&cli);
+
+    // Workspace layout migration (v1 flat → v2 `state/`): relocate any
+    // legacy runtime dirs under `.thclaws/state/` and seed authored
+    // workflows. Runs BEFORE the default-settings bootstrap so a legacy
+    // workspace (runtime dirs, no settings.json) is detected as legacy
+    // rather than freshly stamped v2. No-op on already-migrated or
+    // multiuser workspaces.
+    thclaws_core::config::ProjectConfig::migrate_workspace_if_needed();
 
     // First-run bootstrap: drop a `.thclaws/settings.json` with model +
     // permissions defaults into the project so users get a working
@@ -1061,7 +1076,7 @@ async fn main() {
         config.max_iterations = n;
     }
     if let Some(ref agent_name) = cli.team_agent {
-        let team_dir = cli.team_dir.as_deref().unwrap_or(".thclaws/team");
+        let team_dir = cli.team_dir.as_deref().unwrap_or(".thclaws/state/team");
         std::env::set_var("THCLAWS_TEAM_AGENT", agent_name);
         std::env::set_var("THCLAWS_TEAM_DIR", team_dir);
     }
@@ -1232,7 +1247,7 @@ async fn run_agent_subcommand(cmd: AgentCmd) -> i32 {
             let wf = match workflow {
                 Some(w) => w,
                 None => {
-                    let wfdir = path.join(".thclaws/workflows");
+                    let wfdir = path.join(".thclaws/state/workflows");
                     let js: Vec<std::path::PathBuf> = std::fs::read_dir(&wfdir)
                         .into_iter()
                         .flatten()
@@ -1241,11 +1256,11 @@ async fn run_agent_subcommand(cmd: AgentCmd) -> i32 {
                         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("js"))
                         .collect();
                     match js.len() {
-                        1 => std::path::Path::new(".thclaws/workflows")
+                        1 => std::path::Path::new(".thclaws/state/workflows")
                             .join(js[0].file_name().unwrap()),
                         0 => {
                             eprintln!(
-                                "✗ no .thclaws/workflows/*.js in {} — pass --workflow",
+                                "✗ no .thclaws/state/workflows/*.js in {} — pass --workflow",
                                 path.display()
                             );
                             return 1;
@@ -1691,6 +1706,11 @@ fn run_schedule_subcommand(cmd: ScheduleCmd) -> i32 {
                             None => "—  ",
                         };
                         println!("  {exit}  {:24}  {}", s.id, last);
+                        if !matches!(s.last_exit, Some(0)) {
+                            if let Some(log) = schedule::latest_log(&s.id) {
+                                println!("       \u{21b3} log: {}", log.display());
+                            }
+                        }
                     }
                 }
                 _ => {}

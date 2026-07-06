@@ -432,6 +432,7 @@ fn spawn_job(schedule: &Schedule, binary_path: &Path) -> Result<RunOutcome> {
     let result_dir = schedule
         .cwd
         .join(".thclaws")
+        .join("state")
         .join("schedule")
         .join(&schedule.id);
     std::fs::create_dir_all(&result_dir)?;
@@ -525,6 +526,19 @@ pub fn log_dir_for(id: &str) -> Result<PathBuf> {
         Error::Config("no home directory found — cannot place schedule logs".into())
     })?;
     Ok(home.join(".local/share/thclaws/logs").join(id))
+}
+
+/// Newest diagnostic log for a schedule, if any. Each fire writes one
+/// timestamped `<ts>.log` (its stderr — where the actual error is), so the
+/// lexicographically-largest name is the most recent fire's log. Used by
+/// `schedule status` to point the user at the error behind an `err`.
+pub fn latest_log(id: &str) -> Option<PathBuf> {
+    let dir = log_dir_for(id).ok()?;
+    std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 
 // ─── Step 2: in-process scheduler ────────────────────────────────────
@@ -1816,7 +1830,7 @@ mod tests {
         assert!(
             outcome
                 .result_path
-                .starts_with(work.path().join(".thclaws").join("schedule")),
+                .starts_with(work.path().join(".thclaws").join("state").join("schedule")),
             "result must be saved in the workspace; got: {}",
             outcome.result_path.display()
         );
@@ -2000,7 +2014,7 @@ mod tests {
         // Pre-create the .thclaws directory so the file write below
         // is observed as a child of an existing dir (some platforms
         // emit different events for create-dir vs create-in-dir).
-        let thclaws_dir = work.path().join(".thclaws").join("sessions");
+        let thclaws_dir = work.path().join(".thclaws").join("state").join("sessions");
         std::fs::create_dir_all(&thclaws_dir).unwrap();
 
         let store_dir = tempfile::tempdir().unwrap();

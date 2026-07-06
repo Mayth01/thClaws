@@ -60,6 +60,7 @@ pub mod event_render;
 pub mod external_url;
 #[cfg(feature = "gui")]
 pub mod file_preview;
+pub mod filmscript;
 pub mod goal_state;
 #[cfg(feature = "gui")]
 pub mod gui;
@@ -87,6 +88,7 @@ pub mod memory;
 pub mod messenger;
 pub mod model_catalogue;
 pub mod multi_tenant;
+pub mod net_guard;
 pub mod oauth;
 pub mod permissions;
 /// Phone-home channel — local engine dials out to thClaws.cloud over the

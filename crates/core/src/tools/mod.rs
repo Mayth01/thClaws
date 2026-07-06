@@ -19,6 +19,8 @@ pub mod docx_edit;
 pub mod docx_read;
 pub mod edit;
 pub mod epub_create;
+pub mod fetch_images;
+pub mod filmscript;
 pub mod glob;
 pub mod grep;
 pub mod gui_shell;
@@ -43,6 +45,7 @@ pub mod todo;
 pub mod todo_state;
 pub mod update_goal;
 pub mod video_gen;
+pub mod watch_video;
 pub mod web;
 pub mod workflow_run;
 pub mod write;
@@ -57,6 +60,7 @@ pub use docx_edit::DocxEditTool;
 pub use docx_read::DocxReadTool;
 pub use edit::EditTool;
 pub use epub_create::EpubCreateTool;
+pub use fetch_images::FetchImagesTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use hal::{WebScrapeTool, YouTubeTranscriptTool};
@@ -79,6 +83,7 @@ pub use session_rename::SessionRenameTool;
 pub use todo::TodoWriteTool;
 pub use update_goal::{MarkGoalBlockedTool, MarkGoalCompleteTool, RecordGoalProgressTool};
 pub use video_gen::{ImageToVideoTool, MediaJobStatusTool, TextToVideoTool};
+pub use watch_video::WatchVideoTool;
 pub use web::WebFetchTool;
 pub use workflow_run::WorkflowRunTool;
 pub use write::WriteTool;
@@ -329,6 +334,7 @@ impl ToolRegistry {
         let mut r = Self::new();
         r.register(Arc::new(LsTool));
         r.register(Arc::new(ReadTool));
+        r.register(Arc::new(WatchVideoTool));
         r.register(Arc::new(WriteTool));
         r.register(Arc::new(EditTool));
         r.register(Arc::new(GlobTool));
@@ -347,6 +353,7 @@ impl ToolRegistry {
         r.register(Arc::new(PdfCreateTool));
         r.register(Arc::new(PdfReadTool));
         r.register(Arc::new(WebFetchTool::new()));
+        r.register(Arc::new(FetchImagesTool::new()));
         r.register(Arc::new(WebSearchTool::default()));
         // HAL Public API tools (YouTubeTranscript, WebScrape) are NOT
         // registered here — they're opt-in via `hal_enabled` (Settings →
@@ -363,6 +370,7 @@ impl ToolRegistry {
         // (the `gui-shell` skill opens it), so they're invisible to the
         // model until a user asks to build a shell.
         gui_shell::register(&mut r);
+        filmscript::register(&mut r);
         r
     }
 
@@ -608,6 +616,7 @@ mod tests {
                 "SubmitPlan",
                 "TodoWrite",
                 "UpdatePlanStep",
+                "WatchVideo",
                 "WebFetch",
                 "WebSearch",
                 "Write",

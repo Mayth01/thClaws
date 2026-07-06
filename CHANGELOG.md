@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.87.0] — 2026-07-05
+
+Movie Maker polish and a cleaner model list, on top of a full pass to make the manuals match the code.
+
+### Added
+- **Movie Maker: a running budget ceiling.** `FilmGenerate` already refused to start a film that costs more than the `budgetUsd` you confirmed; now it also stops *mid-render* before the next shot once actual spend passes that budget — so per-shot overruns can't quietly blow past your cap. Already-rendered shots are kept; raise the budget and resume to continue.
+
+### Changed
+- **`codex/` models are hidden from the model picker.** The `codex/` (OpenAI Responses) models don't work through the hosted gateway and overlap the plain `gpt-5-codex` rows, so they no longer clutter the picker. Routing still works if you type `/model codex/<id>` explicitly.
+- **Documentation refresh.** The user manual (EN + TH) and the technical manual were audited against the current code and updated end-to-end — the provider list (now 25 providers; Agentic Press removed), the GUI-shell bridge, gateway metering, cloud visibility (public/unlisted/private), and the built-in tools. New chapters cover **Movie Maker / FilmScript**.
+
+### Fixed
+- **Movie Maker TTS is billed, not bypassed.** Gemini / OpenAI / MiniMax text-to-speech in the film pipeline now route through the metered gateway (or fail closed) instead of calling the provider directly, so hosted narration is attributed and billed correctly.
+- **`WatchVideo` and `FilmAssetImport` now ask before running.** Watching a clip runs a paid transcription, and asset import writes up to 30 MB — both now prompt for approval like other spend/side-effecting tools.
+- **Generated media is per-user in shared workspaces.** Images/videos land under your own workspace folder instead of a shared `output/`.
+
+## [0.86.0] — 2026-07-05
+
+Custom GUI shells graduate to first-class apps: they can approve tool calls in their own UI, stream a turn event-by-event, upload files, and store data — and the catalog now shows exactly what a shell can do before you install it. Plus a fix for `agent/*` models failing when thClaws is opened from the Dock.
+
+### Added
+- **GUI Shell inline tool approvals.** A shell with its own approve/deny UI no longer gets the full-screen system prompt on a mutating tool call — it renders its own widget (`thclaws.approvals.subscribe`/`respond`) and the engine waits for that verdict instead.
+- **GUI Shell `streamTurn` — event-by-event turns.** `thclaws.streamTurn(prompt)` returns an async-iterable that yields text, tool calls, and tool results in arrival order, for turn-by-turn shell UIs.
+- **GUI Shell `uploadFile`.** Shells can upload a file into the workspace and get back a servable URL to use as an `<img>`/link — per-user isolated in shared workspaces.
+- **GUI Shell storage: delete + quota.** `thclaws.storage.delete(key)` removes a key (distinct from setting it null); per-shell storage is now capped at 10 MB.
+- **Catalog shows shell capabilities before install.** An agent's detail page now lists what its shell can do ("Run the Bash tool", "Read your knowledge base", …) so you can see what you're consenting to.
+
+### Fixed
+- **`agent/*` models now work when thClaws is launched from the Dock/Finder or a scheduled job.** These models run the Claude Code `claude` CLI as a subprocess; a GUI/scheduled launch inherits a minimal `PATH` and couldn't find it (`spawn claude: No such file or directory`). thClaws now locates `claude` in the usual install spots even when `PATH` is bare, and gives an actionable error if it's genuinely missing.
+- **GUI Shell bridge calls no longer hang.** Several bridge methods (`storage.delete`, `permissions.list`/`has`, `awaitApproval`, `uploadFile`) had no engine handler and left their promise pending forever; they're now wired (or fail fast with a clear error), and every bridge call self-times-out rather than hanging.
+- **Custom shells can only invoke the tools they declare.** A shell's tool calls are now gated by its manifest `tools.invoke:*` permissions instead of being unrestricted.
+
+## [0.85.0] — 2026-07-03
+
+FilmScript: turn a screenplay into a finished AI short. A new `.film` DSL and the Movie Maker agent compile a script into a multi-backend video with Thai dialogue, and the agent can now watch its own output back. Plus scheduled-run error visibility.
+
+### Added
+- **FilmScript (`.film`) DSL + Movie Maker agent.** Write a screenplay, compile it, and generate a finished short — character/scene consistency, dialogue, music, and subtitles. A pure two-phase compiler produces the backend payload; a harness runs TTS + generation + assembly. You author; the tools run the deterministic pipeline, showing a cost estimate before anything is spent.
+- **Multi-backend video generation.** Grok Imagine by default (best Thai dialogue + scene consistency), with LTX-2, Google Veo, Seedance, and Alibaba Happy Horse selectable per film or per shot via `backend:` / `@backend:`. Each backend's capabilities (image refs, continuation, audio, resolution) are validated at compile time.
+- **`WatchVideo` tool — the model can watch a video.** Extracts scene-aware, deduplicated key frames from a local video and returns them as inline images so a vision model actually *sees* the footage, plus an optional Whisper transcript (via `GROQ_API_KEY`). Use it to review or critique a clip or answer questions about what happens on screen.
+- **Subtitles rendered onto the film.** Every spoken line becomes a caption: soft-muxed as a toggle-able track by default, or hardcoded into the picture with `subtitle_burn: on` (styled Thai captions for social platforms).
+- **Multi-provider TTS.** ElevenLabs (`eleven_v3`, the default Thai voice) and OpenAI (`gpt-4o-mini-tts`) join Gemini and MiniMax; each voice picks its provider and model in `voices.json`.
+- **Dialogue voicing modes.** `dialogue_sync: native` (default — the backend speaks the line), `overlay` (swap in an exact TTS voice), or `lipsync` (re-sync the mouth to the TTS voice).
+- **Movie Maker genre playbooks.** Loadable skill references for drama (dialogue coverage — shot/reverse-shot, eyelines, shot-size by beat) and documentary (voice-over master clock, silent b-roll, subject lock).
+
+### Fixed
+- **Scheduled runs: see *why* a fire failed.** `schedule status` now prints the diagnostic log path under any errored fire, so a bare `err` is no longer a dead end — the actual error is one `cat` away.
+
 ## [0.84.0] — 2026-07-01
 
 Major UI and cloud-dashboard refreshes: dedicated Access Keys page, refined workspace visuals, and a surge of new features for custom GUI shells.
