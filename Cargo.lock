@@ -5715,7 +5715,7 @@ dependencies = [
 
 [[package]]
 name = "thclaws-core"
-version = "0.84.0"
+version = "0.87.0"
 dependencies = [
  "arboard",
  "async-stream",
@@ -5774,6 +5774,7 @@ dependencies = [
  "tokio-tungstenite",
  "ttf-parser 0.19.2",
  "umya-spreadsheet",
+ "unicode-normalization",
  "unicode-segmentation",
  "url",
  "urlencoding",
