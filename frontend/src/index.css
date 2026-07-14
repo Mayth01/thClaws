@@ -127,6 +127,7 @@ html, body, #root {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 .markdown-body a:hover { color: var(--accent-dim); }
 .markdown-body hr {
