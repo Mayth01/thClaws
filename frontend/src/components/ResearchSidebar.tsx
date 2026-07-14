@@ -68,7 +68,22 @@ const STATUS_LABEL: Record<ResearchStatus, string> = {
   failed: "failed",
 };
 
-export function ResearchSidebar() {
+export function ResearchSidebar({
+  embedded = false,
+  onClose,
+  onUpdate,
+}: {
+  /// Mobile drawer mode: fills its container instead of the desktop's
+  /// fixed 280px right column, and skips its own dismissed/collapsed-
+  /// chevron state — the drawer owns show/hide there.
+  embedded?: boolean;
+  /// Embedded mode only: X-button closes the drawer instead of setting
+  /// local `dismissed` state.
+  onClose?: () => void;
+  /// Embedded mode only: fires whenever a job starts/resumes running,
+  /// so the drawer can auto pull-down to 50%.
+  onUpdate?: () => void;
+} = {}) {
   // null = no envelope yet; the sidebar suppresses entirely on a
   // fresh session that's never seen a /research run.
   const [progressMap, setProgressMap] = useState<Map<string, JobProgress> | null>(null);
@@ -209,10 +224,11 @@ export function ResearchSidebar() {
       // Re-open if dismissed and a new running job appeared.
       if (jobs.some((j) => j.status === "running" || j.status === "pending")) {
         setDismissed(false);
+        onUpdate?.();
       }
     });
     return unsub;
-  }, []);
+  }, [onUpdate]);
 
   const focused = useMemo(() => {
     if (!progressMap || !focusedId) return null;
@@ -232,8 +248,9 @@ export function ResearchSidebar() {
   if (progressMap === null || progressMap.size === 0) return null;
   if (!focused) return null;
 
-  // Collapsed: chevron tab on the right edge re-opens.
-  if (dismissed) {
+  // Collapsed: chevron tab on the right edge re-opens. The drawer owns
+  // show/hide in embedded mode.
+  if (!embedded && dismissed) {
     return (
       <button
         type="button"
@@ -273,12 +290,12 @@ export function ResearchSidebar() {
 
   return (
     <div
-      className="flex flex-col shrink-0 border-l"
-      style={{
-        width: "280px",
-        background: "var(--bg-secondary)",
-        borderColor: "var(--border)",
-      }}
+      className={embedded ? "flex flex-col h-full" : "flex flex-col shrink-0 border-l"}
+      style={
+        embedded
+          ? { background: "var(--bg-secondary)" }
+          : { width: "280px", background: "var(--bg-secondary)", borderColor: "var(--border)" }
+      }
     >
       {/* Header */}
       <div
@@ -322,6 +339,8 @@ export function ResearchSidebar() {
             if (isTerminal) {
               dismissedTerminalRef.current.add(view.id);
               setDismissedVersion((v) => v + 1);
+            } else if (embedded) {
+              onClose?.();
             } else {
               setDismissed(true);
             }

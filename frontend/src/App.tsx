@@ -16,6 +16,7 @@ import { PlanSidebar } from "./components/PlanSidebar";
 import { GoalSidebar } from "./components/GoalSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
+import { MobilePanelDrawer } from "./components/MobilePanelDrawer";
 import {
   KmsBrowserSidebar,
   type ViewerTarget,
@@ -889,6 +890,11 @@ export default function App() {
       </div>
       )}
 
+      {/* Mobile-only pull-down drawer for Goal/Todo/Plan/Research —
+          desktop keeps the fixed right-edge columns below. Self-hides
+          via its own `sm:hidden` so no gating needed here. */}
+      {!fullscreen && <MobilePanelDrawer />}
+
       {/* Main content */}
       <div className="flex flex-1 min-h-0">
         {!fullscreen && (
@@ -970,14 +976,21 @@ export default function App() {
             />
           )}
         </div>
-        {/* Goal-state sidebar (M6.29 Phase A). */}
-        <GoalSidebar />
-        {/* Todo-list sidebar. */}
-        <TodoSidebar />
-        {/* Plan-mode sidebar (M1). */}
-        <PlanSidebar />
-        {/* Research sidebar (M6.39.5). */}
-        <ResearchSidebar />
+        {/* Goal/Todo/Plan/Research: fixed right-edge columns on desktop
+            only — mobile gets MobilePanelDrawer above instead (a phone
+            screen is tall, not wide; a side column there just squeezes
+            Chat into a sliver). `hidden sm:contents` renders each
+            child as if unwrapped on desktop, nothing on mobile. */}
+        <div className="hidden sm:contents">
+          {/* Goal-state sidebar (M6.29 Phase A). */}
+          <GoalSidebar />
+          {/* Todo-list sidebar. */}
+          <TodoSidebar />
+          {/* Plan-mode sidebar (M1). */}
+          <PlanSidebar />
+          {/* Research sidebar (M6.39.5). */}
+          <ResearchSidebar />
+        </div>
         {/* KMS browser sidebar (M6.39.9). */}
         {browsingKms && (
           <KmsBrowserSidebar

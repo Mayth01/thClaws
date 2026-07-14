@@ -30,7 +30,24 @@ const STATUS_COLOR: Record<TodoStatus, string> = {
   completed: "var(--accent)",
 };
 
-export function TodoSidebar() {
+export function TodoSidebar({
+  embedded = false,
+  onClose,
+  onUpdate,
+}: {
+  /// Mobile drawer mode (`MobilePanelDrawer`): fills its container
+  /// instead of the desktop's fixed 260px right column, and skips its
+  /// own dismissed/collapsed-chevron state — the drawer's pull-up
+  /// gesture is the show/hide mechanism there, not this component's.
+  embedded?: boolean;
+  /// Embedded mode only: X-button now closes the drawer instead of
+  /// setting local `dismissed` state.
+  onClose?: () => void;
+  /// Embedded mode only: fires on any live update with content, so the
+  /// drawer can auto pull-down to 50% without polling this component's
+  /// internal state.
+  onUpdate?: () => void;
+} = {}) {
   /// Empty array initial state (pre-fix: `null`). The original `null`
   /// design suppressed the sidebar entirely until the first
   /// `chat_todo_update` envelope arrived — meant to avoid a half-
@@ -59,11 +76,14 @@ export function TodoSidebar() {
         // A non-empty list re-opens the sidebar so a fresh TodoWrite
         // is hard to miss. An empty list does NOT auto-reopen — if
         // the user dismissed it, leave it dismissed.
-        if (next.length > 0) setDismissed(false);
+        if (next.length > 0) {
+          setDismissed(false);
+          onUpdate?.();
+        }
       }
     });
     return unsub;
-  }, []);
+  }, [onUpdate]);
 
   const counts = useMemo(() => {
     return {
@@ -80,8 +100,9 @@ export function TodoSidebar() {
   /// `/research` launch). Wait until todos exist, then auto-open.
   if (todos.length === 0) return null;
 
-  // Collapsed: chevron tab on the right edge re-opens.
-  if (dismissed) {
+  // Collapsed: chevron tab on the right edge re-opens. The drawer owns
+  // show/hide in embedded mode, so this state doesn't apply there.
+  if (!embedded && dismissed) {
     return (
       <button
         type="button"
@@ -105,12 +126,12 @@ export function TodoSidebar() {
 
   return (
     <div
-      className="flex flex-col shrink-0 border-l"
-      style={{
-        width: "260px",
-        background: "var(--bg-secondary)",
-        borderColor: "var(--border)",
-      }}
+      className={embedded ? "flex flex-col h-full" : "flex flex-col shrink-0 border-l"}
+      style={
+        embedded
+          ? { background: "var(--bg-secondary)" }
+          : { width: "260px", background: "var(--bg-secondary)", borderColor: "var(--border)" }
+      }
     >
       <div
         className="flex items-center justify-between px-3 py-2 border-b shrink-0"
@@ -149,7 +170,7 @@ export function TodoSidebar() {
               send({ type: "clear_todos" });
               setTodos([]);
             }
-            setDismissed(true);
+            embedded ? onClose?.() : setDismissed(true);
           }}
           className="p-0.5 rounded hover:bg-white/10"
           style={{ color: "var(--text-secondary)" }}

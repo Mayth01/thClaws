@@ -55,7 +55,17 @@ function formatElapsed(secs: number): string {
   return `${h}h${m % 60}m`;
 }
 
-export function GoalSidebar() {
+export function GoalSidebar({
+  embedded = false,
+  onUpdate,
+}: {
+  /// Mobile drawer mode: fills its container instead of the desktop's
+  /// fixed 240px right column.
+  embedded?: boolean;
+  /// Embedded mode only: fires whenever a goal becomes active, so the
+  /// drawer can auto pull-down to 50%.
+  onUpdate?: () => void;
+} = {}) {
   const [goal, setGoal] = useState<GoalState | null>(null);
   // Re-render every 10s so the elapsed-time line stays fresh while a
   // long-running /loop /goal continue is in flight. Cheap — only
@@ -65,11 +75,13 @@ export function GoalSidebar() {
   useEffect(() => {
     const unsub = subscribe((msg) => {
       if (msg.type === "chat_goal_update") {
-        setGoal((msg.goal as GoalState | null) ?? null);
+        const next = (msg.goal as GoalState | null) ?? null;
+        setGoal(next);
+        if (next) onUpdate?.();
       }
     });
     return unsub;
-  }, []);
+  }, [onUpdate]);
 
   useEffect(() => {
     if (!goal || goal.status !== "active") return;
@@ -95,12 +107,12 @@ export function GoalSidebar() {
 
   return (
     <div
-      className="flex flex-col shrink-0 border-l px-3 py-2"
-      style={{
-        width: "240px",
-        background: "var(--bg-secondary)",
-        borderColor: "var(--border)",
-      }}
+      className={embedded ? "flex flex-col px-3 py-2" : "flex flex-col shrink-0 border-l px-3 py-2"}
+      style={
+        embedded
+          ? { background: "var(--bg-secondary)" }
+          : { width: "240px", background: "var(--bg-secondary)", borderColor: "var(--border)" }
+      }
     >
       <div
         className="text-[10px] uppercase tracking-wider flex items-center gap-2 mb-1"

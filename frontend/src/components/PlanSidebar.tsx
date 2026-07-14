@@ -42,7 +42,22 @@ const STATUS_COLOR: Record<StepStatus, string> = {
   failed: "var(--danger, #e06c75)",
 };
 
-export function PlanSidebar() {
+export function PlanSidebar({
+  embedded = false,
+  onClose,
+  onUpdate,
+}: {
+  /// Mobile drawer mode: fills its container instead of the desktop's
+  /// fixed 300px right column, and skips its own dismissed/collapsed-
+  /// chevron state — the drawer owns show/hide there.
+  embedded?: boolean;
+  /// Embedded mode only: X-button closes the drawer instead of setting
+  /// local `dismissed` state.
+  onClose?: () => void;
+  /// Embedded mode only: fires on a fresh plan submission, so the
+  /// drawer can auto pull-down to 50%.
+  onUpdate?: () => void;
+} = {}) {
   const [plan, setPlan] = useState<Plan | null>(null);
   /// Permission mode for the badge + Approve/Cancel button visibility
   /// (M2). "plan" means the model is in the planning phase; once the
@@ -88,7 +103,10 @@ export function PlanSidebar() {
         });
         // A fresh plan resets dismissal — the sidebar re-opens on
         // every new submission so the user notices.
-        if (next) setDismissed(false);
+        if (next) {
+          setDismissed(false);
+          onUpdate?.();
+        }
         // Any plan update means progress was made — clear any
         // stale "stuck" banner.
         setStalled(null);
@@ -107,7 +125,7 @@ export function PlanSidebar() {
       if (replanTimer) clearTimeout(replanTimer);
       unsub();
     };
-  }, []);
+  }, [onUpdate]);
 
   const counts = useMemo(() => {
     if (!plan) return { done: 0, total: 0 };
@@ -144,7 +162,8 @@ export function PlanSidebar() {
   if (!plan) return null;
 
   // Collapsed: just a chevron tab on the right edge that re-opens.
-  if (dismissed) {
+  // The drawer owns show/hide in embedded mode.
+  if (!embedded && dismissed) {
     return (
       <button
         type="button"
@@ -166,12 +185,12 @@ export function PlanSidebar() {
 
   return (
     <div
-      className="flex flex-col shrink-0 border-l"
-      style={{
-        width: "300px",
-        background: "var(--bg-secondary)",
-        borderColor: "var(--border)",
-      }}
+      className={embedded ? "flex flex-col h-full" : "flex flex-col shrink-0 border-l"}
+      style={
+        embedded
+          ? { background: "var(--bg-secondary)" }
+          : { width: "300px", background: "var(--bg-secondary)", borderColor: "var(--border)" }
+      }
     >
       <div
         className="flex items-center justify-between px-3 py-2 border-b shrink-0"
@@ -230,7 +249,7 @@ export function PlanSidebar() {
         </div>
         <button
           type="button"
-          onClick={() => setDismissed(true)}
+          onClick={() => (embedded ? onClose?.() : setDismissed(true))}
           className="p-0.5 rounded hover:bg-white/10"
           style={{ color: "var(--text-secondary)" }}
           title="Hide sidebar (plan stays active)"
