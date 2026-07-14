@@ -17,6 +17,47 @@ use tokio::time::{timeout, Duration};
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// `kill_on_drop` (tokio) only signals the ONE process it tracks — the
+/// direct child, which is the confiner (bwrap) or `sh`, not the actual
+/// command running underneath it. Confirmed live: killing that direct
+/// child left `sh`'s own child (the real command, e.g. `sleep`) alive
+/// and reparented to init (PPID 1) — an orphan that ran to natural
+/// completion regardless. `process_group(0)` (set on the Command below)
+/// makes the direct child its own process-group leader, so everything
+/// it spawns shares that pgid; this guard SIGKILLs the whole group
+/// (`kill(-pgid, …)`) whenever it drops, for ANY reason — including an
+/// outer future drop this function never gets to observe or `.await`
+/// past (see shared_session.rs's biased cancel-select). Disarmed only
+/// for the intentional "server keeps running in background" path.
+struct KillGroupOnDrop {
+    pgid: i32,
+    armed: bool,
+}
+
+impl KillGroupOnDrop {
+    fn new(pid: u32) -> Self {
+        Self { pgid: pid as i32, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: kill(2) with a negative pid signals the whole
+            // process group. Best-effort — ESRCH (already exited) is
+            // the expected outcome on the normal-completion path and
+            // is silently ignored, same as libc::kill always behaves.
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// `cancel` is `None` for construction sites that don't have a session's
 /// `CancelToken` handy (tests, CLI one-shot, subagent registries) — those
 /// keep the pre-fix behaviour of only stopping on `timeout_ms`. The
@@ -309,7 +350,11 @@ async fn run_shell_command_inner(
         // by 50+ seconds. `kill_on_drop` makes tokio SIGKILL the child
         // when `child` itself is dropped, however that happens — the
         // one mechanism that can't be raced around by an outer cancel.
-        .kill_on_drop(true);
+        // Own process group (see KillGroupOnDrop above) so that kill
+        // reaches the real command running under bwrap/sh, not just
+        // the immediate child.
+        .kill_on_drop(true)
+        .process_group(0);
 
     // M6.8 B1: signal "I'm not interactive" to common CLI tools so
     // they don't open prompts the sandbox can't answer (`pnpm create
@@ -324,6 +369,8 @@ async fn run_shell_command_inner(
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Tool(format!("spawn: {e}")))?;
+    // `child.id()` is `Some` here — we just spawned and haven't waited yet.
+    let mut group_guard = child.id().map(KillGroupOnDrop::new);
 
     let mut stdout_pipe = child
         .stdout
@@ -367,7 +414,12 @@ async fn run_shell_command_inner(
     };
     match wait_result {
         Err(_) if is_server => {
-            // Server command — timeout is expected. Server keeps running.
+            // Server command — timeout is expected. Server keeps running
+            // BY DESIGN — disarm the group-kill guard so it doesn't SIGKILL
+            // the very process this branch exists to keep alive.
+            if let Some(g) = &mut group_guard {
+                g.disarm();
+            }
             //
             // M6.8: drain stdout/stderr with a short sub-timeout so we
             // capture boot-log output (port number, ready banner) and,
