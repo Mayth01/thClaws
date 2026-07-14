@@ -17,7 +17,23 @@ use tokio::time::{timeout, Duration};
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
-pub struct BashTool;
+/// `cancel` is `None` for construction sites that don't have a session's
+/// `CancelToken` handy (tests, CLI one-shot, subagent registries) — those
+/// keep the pre-fix behaviour of only stopping on `timeout_ms`. The
+/// `--serve` webapp/GUI worker (`shared_session.rs::run_worker`) re-
+/// registers a `with_cancel` instance over the default one so user-
+/// triggered Stop actually kills the child process instead of only
+/// interrupting the model's text stream.
+#[derive(Default)]
+pub struct BashTool {
+    cancel: Option<crate::cancel::CancelToken>,
+}
+
+impl BashTool {
+    pub fn with_cancel(cancel: crate::cancel::CancelToken) -> Self {
+        Self { cancel: Some(cancel) }
+    }
+}
 
 #[async_trait]
 impl Tool for BashTool {
@@ -122,7 +138,9 @@ impl Tool for BashTool {
                 setup_cmd.chars().take(80).collect::<String>(),
                 if setup_cmd.len() > 80 { "…" } else { "" }
             );
-            setup_output = run_shell_command(&setup_cmd, &resolved_cwd, timeout_ms, false).await?;
+            setup_output =
+                run_shell_command(&setup_cmd, &resolved_cwd, timeout_ms, false, self.cancel.clone())
+                    .await?;
             // If setup failed, return its output (includes exit code).
             if setup_output.contains("[exit code") {
                 return Ok(setup_output);
@@ -187,8 +205,14 @@ impl Tool for BashTool {
         }
 
         let effective_timeout = if is_server { 5000 } else { timeout_ms };
-        let mut server_output =
-            run_shell_command(&command, &resolved_cwd, effective_timeout, is_server).await?;
+        let mut server_output = run_shell_command(
+            &command,
+            &resolved_cwd,
+            effective_timeout,
+            is_server,
+            self.cancel.clone(),
+        )
+        .await?;
 
         // F30: concurrent team members sharing one git index collide on
         // `.git/index.lock` ("fatal: Unable to create '.../.git/index.lock':
@@ -204,9 +228,14 @@ impl Tool for BashTool {
             {
                 tries += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(250 * tries as u64)).await;
-                server_output =
-                    run_shell_command(&command, &resolved_cwd, effective_timeout, is_server)
-                        .await?;
+                server_output = run_shell_command(
+                    &command,
+                    &resolved_cwd,
+                    effective_timeout,
+                    is_server,
+                    self.cancel.clone(),
+                )
+                .await?;
             }
         }
 
@@ -227,8 +256,10 @@ async fn run_shell_command(
     cwd: &std::path::Path,
     timeout_ms: u64,
     is_server: bool,
+    cancel: Option<crate::cancel::CancelToken>,
 ) -> Result<String> {
-    let out = run_shell_command_inner(command, cwd, timeout_ms, is_server, true).await?;
+    let out =
+        run_shell_command_inner(command, cwd, timeout_ms, is_server, true, cancel.clone()).await?;
     // If the OS confiner couldn't enforce, it bailed BEFORE running the
     // command (exiting with a no-enforce sentinel, NOT the command's output).
     // Re-run unconfined so the command actually executes — the workspace /
@@ -240,7 +271,7 @@ async fn run_shell_command(
     if crate::confine::output_shows_no_enforce(&out) {
         // Remember so later commands skip the doomed confined attempt.
         crate::confine::mark_no_enforce();
-        return run_shell_command_inner(command, cwd, timeout_ms, is_server, false).await;
+        return run_shell_command_inner(command, cwd, timeout_ms, is_server, false, cancel).await;
     }
     Ok(out)
 }
@@ -251,6 +282,7 @@ async fn run_shell_command_inner(
     timeout_ms: u64,
     is_server: bool,
     confined: bool,
+    cancel: Option<crate::cancel::CancelToken>,
 ) -> Result<String> {
     // dev-plan/49: route through the OS confiner — returns a sandbox-exec /
     // bwrap-wrapped `sh -c` when bash.sandbox is on and a confiner is
@@ -301,7 +333,26 @@ async fn run_shell_command_inner(
         buf
     });
 
-    let wait_result = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    // Race the child against BOTH the timeout and user cancellation. Pre-fix,
+    // `shell_cancel` only interrupted the model's text stream / retry sleeps
+    // (see cancel.rs) — a running Bash call (e.g. a build) kept going to its
+    // own timeout or natural completion regardless of Stop/Esc. Confirmed
+    // live: a `sleep 45` Bash call ran to full completion after Stop was
+    // pressed. `cancel` is `None` on construction paths without a session
+    // token (tests, CLI one-shot) — `pending()` never resolves there, so
+    // behaviour is unchanged: only `timeout_ms` applies.
+    let wait_result = tokio::select! {
+        r = timeout(Duration::from_millis(timeout_ms), child.wait()) => r,
+        _ = async {
+            match &cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            let _ = child.kill().await;
+            return Err(Error::Tool(format!("cancelled by user running: {command}")));
+        }
+    };
     match wait_result {
         Err(_) if is_server => {
             // Server command — timeout is expected. Server keeps running.

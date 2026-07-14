@@ -1275,6 +1275,12 @@ async fn run_worker(
         std::sync::Arc::new(std::sync::Mutex::new(crate::skills::SkillStore::discover()));
 
     let mut tools = ToolRegistry::with_builtins();
+    // Re-register Bash with this session's CancelToken so a user-triggered
+    // Stop actually kills an in-flight shell command (build, long script,
+    // etc.), not just the model's text stream. `with_builtins()`'s default
+    // BashTool has no cancel wired — HashMap::insert keyed by tool name
+    // means this cleanly replaces it, no other registered tool touched.
+    tools.register(Arc::new(crate::tools::BashTool::with_cancel(cancel.clone())));
 
     // Plan-state → ViewEvent bridge + JSONL persistence (M1). Every
     // time a plan tool calls `submit` / `update_step` / `clear`, the
