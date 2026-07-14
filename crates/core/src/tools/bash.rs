@@ -297,7 +297,19 @@ async fn run_shell_command_inner(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .current_dir(cwd);
+        .current_dir(cwd)
+        // shared_session.rs's outer worker loop races the WHOLE turn
+        // stream against `cancel.cancelled()` with `biased` priority
+        // (M6.17 BUG H1) — on cancel it returns immediately, dropping
+        // the stream and everything nested inside it, INCLUDING this
+        // function's own `tokio::select!` below, before that select
+        // ever gets polled again. The explicit `child.kill()` in that
+        // select's cancel branch never runs in that case — confirmed
+        // live: the process outlived a UI-reported "(interrupted)" turn
+        // by 50+ seconds. `kill_on_drop` makes tokio SIGKILL the child
+        // when `child` itself is dropped, however that happens — the
+        // one mechanism that can't be raced around by an outer cancel.
+        .kill_on_drop(true);
 
     // M6.8 B1: signal "I'm not interactive" to common CLI tools so
     // they don't open prompts the sandbox can't answer (`pnpm create
