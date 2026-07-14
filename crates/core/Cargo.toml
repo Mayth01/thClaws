@@ -1,6 +1,6 @@
 [package]
 name = "thclaws-core"
-version = "0.87.0"
+version = "0.94.0"
 edition = "2021"
 description = "thClaws — native Rust AI agent workspace with CLI and desktop GUI."
 license = "MIT OR Apache-2.0"
@@ -18,7 +18,12 @@ no-build = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: tool input schemas must reach providers with properties
+# in AUTHORED order, not BTreeMap-alphabetized. grok-4.5's constrained
+# tool-call decoding silently drops optional properties when an untyped
+# one (WorkflowRun `args`) sorts first — live-bisected 2026-07-09,
+# order alone flipped args emission 5/5 ↔ 0/5 on identical schemas.
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "process", "io-util", "time", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }

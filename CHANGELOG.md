@@ -7,6 +7,128 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.94.0] — 2026-07-13
+
+Plan-mode and KMS sidebar fixes.
+
+### Fixed
+- **Plan mode: the sidebar Approve button no longer disappears the first time you use `/plan` in a fresh workspace.** A startup session reload was resetting the permission mode from Plan back to the default and dropping the approval button before it could be clicked; the reset now only runs on a genuine session switch.
+- **KMS: the sidebar knowledge-base list repopulates after returning from a fullscreen GUI-shell tab.** It previously read "None yet" despite an active KMS because the one-shot list snapshot was missed when the sidebar remounted — it now re-requests the list on mount.
+
+## [0.93.0] — 2026-07-12
+
+The tutorial studio gains chapter rename, voice-over generation, a batch generate modal, and a Generate All button, alongside fixes for chapter numbering, slide insertion, slide-type locking, and paste fidelity.
+
+### Added
+- **Chapter rename via a hover pencil icon.** Clicking the pencil icon next to a chapter title opens an inline rename field, replacing the previous double-click gesture.
+- **Voice-over controls in the slide editor.** Each slide now exposes a voice-over panel with provider and voice selection, plus a generate button for producing spoken audio from the slide contents.
+- **Batch 'Generate Slides' modal replaces the split/combine workflow.** The new modal generates multiple slides in one pass and automatically skips slides that already have content, keeping bulk generation fast.
+- **Chapter pane 'Generate All' button for regenerating the entire deck.** A single button in the chapter pane regenerates every slide at once, replacing the three individual controls previously required.
+
+### Fixed
+- **Chapter number badge is 1-based, matching UI order.** Chapter numbering now starts at 1 in the UI badge instead of 0.
+- **+ button inserts a slide after the active slide, not at the end.** Clicking the add-slide button now places the new slide directly after the currently selected slide.
+- **Slide type is locked in the AI compose prompt.** The user-selected slide type is now included in the prompt sent to the AI, preventing the model from changing types during generation.
+- **Pasted slides carry their rendered assets.** Copying and pasting a slide now preserves all rendered images and assets, not just the text content.
+
+## [0.92.0] — 2026-07-12
+
+GUI shells gain isolated one-shot turns that keep generated output separate from the main conversation, and the tutorial studio ships fixes for slide generation, cloud access, file URL resolution, and video status display.
+
+### Added
+- **Isolated one-shot turns for GUI shells.** GUI shells can now request a turn that runs in an isolated context via `streamTurn isolated:true`, keeping generated output separate from the main conversation. The tutorial studio uses this for slide generation (`aiCompose`/`aiPrompt`).
+
+### Fixed
+- **Generate Slide persists a slide type change before rendering.** Changing a slide's type and then generating content now saves the type change first, so the generated output matches the new type instead of the old one.
+- **Tutorial studio serves as a webapp tab in cloud, not a standalone shell.** Cloud users can now open the tutorial studio as a webapp tab inside the main app, fixing access that previously required a separate shell window.
+- **GUI shell `fileUrl` resolves to HTTP in cloud webapp embeds.** File URLs in GUI shells now correctly resolve to HTTP when embedded in a cloud webapp, instead of the non-functional `thclaws://` protocol.
+- **Video status pill only appears when a slide has or makes a video.** The video status indicator no longer shows on slides without an existing or in-progress video.
+
+## [0.91.0] — 2026-07-12
+
+`/doctor` checks agent-declared dependencies from the manifest, the tutorial studio ships a redesigned editor with outline alignment, Generate Slide, and modern slide typography, cloud push/pull warns before overwriting diverged work and syncs the full workspace, and engine fixes land for `/reload`, provider error attribution, and stale model sources.
+
+### Added
+- **`/doctor` checks agent-declared dependencies from the manifest.** Agents can declare `requires.python` and `requires.system` in their catalog manifest; `/doctor` verifies those dependencies are installed and reports missing ones. The tutorial studio drops its agent-local doctor in favor of this engine-level check.
+- **Tutorial studio redesign: outline-aligned editor, Generate Slide, hideable Copilot, and modern slide typography.** The slide editor pane now aligns with the course outline, a Generate Slide action creates slides directly, the Copilot pane can be hidden on wide layouts, and slides render with Kanit + Sarabun fonts for a lighter, airier design. Pillow is preinstalled in cloud workspaces for slide rendering.
+- **`/cloud push` and `/cloud pull` warn before overwriting diverged work.** If local and remote workspaces have diverged, push and pull now show a warning before proceeding, preventing accidental data loss.
+
+### Fixed
+- **`/reload` restores the live window size, not the last-closed one.** The reload command now captures the current window dimensions instead of restoring whatever size the window had when it was last closed.
+- **`/cloud push` and `/cloud pull` sync the full workspace including state and sessions.** Push and pull previously missed the `state/` and `sessions/` directories; they now teleport the complete workspace.
+- **Error messages no longer incorrectly blame MCP when a model provider fails to build.** When the current model's provider cannot be constructed, the engine now reports the actual failure instead of attributing it to MCP.
+- **Engine no longer reads `~/.claude/settings.json` as a model source.** The user-global Claude settings file is no longer consulted for model configuration, preventing stale or unintended model overrides from leaking in.
+
+## [0.90.0] — 2026-07-11
+
+Admin panel gains per-user usage tracking, per-model cost breakdowns, and credit adjustment, sub-agents persist every run to a child session and skills can declare isolated execution, serve ships a job-runner mode, and cloud workspaces get shell and pre-auth fixes.
+
+### Added
+- **Admin panel: per-user usage, per-model cost breakdown, and credit adjustment.** The user management page now shows per-user usage totals, clicking Usage breaks down costs by model, and root users can adjust individual credit balances directly from the management UI.
+- **Sub-agent runs persist to child sessions.** Every sub-agent invocation now archives its full transcript to its own child session, so past runs are browsable and accountable instead of evaporating when the sub-agent exits. ([#3](https://github.com/thClaws/thClaws/issues/3))
+- **Isolated job-skills run in their own sub-agent.** Skills can declare `isolated: true` in SKILL.md frontmatter; the engine spawns a dedicated sub-agent to run them, keeping long-running jobs from polluting the parent session context.
+- **Job-runner mode for `thclaws serve`.** A new `--job-runner` flag resets the session per turn and writes outputs to archive-safe paths, so serve can act as a one-shot job executor without accumulating state across invocations. ([#1](https://github.com/thClaws/thClaws/issues/1))
+
+### Fixed
+- **Webapp IPC no longer drops messages during initial WebSocket connect.** Outbound IPC sends during the brief window between page load and WS handshake are now buffered and flushed on connect, preventing silent message loss on real-time views like the PTY Shell tab.
+- **Gateway pre-authorisation checks actual balance, not just non-zero.** Requests are now authorised against the available credit balance rather than a simple `>0` check, so users at exactly zero credits are correctly denied instead of slipping through.
+- **PTY Shell tab uses bash in cloud workspaces.** Cloud runner shells now default to `/bin/bash` instead of Debian's `/bin/sh` (dash), fixing compatibility with bash-isms in user commands.
+- **Cloud workspace seeds no longer pin the default model.** Gateway-provisioned workspaces no longer bake a pinned model into `settings.json`, so users see their actual default model instead of a stale seed value.
+
+## [0.89.0] — 2026-07-10
+
+Tutorial Studio gets a NOTE-first /outline skill and deterministic slide rendering, the Business Agent ships as a new first-party offering, KMS ingest grows quality-of-life improvements, and search gains a real Google backend via SerpAPI alongside fine-grained tool-approval controls and a tool-loop breaker.
+
+### Added
+- **Tutorial Studio: /outline skill, structured outline import, and deterministic slide rendering.** A new `/outline` skill supports NOTE-first authoring directly in the workspace, `outline-import` ingests structured outline markdown files incrementally by slide ID, and the slide-layout renderer is now deterministic with consistent spacing in video builds.
+- **Business Agent — a new first-party agent with per-task GUI.** Ships vendored Anthropic knowledge-work packs alongside a GUI shell that exposes a dedicated interface per task type.
+- **Force-approval on specific tools under `permissions:auto`.** The `askTools` setting lets you mark individual tools as always-require-approval even when the session-wide policy is auto-approve, so dangerous tools stay gated without switching the whole session to manual.
+- **KMS ingest now auto-authors a curated page, copies local images, and handles alias collisions.** Ingesting a source auto-generates a curated landing page (replacing the stub), copies local images referenced in markdown, and offers a Replace action when an alias collides. An "Add to KMS" context action on `.md` files in the file tree lets you ingest without leaving the workspace.
+- **Degenerate-tool-loop breaker.** After three consecutive rounds where every tool call fails, the engine now breaks the loop instead of burning tokens indefinitely.
+- **Descriptive tool-call progress in the side channel.** Slash commands like `/extract` now stream human-readable tool-call labels instead of raw function names.
+- **SerpAPI search backend with Settings key entry.** Enter a SerpAPI key in the Settings modal to get real Google search results through the search tool — full engine, gateway, and docs integration.
+
+### Fixed
+- **Tutorial Studio: Thai text shaping.** Slide rendering now uses HarfBuzz (libraqm) for correct Thai glyph placement when available.
+- **Unpinned subagent workers now track mid-session model switches.** Subagents launched without a pinned model follow your active model selection when you switch models mid-session instead of sticking with the original.
+- **Agent publishing: dry-run lies, republish pair loss, and missing settings.json files.** `publish --dry-run` no longer claims a private agent doesn't exist when it does, republishing a private agent restores the public/private pair correctly, and settings.json files for training-video-generator, webapp-coder-workflow, and tutorial-studio that were silently dropped from the catalog are restored and tracked.
+- **Research agent: deterministic source links and args resilience.** `../sources/` links are now derived deterministically from the URL slug instead of varying across runs, and a missing `args.query` throws a real error (instead of silently passing `undefined`) with an `args_json` hint for models that stringify args.
+- **Thinking bubble no longer crashes the webview.** Unbounded reasoning streams are capped so the GUI doesn't crash on extremely long thinking blocks.
+- **Grok-4.5 WorkflowRun args preserved.** Schema property ordering is now preserved so Grok-4.5, which drops unordered args, correctly passes structured input to WorkflowRun.
+- **KMS viewer renders source images.** Source images embedded in KMS pages were 404 in the viewer — they now resolve and display correctly.
+- **Content Extractor prefers WebFetch and stops saving placeholder sources.** The extractor now uses WebFetch (with HAL) as its primary fetch path and no longer writes a placeholder source file before extraction completes.
+- **Gateway-active workspaces force `halEnabled` on.** HAL-dependent features like browser-rendered WebFetch no longer silently break in gateway-provisioned workspaces.
+
+## [0.88.0] — 2026-07-09
+
+Tutorial Studio ships as a first-party agent for building AI-native courses end-to-end, the engine gets a working hooks system alongside job artifacts and a full headless surface, and the research / book-author agents level up with cross-linked KMS pages, source caching, and optional chapter targets.
+
+### Added
+- **Tutorial Studio — a new first-party agent for building courses.** Tutorial Studio brings the full movie-maker pipeline into a GUI shell: title-addressed slide editing, AI-powered prose-to-slide drafting, provider-level TTS (Gemini / OpenAI / MiniMax / ElevenLabs) with per-slide voice selection, image generation with user-editable style rules and multi-reference images, batch image+voice gen across a deck, AI-generated slide video from Grok / Seedance / LTX / Veo, and a configurable `output.json` for media defaults. Async submit/poll keeps long video jobs out of Bash timeouts, and a generic background job runner handles the rest.
+- **Job Artifacts — Bearer-authenticated, session-scoped file transfer.** `JobArtifactUpload` and its read counterpart let agents pass tamper-proof files between workflow steps without leaving them in the workspace. Each artifact gets a signed token; the reader verifies the signature before accepting the payload.
+- **`-p` is now a full headless surface.** The `thclaws -p "prompt"` one-shot learned session heartbeats and `--resume-session`, so scheduled / cron-driven prompts share a single session and message history instead of starting cold every time.
+- **Research agent: cross-linked KMS pages with source caching.** Research splits findings into multiple cross-linked KMS pages instead of one monolithic output, caches fetched sources offline into `sources/` for later inspection (via the new `KmsWriteSource` tool), and surfaces a **Depth** control in the quick-actions row so you dial 2–6 research rounds for simple topics.
+- **Book Author: KMS ingest, export folder, and markdown rendering.** The book-author can now read a research agent's KMS as sources (`import-kms`, auto-run from `/sources-ingest`), export books as a self-contained folder (`--format folder`) for direct consumption by Tutorial Studio, render chapter markdown with full GFM support (tables, code blocks, lists), and skip `--target-words` / `--target-chapters` — the outline sizes small books itself.
+- **Book Author: per-chapter regen with live progress.** Each chapter gets a **Regen** button that re-drafts just that chapter using the currently selected model. Parallel drafting shows per-chapter live progress, and figures now appear inline at their reference point instead of being dumped at the chapter end.
+- **`KmsCreate` auto-attaches the new KMS to the active set.** Creating a KMS project now attaches it automatically so you can start writing immediately without the extra attach step.
+- **WorkflowRun: retry with error feedback and live progress streaming.** Subagent retries now feed the rejection reason back into the next attempt so the model can self-correct. WorkflowRun progress streams to the chat mid-run instead of appearing only when complete, and stderr lifecycle breadcrumbs make failures debuggable.
+- **`thc-split` — draggable pane splitters in shell UIs.** The engine ships a shared UI runtime component so any GUI shell can add resizable pane separators with a single custom element.
+- **HTTP Range support on file assets.** The built-in file server now supports range requests so video files stream with proper seeking instead of stuttering through buffered downloads.
+- **Agent Builder v0.2.0.** Wraps the native scaffolder, audits agents against the §0.5 / §4.6 meta-rules, and adds an optional GUI shell build phase.
+
+### Changed
+- **Book Author subagents are model-unpinned.** The outliner, fact-checker, and researcher subagents no longer force a specific model — they follow your active model selection, so you can draft with any provider.
+- **Research, Book Author, and Tutorial Studio share one KMS root.** All three agents now use `.thclaws/state/kms` as the canonical KMS path, so findings pass between agents without path mismatches.
+
+### Fixed
+- **Hooks in `settings.json` never fired.** The config deserializer was silently dropping the `hooks` block — no hook (before/after turns, file watchers, shell triggers) has ever run. They now deserialize and execute.
+- **`KmsWriteSource` was missing from 8 of 12 tool-registry sites.** The tool that lets research cache fetched sources now appears in every context where agents might call it.
+- **Book Author: bold-wrapped citation refs and extension mismatches.** Export now strips the padded bold from `**{cf:...}**` patterns so citations render clean, and chapter figure links no longer 404 when the file is `.png` but the link says `.jpg`.
+- **Research agent: planner resilience and multi-page fix.** The planner now retries on empty angle lists instead of ending the run, accepts bare JSON arrays from models that skip the `{subtopics}` wrapper (Qwen / GLM), and no longer collapses multi-page fetches or skips source caching. One excerpt-less source in a batch no longer fails the entire fetch.
+- **Research agent: budget and citation hygiene.** Output budgets scale properly for book-sized topics, uncited sources are trimmed from the final list, and KMS pages are actually persisted — a missing `KmsWrite` call meant prior runs wrote nothing.
+- **WorkflowRun: JSON-string args and gateway env for Bash children.** Args passed as a JSON string (as Qwen / GLM do) are now tolerated, and the engine re-injects resolved gateway environment into single-user Bash children so provider credentials reach tools launched from workflows.
+- **Content Extractor regression.** Articles save as `articles/<slug>/<slug>.md` (not `article.md`), restoring the per-article directory layout.
+
 ## [0.87.0] — 2026-07-05
 
 Movie Maker polish and a cleaner model list, on top of a full pass to make the manuals match the code.

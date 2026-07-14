@@ -4,8 +4,13 @@
 //!   1. CLI flags
 //!   2. `.thclaws/settings.json` (project)
 //!   3. `~/.config/thclaws/settings.json` (user)
-//!   4. `~/.claude/settings.json` (Claude Code fallback)
-//!   5. Compiled-in defaults
+//!   4. Compiled-in defaults (credential-aware — see `preferred_default_model`)
+//!
+//! The user-global `~/.claude/settings.json` is deliberately NOT a model
+//! source: importing Claude Code's `model` (e.g. a `…[1m]` alias thClaws
+//! can't route) silently overrode the credential-aware default and left
+//! users on a provider they never chose. Project-level `.claude/settings.json`
+//! (committed per-repo) is still honored as a migration convenience.
 //!
 //! API keys are never stored in config files — only in env vars or `.env` files.
 
@@ -88,6 +93,15 @@ pub struct AppConfig {
     /// Disallowed tool names (None = none). CLI: --disallowed-tools
     #[serde(skip)]
     pub disallowed_tools: Option<Vec<String>>,
+
+    /// Tool names that ALWAYS prompt for approval, even under
+    /// `permissions: "auto"` (None = none). Interactive-only: it forces
+    /// the approval gate on for these tools regardless of the mode, so it
+    /// only has an effect where a human approver is wired (desktop GUI /
+    /// CLI). Under an auto-approving sink (`-p`, team agents, multiuser
+    /// pods) there's no one to prompt, so it's a silent no-op there.
+    #[serde(skip)]
+    pub ask_tools: Option<Vec<String>>,
 
     /// Resume session ID (None = new session). CLI: --resume
     #[serde(skip)]
@@ -173,6 +187,16 @@ pub struct AppConfig {
     /// permission gate, predictability). See `dev-plan/27`.
     #[serde(default, alias = "autoLearn")]
     pub auto_learn: bool,
+
+    /// "Job runner" mode (isolated-skills / session-per-run). When true the
+    /// worker archives the current session and starts a fresh one BEFORE
+    /// every user turn, so a workspace used to run the same skill on input
+    /// after input never accumulates (and re-sends) earlier runs' context.
+    /// Off by default — a normal chat keeps its history for multi-turn
+    /// continuity. The prior session is saved to disk first, so nothing is
+    /// lost: the audit trail stays complete (archive, not delete).
+    #[serde(default, alias = "sessionResetPerTurn")]
+    pub session_reset_per_turn: bool,
 
     /// KMS name target for auto-learn. Project-scope. Auto-created on
     /// first run. Default `self_learn` — dedicated audit-log-style KMS
@@ -533,6 +557,7 @@ impl Default for AppConfig {
             search_engine: "auto".to_string(),
             allowed_tools: None,
             disallowed_tools: None,
+            ask_tools: None,
             resume_session: None,
             hooks: crate::hooks::HooksConfig::default(),
             bash_sandbox: "workspace".to_string(),
@@ -552,6 +577,7 @@ impl Default for AppConfig {
             mcp_servers: Vec::new(),
             kms_active: Vec::new(),
             auto_learn: false,
+            session_reset_per_turn: false,
             auto_learn_kms: default_auto_learn_kms(),
             auto_learn_reconcile_hours: default_auto_learn_reconcile_hours(),
             claude_md_compat: false,
@@ -655,6 +681,13 @@ pub struct ProjectConfig {
     pub model: Option<String>,
     /// Accepts "auto", "ask", or {"allow": [...], "deny": [...]}.
     pub permissions: Option<PermissionsConfig>,
+    /// Lifecycle hooks (ch13): shell snippets fired on agent events.
+    /// Was documented but never deserialized — the key silently dropped
+    /// here, so `config.hooks` stayed default() and no hook ever ran
+    /// (issue #180). `skip_serializing_if` keeps `save()`'s overlay from
+    /// stamping `"hooks": null` into settings files that don't use them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<crate::hooks::HooksConfig>,
     #[serde(rename = "maxTokens")]
     pub max_tokens: Option<u32>,
     #[serde(rename = "maxIterations")]
@@ -694,6 +727,11 @@ pub struct ProjectConfig {
     /// Tool names disallowed (flat list, thClaws native format).
     #[serde(rename = "disallowedTools")]
     pub disallowed_tools: Option<Vec<String>>,
+    /// Tool names that always prompt for approval even under
+    /// `permissions: "auto"` (interactive surfaces only — see the
+    /// `AppConfig::ask_tools` docs).
+    #[serde(rename = "askTools")]
+    pub ask_tools: Option<Vec<String>>,
     /// GUI window width (logical pixels). When `None`, the GUI picks
     /// a size at startup based on the primary monitor's logical
     /// resolution: 1760×962 on workstation-class displays
@@ -887,6 +925,7 @@ impl Default for ProjectConfig {
         Self {
             model: None,
             permissions: None,
+            hooks: None,
             max_tokens: None,
             max_iterations: None,
             plan_context_strategy: None,
@@ -897,6 +936,7 @@ impl Default for ProjectConfig {
             search_engine: None,
             allowed_tools: None,
             disallowed_tools: None,
+            ask_tools: None,
             window_width: None,
             window_height: None,
             gui_scale: None,
@@ -1101,9 +1141,11 @@ impl ProjectConfig {
         let template = r#"{
   "_doc": "thClaws project settings. Every available field is listed below at its default value — change a value to override, or delete a field (or set it to null on Option fields) to inherit the global default. windowWidth/windowHeight default to a monitor-resolution-aware size picked at GUI startup (1760x962 on >=1920x1080 displays, 1200x800 otherwise) when left null. See user-manual ch10 for the field reference.",
   "_doc_model": "null = pick automatically from the first provider you have credentials for (DeepSeek → DashScope → OpenAI → Anthropic). Set an explicit id (e.g. \"claude-sonnet-4-6\") to pin one.",
+  "_doc_askTools": "Tool names that ALWAYS prompt for approval even under permissions:auto (e.g. [\"Bash\",\"Write\"]). Interactive only — desktop GUI / CLI where a human can answer; ignored under -p, team agents, and multiuser pods (auto-approved, no one to ask).",
   "workspaceVersion": 2,
   "model": null,
   "permissions": "auto",
+  "askTools": [],
   "maxTokens": 32000,
   "maxIterations": 50,
   "thinkingBudget": 10000,
@@ -1389,6 +1431,9 @@ impl ProjectConfig {
         if let Some(ref m) = self.model {
             config.model = crate::providers::ProviderKind::resolve_alias(m);
         }
+        if let Some(ref h) = self.hooks {
+            config.hooks = h.clone();
+        }
         if let Some(ref p) = self.permissions {
             config.permissions = p.mode().to_string();
             // Claude Code style: {"allow": [...]} populates allowed_tools.
@@ -1441,6 +1486,9 @@ impl ProjectConfig {
         }
         if let Some(ref tools) = self.disallowed_tools {
             config.disallowed_tools = Some(tools.clone());
+        }
+        if let Some(ref tools) = self.ask_tools {
+            config.ask_tools = Some(tools.clone());
         }
         if let Some(ref kms) = self.kms {
             config.kms_active = kms.active.clone();
@@ -1838,11 +1886,11 @@ impl AppConfig {
         // 2. User-level: ~/.config/thclaws/settings.json.
         candidates.extend(Self::user_config_paths());
 
-        // Tracks whether any settings layer (user / project / Claude Code
-        // fallback / CLI override) explicitly pinned a `model`. When it
-        // stays false the effective model is just the compiled-in
-        // placeholder, and startup is free to pick a credential-aware
-        // default provider (see the `preferred_default_model` step below).
+        // Tracks whether any settings layer (user / project / CLI
+        // override) explicitly pinned a `model`. When it stays false the
+        // effective model is just the compiled-in placeholder, and startup
+        // is free to pick a credential-aware default provider (see the
+        // `preferred_default_model` step below).
         let mut model_explicit = false;
 
         let mut config = None;
@@ -1862,11 +1910,11 @@ impl AppConfig {
             break;
         }
 
-        // 3. Claude Code fallback.
-        if config.is_none() {
-            config = Self::load_claude_code_fallback();
-        }
-
+        // No user-global Claude Code fallback: `~/.claude/settings.json`
+        // must not seed `model`/permissions (it silently pulled in an
+        // unroutable model the user never chose). `config` stays None here
+        // when no thClaws layer exists, so `preferred_default_model` below
+        // picks a credential-aware default instead.
         let mut config = config.unwrap_or_default();
 
         // User-level MCP: ~/.config/thclaws/mcp.json, then ~/.claude/mcp.json.
@@ -1940,15 +1988,6 @@ impl AppConfig {
         // and under tests (env-dependent, would make the default
         // nondeterministic). A non-default `model` value from any layer
         // also counts as an explicit choice.
-        if config.model != Self::default().model {
-            model_explicit = true;
-        }
-        if !model_explicit && !cfg!(test) && !crate::workdir::is_multiuser() {
-            if let Some(m) = crate::providers::preferred_default_model(&config) {
-                config.model = m;
-            }
-        }
-
         // In any hosted gateway pod, every gateway-routable provider must
         // route through the gateway (the user has no BYOK keys; BYOK would
         // bypass billing + governance — dev-plan/42). Derive the routed set
@@ -1963,6 +2002,14 @@ impl AppConfig {
         // `THCLAWS_USES_GATEWAY=1` marks a cloud gateway runner (the
         // provisioner sets it; desktop never does) and covers multiuser
         // pods too.
+        //
+        // This MUST run BEFORE the credential-aware default below:
+        // `preferred_default_model` treats a gateway-routed provider as
+        // "reachable", so if `gateway_use_for` were still empty at that
+        // point a proxy user with no BYOK keys would find no reachable
+        // provider and fall back to the compiled-in Anthropic placeholder
+        // (claude-sonnet-4-6) instead of the intended gateway default
+        // (deepseek-v4-pro).
         let in_gateway_pod = crate::workdir::is_multiuser()
             || std::env::var("THCLAWS_USES_GATEWAY").ok().as_deref() == Some("1");
         // DERIVE the routed set from a single source of truth: the `gatewayProxy`
@@ -1973,7 +2020,8 @@ impl AppConfig {
         // newly-shipped routable providers are covered automatically. Per-model
         // eligibility (Featured + priced) is enforced at routing time, so a
         // non-featured model still falls back to BYOK even when the proxy is on.
-        config.gateway_use_for = if in_gateway_pod || config.gateway_proxy {
+        let gateway_on = in_gateway_pod || config.gateway_proxy;
+        config.gateway_use_for = if gateway_on {
             crate::shared::GATEWAY_ALL_PROVIDERS
                 .iter()
                 .map(|s| s.to_string())
@@ -1981,6 +2029,27 @@ impl AppConfig {
         } else {
             Vec::new()
         };
+
+        // HAL is free and reachable through the gateway, and `WebFetch`
+        // already keys its HAL path off `hal_available()` (true whenever the
+        // gateway is active). Force the HAL *tools* on to match, so
+        // `WebScrape` / `YouTubeTranscript` get registered — otherwise a skill
+        // that names `WebScrape` (e.g. content-extractor's `/extract`) finds no
+        // such tool and silently falls back to the browser, never touching HAL.
+        // Direct BYOK mode still respects the explicit `halEnabled` toggle since
+        // HAL calls cost money there.
+        if gateway_on {
+            config.hal_enabled = true;
+        }
+
+        if config.model != Self::default().model {
+            model_explicit = true;
+        }
+        if !model_explicit && !cfg!(test) && !crate::workdir::is_multiuser() {
+            if let Some(m) = crate::providers::preferred_default_model(&config) {
+                config.model = m;
+            }
+        }
 
         Ok(config)
     }
@@ -2163,31 +2232,6 @@ impl AppConfig {
         vec![]
     }
 
-    /// Fallback: read Claude Code's `~/.claude/settings.json` if our config
-    /// is missing. Extracts model, permission mode. Returns None if not found.
-    pub fn load_claude_code_fallback() -> Option<Self> {
-        let home = crate::util::home_dir()?;
-        let path = home.join(".claude/settings.json");
-        let contents = std::fs::read_to_string(path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&contents).ok()?;
-        let mut config = Self::default();
-        if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
-            config.model = crate::providers::ProviderKind::resolve_alias(m);
-        }
-        if let Some(mode) = v
-            .get("permissions")
-            .and_then(|p| p.get("default_mode"))
-            .and_then(|m| m.as_str())
-        {
-            config.permissions = match mode {
-                "bypassPermissions" | "acceptEdits" => "auto",
-                _ => "ask",
-            }
-            .to_string();
-        }
-        Some(config)
-    }
-
     /// Resolve the provider kind implied by the model string.
     pub fn detect_provider_kind(&self) -> Result<crate::providers::ProviderKind> {
         crate::providers::ProviderKind::detect(&self.model)
@@ -2332,6 +2376,39 @@ where
 mod tests {
     use super::*;
 
+    /// Issue #180: `hooks` in settings.json must reach `config.hooks`.
+    /// The key was documented (ch13) but ProjectConfig had no field for
+    /// it, so serde dropped it and hooks never fired.
+    #[test]
+    fn hooks_in_settings_json_reach_app_config() {
+        let raw = r#"{
+            "model": "claude-sonnet-4-6",
+            "hooks": {
+                "pre_tool_use": "echo pre >> /tmp/h.log",
+                "session_start": "echo start >> /tmp/h.log",
+                "fail_closed": false
+            }
+        }"#;
+        let pc: ProjectConfig = serde_json::from_str(raw).unwrap();
+        assert!(pc.hooks.is_some(), "hooks key must deserialize");
+        let mut cfg = AppConfig::default();
+        pc.apply_to(&mut cfg);
+        assert_eq!(
+            cfg.hooks.pre_tool_use.as_deref(),
+            Some("echo pre >> /tmp/h.log")
+        );
+        assert_eq!(
+            cfg.hooks.session_start.as_deref(),
+            Some("echo start >> /tmp/h.log")
+        );
+        assert!(cfg.hooks.any_configured());
+        // No hooks key → default stays (all None), nothing fires.
+        let pc2: ProjectConfig = serde_json::from_str(r#"{"model":"x"}"#).unwrap();
+        let mut cfg2 = AppConfig::default();
+        pc2.apply_to(&mut cfg2);
+        assert!(!cfg2.hooks.any_configured());
+    }
+
     #[test]
     fn legacy_gateway_use_for_migrates_to_proxy_flag() {
         // A pre-existing non-empty `gatewayUseFor` (the old per-provider list)
@@ -2393,6 +2470,24 @@ mod tests {
             plain.gateway_use_for.len() < multi.gateway_use_for.len()
                 || plain.gateway_use_for.is_empty(),
             "single-tenant must not blanket-force the gateway"
+        );
+    }
+
+    #[test]
+    fn gateway_active_forces_hal_tools_on() {
+        let _guard = crate::kms::test_env_lock();
+        // HAL is free + reachable through the gateway, so the HAL tools
+        // (`WebScrape` / `YouTubeTranscript`) must auto-register even when
+        // `halEnabled` was never set. Regression: content-extractor's `/extract`
+        // named `WebScrape`, but its workspace had halEnabled:false alongside
+        // gatewayProxy:true, so the tool wasn't registered and the subagent
+        // silently fell back to the browser — never touching HAL.
+        std::env::set_var("THCLAWS_USES_GATEWAY", "1");
+        let cfg = AppConfig::load();
+        std::env::remove_var("THCLAWS_USES_GATEWAY");
+        assert!(
+            cfg.unwrap().hal_enabled,
+            "gateway-active config must force HAL tools on"
         );
     }
 

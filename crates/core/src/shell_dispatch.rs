@@ -210,7 +210,16 @@ pub async fn dispatch(
                 crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path());
             emit(events_tx, tracker.summary());
         }
-        SlashCommand::Doctor => emit(events_tx, doctor_report(state)),
+        SlashCommand::Doctor { fix } => {
+            let mut out = doctor_report(state);
+            let report = crate::doctor::diagnose();
+            out.push_str(&crate::doctor::render(&report));
+            if fix {
+                out.push_str("\n── installing missing agent dependencies ──\n");
+                out.push_str(&crate::doctor::apply(&report));
+            }
+            emit(events_tx, out);
+        }
 
         // ─── model / provider / catalogue ───────────────────────────
         SlashCommand::Providers => {
@@ -880,19 +889,12 @@ pub async fn dispatch(
                 events_tx,
                 "[reload] re-executing thclaws — in-memory state will be reset, on-disk sessions survive…".into(),
             );
-            let events_tx_clone = events_tx.clone();
-            // Hand off to a detached task so the slash dispatcher can
-            // return cleanly and the SlashOutput message reaches the
-            // user before the process image is replaced. exec() on
-            // Unix only returns on error; on success there's nothing
-            // to clean up because we've stopped existing.
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                let err = crate::util::reexec_self();
-                let _ = events_tx_clone.send(ViewEvent::SlashOutput(format!(
-                    "[reload] re-exec failed: {err}"
-                )));
-            });
+            // Route through the tao event loop (ViewEvent::ReloadRequested →
+            // UserEvent::ReloadRequested) so it persists the LIVE window size
+            // before re-execing. The size lives in the loop, not here, so a
+            // direct exec() from this thread would restore the last size saved
+            // on a normal close instead of the current one.
+            let _ = events_tx.send(ViewEvent::ReloadRequested);
             return;
         }
         SlashCommand::Fork => {
@@ -2078,6 +2080,9 @@ pub async fn dispatch(
                     .register(std::sync::Arc::new(crate::tools::KmsWriteTool));
                 state
                     .tool_registry
+                    .register(std::sync::Arc::new(crate::tools::KmsWriteSourceTool));
+                state
+                    .tool_registry
                     .register(std::sync::Arc::new(crate::tools::KmsAppendTool));
                 state
                     .tool_registry
@@ -2175,9 +2180,18 @@ pub async fn dispatch(
                     } else {
                         String::new()
                     };
+                    let images = if r.images_copied > 0 {
+                        format!(" (+{} local image(s))", r.images_copied)
+                    } else {
+                        String::new()
+                    };
                     emit(
                         events_tx,
-                        format!("{verb} → {} — {}{cascade}", r.target.display(), r.summary),
+                        format!(
+                            "{verb} → {} — {}{images}{cascade}",
+                            r.target.display(),
+                            r.summary
+                        ),
                     );
                 }
                 Err(e) => emit(events_tx, format!("ingest failed: {e}")),
@@ -3667,10 +3681,39 @@ pub async fn dispatch(
                         // Returns the whole progress log at once (not a live
                         // stream), so emit it as one block — a bubble per line
                         // reads as a stack of "pills". Same reasoning as Status.
-                        let lines =
-                            crate::cloud::cmd::get_into_cwd_lines(slug, None, cloud_cfg.as_ref())
-                                .await;
+                        let lines = crate::cloud::cmd::get_into_cwd_lines(
+                            slug.clone(),
+                            None,
+                            cloud_cfg.as_ref(),
+                        )
+                        .await;
+                        let installed = lines.iter().any(|l| l.starts_with("✓ Extracted"));
                         emit(lines.join("\n"));
+                        // A just-installed agent is inert until the engine
+                        // re-reads it: the system prompt (AGENTS.md), agent
+                        // defs, skills, and seeded workflows were all built at
+                        // startup from the OLD/absent agent. Re-exec so
+                        // `/cloud get` just works — sessions survive on disk.
+                        // Gated on the success marker so a 404 / auth error /
+                        // uuid-mismatch refusal never restarts the process.
+                        if installed {
+                            emit(format!(
+                                "↻ activating '{slug}' — reloading thclaws to make it live (sessions survive)…"
+                            ));
+                            // `events_tx_clone` is the owned sender already moved
+                            // into this async task; clone it again for the
+                            // re-exec thread (can't borrow the outer `events_tx`
+                            // reference into a 'static task).
+                            let reexec_tx = events_tx_clone.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(400));
+                                let err = crate::util::reexec_self();
+                                let _ = reexec_tx.send(ViewEvent::SlashOutput(format!(
+                                    "[reload] re-exec failed: {err} — run /reload to activate the agent"
+                                )));
+                            });
+                            return;
+                        }
                     }
                     CloudSlash::Publish => {
                         // Single block, same reasoning as Get above.
@@ -3687,6 +3730,7 @@ pub async fn dispatch(
                         dry_run,
                         workspace,
                         force_rebind,
+                        force,
                     } => {
                         let cwd = std::env::current_dir().unwrap_or_default();
                         crate::cloud::cmd::push_streaming(
@@ -3698,6 +3742,7 @@ pub async fn dispatch(
                                 dry_run,
                                 workspace,
                                 force_rebind,
+                                force,
                             },
                             &mut emit,
                         )
@@ -3708,6 +3753,7 @@ pub async fn dispatch(
                         dry_run,
                         workspace,
                         force_rebind,
+                        force,
                     } => {
                         let cwd = std::env::current_dir().unwrap_or_default();
                         crate::cloud::cmd::pull_streaming(
@@ -3719,6 +3765,7 @@ pub async fn dispatch(
                                 dry_run,
                                 workspace,
                                 force_rebind,
+                                force,
                             },
                             &mut emit,
                         )
