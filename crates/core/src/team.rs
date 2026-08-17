@@ -217,48 +217,6 @@ pub fn resume_teammate(name: &str) {
 }
 
 /// True when (a) a git merge is currently in progress in the repo that
-/// `path` lives in, AND (b) `path` itself currently contains conflict
-/// markers. Used by Write/Edit to grant the team lead a narrow exception
-/// to the "no source-mutation" rule — merge-conflict resolution is the
-/// one legitimate lead-author activity. Once the lead resolves and the
-/// merge commit is made, .git/MERGE_HEAD disappears and the exception
-/// closes automatically.
-pub fn lead_resolving_merge_conflict(path: &Path) -> bool {
-    // Find the .git directory by walking up from the file's parent.
-    // (Path may be a not-yet-existing file — its parent should exist.)
-    let start = path.parent().unwrap_or(path);
-    let git_dir = match find_git_dir(start) {
-        Some(d) => d,
-        None => return false,
-    };
-    if !git_dir.join("MERGE_HEAD").exists() {
-        return false;
-    }
-    // Read the file and check for conflict markers. If the file doesn't
-    // exist yet, it can't be a conflicted file — disallow.
-    let content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    content.contains("<<<<<<<") && content.contains("=======") && content.contains(">>>>>>>")
-}
-
-/// Returns true when the lead is allowed to write this path.
-/// Lead may write `.md` files under `KB/` or `docs/` — these are
-/// knowledge-base docs, not source code. All other paths remain blocked.
-pub fn lead_allowed_write_path(path: &Path) -> bool {
-    let ext_ok = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("md"))
-        .unwrap_or(false);
-    if !ext_ok {
-        return false;
-    }
-    let s = path.to_string_lossy();
-    s.contains("/KB/") || s.contains("/docs/") || s.contains("/.thclaws/agents/")
-}
-
 /// Walk up from `start` to find the `.git` directory (or `.git` file for
 /// worktrees, in which case follow the gitdir pointer). Returns the path
 /// to the canonical git dir for that repo / worktree.
@@ -2619,42 +2577,6 @@ pub fn register_team_tools(registry: &mut ToolRegistry, my_name: &str) -> Arc<Ma
 mod tests {
     use super::*;
     use tempfile::tempdir;
-
-    /// The narrow "lead may resolve a merge conflict" exception is only
-    /// active when BOTH (a) `.git/MERGE_HEAD` exists, AND (b) the target
-    /// file currently contains `<<<<<<<` / `=======` / `>>>>>>>` markers.
-    /// Both conditions are easy for an LLM to spoof in isolation, so we
-    /// require both to coincide.
-    #[test]
-    fn lead_resolving_merge_conflict_requires_both_signals() {
-        let dir = tempdir().unwrap();
-        let repo = dir.path();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let conflicted = repo.join("package.json");
-        std::fs::write(
-            &conflicted,
-            "<<<<<<< HEAD\n  a\n=======\n  b\n>>>>>>> branch\n",
-        )
-        .unwrap();
-        let clean = repo.join("README.md");
-        std::fs::write(&clean, "no markers here\n").unwrap();
-
-        // No MERGE_HEAD yet → exception inactive even though file has markers.
-        assert!(!lead_resolving_merge_conflict(&conflicted));
-
-        // Add MERGE_HEAD → conflicted file unlocks; clean file stays locked.
-        std::fs::write(repo.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
-        assert!(lead_resolving_merge_conflict(&conflicted));
-        assert!(!lead_resolving_merge_conflict(&clean));
-
-        // Non-existent file (e.g. lead trying to Write a fresh file
-        // mid-merge) → no markers → no exception.
-        assert!(!lead_resolving_merge_conflict(&repo.join("new-file.txt")));
-
-        // Remove MERGE_HEAD → exception closes.
-        std::fs::remove_file(repo.join(".git/MERGE_HEAD")).unwrap();
-        assert!(!lead_resolving_merge_conflict(&conflicted));
-    }
 
     #[test]
     fn mailbox_write_and_read() {
