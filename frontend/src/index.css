@@ -82,7 +82,11 @@ html, body, #root {
   background: var(--bg-primary);
   color: var(--text-primary);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  overflow: hidden;
+  /* `clip`, not `hidden`: an overflow:hidden box stays PROGRAMMATICALLY
+     scrollable, so a descendant scrollIntoView (chat auto-scroll) could
+     scroll #root and shift the whole app up by the tab-bar height. `clip`
+     is unscrollable — the app manages its own scroll regions internally. */
+  overflow: clip;
 }
 
 /* Markdown rendering inside the chat bubble. Assistant messages
@@ -410,4 +414,16 @@ html, body, #root {
 /* idle state — no animation */
 .running-chip:not(:has(.running-chip-dot[style*="pulse"])) .running-chip-dot {
   animation: none;
+
+/* Inactive tab panels are hidden with `visibility: hidden` (NOT
+   display:none — that would zero xterm's grid; see App.tsx). But
+   WebKit renders <video>/<audio> native controls in the element's UA
+   shadow DOM, which sets its own visibility — a descendant CAN override
+   an ancestor's visibility:hidden, so the controls bar kept painting
+   over other tabs after leaving Files with a player open. display:none
+   is not overridable by descendants, and toggling it on media elements
+   doesn't reset playback (audio keeps playing across tabs). */
+.tab-inactive video,
+.tab-inactive audio {
+  display: none !important;
 }

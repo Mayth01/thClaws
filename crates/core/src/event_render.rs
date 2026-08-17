@@ -135,10 +135,17 @@ pub fn render_chat_dispatches(ev: &ViewEvent) -> Vec<String> {
             let arr: Vec<serde_json::Value> = messages
                 .iter()
                 .map(|m| {
-                    serde_json::json!({
+                    // `thinking` is omitted rather than null when the
+                    // turn had none, so the frontend's `msg.thinking`
+                    // check stays a plain truthiness test.
+                    let mut row = serde_json::json!({
                         "role": m.role,
                         "content": strip_ansi(&m.content),
-                    })
+                    });
+                    if let Some(t) = &m.thinking {
+                        row["thinking"] = serde_json::json!(strip_ansi(t));
+                    }
+                    row
                 })
                 .collect();
             vec![serde_json::json!({
@@ -343,6 +350,19 @@ pub fn render_gui_shell_dispatch(ev: &ViewEvent) -> Option<String> {
             })
             .to_string(),
         ),
+        // Per-turn cost/latency. Already rendered for the Terminal and
+        // Chat tabs; shells never saw it, so a chat shell could not tell
+        // the user what a turn cost — which matters most on cloud, where
+        // it's their credits. Ships the same preformatted line the other
+        // surfaces show.
+        ViewEvent::TurnUsage(text) => Some(
+            serde_json::json!({
+                "type": "gui_shell_event",
+                "event": "usage",
+                "payload": { "text": strip_ansi(text) },
+            })
+            .to_string(),
+        ),
         ViewEvent::ErrorText(s) => Some(
             serde_json::json!({
                 "type": "gui_shell_event",
@@ -396,8 +416,32 @@ pub fn render_gui_shell_dispatch(ev: &ViewEvent) -> Option<String> {
             })
             .to_string(),
         ),
+        // Session (re)load / switch: ship the whole transcript so a
+        // chat-first shell (`<thc-chat>`) can repaint its history — the
+        // reconnect case a browser hits after detaching from a running
+        // run. Without this arm HistoryReplaced fell through to `None`
+        // and Mode B shells never saw prior turns.
+        ViewEvent::HistoryReplaced(messages) => Some(gui_shell_history_envelope(messages)),
         _ => None,
     }
+}
+
+/// One `gui_shell_event` envelope carrying a full transcript snapshot as
+/// `{event:"history", payload:{messages:[{role,content}]}}`. Shared by the
+/// `HistoryReplaced` dispatch arm above and the serve-mode reconnect
+/// hydration (server.rs), so both emit the identical shape a shell's
+/// `on("history")` handler consumes.
+pub fn gui_shell_history_envelope(messages: &[crate::shared_session::DisplayMessage]) -> String {
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role, "content": strip_ansi(&m.content) }))
+        .collect();
+    serde_json::json!({
+        "type": "gui_shell_event",
+        "event": "history",
+        "payload": { "messages": msgs },
+    })
+    .to_string()
 }
 
 // ── ANSI strip ─────────────────────────────────────────────────────
@@ -818,6 +862,25 @@ mod chat_render_tests {
         assert_eq!(parsed["text"], raw);
     }
 
+    /// A shell that shows per-turn cost needs the usage line, which is
+    /// emitted as its own ViewEvent AFTER the text and BEFORE TurnDone.
+    /// It used to fall through to `None`, so shells could not tell the
+    /// user what a turn cost — the number that matters most on cloud,
+    /// where it's their credits.
+    #[test]
+    fn turn_usage_reaches_shells() {
+        let out = render_gui_shell_dispatch(&ViewEvent::TurnUsage(
+            "\u{1b}[2m[tokens: 2in/5out · 3.4s]\u{1b}[0m".into(),
+        ))
+        .expect("TurnUsage should produce a gui_shell event");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["type"], "gui_shell_event");
+        assert_eq!(parsed["event"], "usage");
+        // Shell markup is HTML, not a terminal — colour codes must not
+        // ride along into it.
+        assert_eq!(parsed["payload"]["text"], "[tokens: 2in/5out · 3.4s]");
+    }
+
     #[test]
     fn gui_shell_slash_output_becomes_bash_tool_result() {
         // Regression: a `!bang` status fetch (SlashOutput) used to map to
@@ -849,18 +912,22 @@ mod chat_render_tests {
             DisplayMessage {
                 role: "user".into(),
                 content: "first prompt".into(),
+                thinking: None,
             },
             DisplayMessage {
                 role: "assistant".into(),
                 content: "ok".into(),
+                thinking: None,
             },
             DisplayMessage {
                 role: "tool".into(),
                 content: "Bash".into(),
+                thinking: None,
             },
             DisplayMessage {
                 role: "user".into(),
                 content: "follow-up".into(),
+                thinking: None,
             },
         ];
         let out = render_terminal_ansi(&mut state, &ViewEvent::HistoryReplaced(msgs))
@@ -880,5 +947,33 @@ mod chat_render_tests {
             !stripped.contains("\r\n\r\n> first prompt"),
             "first user prompt should not have a leading blank line; got: {stripped:?}"
         );
+    }
+
+    #[test]
+    fn history_replaced_emits_gui_shell_history_event() {
+        use crate::shared_session::DisplayMessage;
+        let msgs = vec![
+            DisplayMessage {
+                role: "user".into(),
+                content: "research \x1b[1mGPUs\x1b[0m".into(),
+                thinking: None,
+            },
+            DisplayMessage {
+                role: "assistant".into(),
+                content: "done".into(),
+                thinking: None,
+            },
+        ];
+        let out = render_gui_shell_dispatch(&ViewEvent::HistoryReplaced(msgs))
+            .expect("HistoryReplaced should produce a gui_shell_event");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["type"], "gui_shell_event");
+        assert_eq!(v["event"], "history");
+        let m = &v["payload"]["messages"];
+        assert_eq!(m.as_array().unwrap().len(), 2);
+        assert_eq!(m[0]["role"], "user");
+        // ANSI stripped from restored content.
+        assert_eq!(m[0]["content"], "research GPUs");
+        assert_eq!(m[1]["role"], "assistant");
     }
 }

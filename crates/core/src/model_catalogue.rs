@@ -165,7 +165,27 @@ impl ModelEntry {
         }
         self.input_per_mtok.is_some() || self.output_per_mtok.is_some()
     }
+
+    /// True when this row's `context` is the provider block's blanket
+    /// default rather than a figure anyone published.
+    ///
+    /// Both catalogue writers stamp [`CONTEXT_UNVERIFIED_MARK`] when they
+    /// have to guess, and the marker is the only reliable signal — a guess
+    /// can coincide with a real window, so the number can't tell you. Model
+    /// pickers use this to render `200k?` instead of presenting a floor as
+    /// a specification (dev-plan/57).
+    pub fn context_unverified(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|s| s.contains(CONTEXT_UNVERIFIED_MARK))
+    }
 }
+
+/// Stamped into a row's `source` by both catalogue writers
+/// (`scripts/refresh-model-catalogue.py` and `bin/catalogue_seed.rs`)
+/// whenever the context window falls back to the provider default.
+/// Changing this string means changing it in all three places.
+pub const CONTEXT_UNVERIFIED_MARK: &str = "(context unverified)";
 
 /// Per-token-type usage counts for one agent run. Fed into
 /// [`Catalogue::compute_cost_usd`]. All fields default to 0 so callers
@@ -999,6 +1019,9 @@ pub fn provider_kind_name(k: crate::providers::ProviderKind) -> &'static str {
     use crate::providers::ProviderKind;
     match k {
         ProviderKind::Anthropic => "anthropic",
+        ProviderKind::AtlasCloud => "atlascloud",
+        ProviderKind::MetaAi => "meta",
+        ProviderKind::NineRouter => "9router",
         // Must match `ProviderKind::name()` so a round-trip via
         // `detect_provider()` → `provider_kind_name(kind)` returns
         // the same key. Pre-fix this returned `"agent-sdk"` while
@@ -1021,6 +1044,8 @@ pub fn provider_kind_name(k: crate::providers::ProviderKind) -> &'static str {
         ProviderKind::QwenCloud => "qwen-cloud",
         ProviderKind::ZAi => "zai",
         ProviderKind::LMStudio => "lmstudio",
+        ProviderKind::VLlm => "vllm",
+        ProviderKind::LlamaCpp => "llamacpp",
         ProviderKind::AzureAIFoundry => "azure",
         ProviderKind::OpenAICompat => "openai-compat",
         ProviderKind::DeepSeek => "deepseek",
@@ -1256,6 +1281,55 @@ mod tests {
     use super::*;
 
     #[test]
+    /// The marker is the only signal that separates a guessed window from a
+    /// sourced one — the number can't, since a guess can coincide with a real
+    /// value. Asserted against the shipped catalogue rather than a fixture so
+    /// it fails if a writer stops stamping, which is the failure that lets a
+    /// guess ossify into an apparent fact.
+    #[test]
+    fn unverified_context_is_distinguishable_in_the_shipped_catalogue() {
+        let c = Catalogue::from_json_str(BASELINE_JSON).unwrap();
+        let mut marked = 0usize;
+        let mut sourced = 0usize;
+        for pc in c.providers.values() {
+            for e in pc.models.values() {
+                if e.context.is_none() {
+                    continue;
+                }
+                if e.context_unverified() {
+                    marked += 1;
+                } else {
+                    sourced += 1;
+                }
+            }
+        }
+        assert!(marked > 0, "no row carries {CONTEXT_UNVERIFIED_MARK}");
+        assert!(
+            sourced > 0,
+            "every row reads as a guess — marker over-applied"
+        );
+
+        // A row's own source decides it; nothing infers from the value.
+        let anth = c.providers.get("anthropic").unwrap();
+        let opus = anth.models.get("claude-opus-4-8").unwrap();
+        assert!(!opus.context_unverified(), "{:?}", opus.source);
+
+        let mut guess = ModelEntry::default();
+        guess.source = Some(format!(
+            "https://example/v1/models {CONTEXT_UNVERIFIED_MARK}"
+        ));
+        assert!(guess.context_unverified());
+        // The marker survives a pricing tag being appended after it.
+        guess.source = Some(format!(
+            "https://example/v1/models {CONTEXT_UNVERIFIED_MARK} + litellm:x"
+        ));
+        assert!(guess.context_unverified());
+        // No source at all is not a claim of verification either way, but it
+        // must not read as marked.
+        assert!(!ModelEntry::default().context_unverified());
+    }
+
+    #[test]
     fn baseline_parses() {
         let c = Catalogue::from_json_str(BASELINE_JSON).expect("baseline catalogue must parse");
         assert_eq!(c.schema, CURRENT_SCHEMA);
@@ -1273,19 +1347,32 @@ mod tests {
         }
     }
 
+    /// The model used below is a live catalogue row, so its window changes
+    /// whenever upstream does — Sonnet 4.6 went 200k → 1M when its context was
+    /// sourced properly, and a pinned literal here turned that data fix into
+    /// three red tests. What these tests own is the *layering*: which layer
+    /// answered and that the id resolved at all. The number is the
+    /// catalogue's business, so read it from the catalogue.
     #[test]
     fn lookup_finds_exact_model() {
         let c = baseline_only();
+        let want = c
+            .baseline
+            .lookup_context("claude-sonnet-4-6")
+            .expect("model must exist in the shipped catalogue");
         let (n, src) = effective_context_window_with(&c, "claude-sonnet-4-6");
-        assert_eq!(n, 200_000);
+        assert_eq!(n, want);
         assert_eq!(src, ContextSource::Catalogue);
     }
 
     #[test]
     fn lookup_strips_vendor_prefix() {
         let c = baseline_only();
+        // The property is that the prefixed id resolves to the same row as the
+        // bare one — not that either equals some particular number.
+        let (bare, _) = effective_context_window_with(&c, "claude-sonnet-4-6");
         let (n, src) = effective_context_window_with(&c, "openrouter/anthropic/claude-sonnet-4-6");
-        assert_eq!(n, 200_000);
+        assert_eq!(n, bare);
         assert_eq!(src, ContextSource::Catalogue);
     }
 
@@ -1439,10 +1526,12 @@ mod tests {
 
     #[test]
     fn override_removal_falls_back_to_catalogue() {
-        // Empty override map → catalogue layer wins as before.
+        // Empty override map → catalogue layer wins as before. As above, the
+        // catalogue owns the number; this test owns which layer answered.
         let eff = baseline_only();
+        let want = eff.baseline.lookup_context("claude-sonnet-4-6").unwrap();
         let (n, src) = effective_context_window_with(&eff, "claude-sonnet-4-6");
-        assert_eq!(n, 200_000);
+        assert_eq!(n, want);
         assert_eq!(src, ContextSource::Catalogue);
     }
 

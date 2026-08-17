@@ -36,7 +36,7 @@ use crate::uploads::{
     ensure_target_dir, ensure_uploads_dir, render_upload_message, unique_path, UploadedFile,
     UPLOADS_DIRNAME, UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES,
 };
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Multipart, Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -206,6 +206,23 @@ struct MultiTenantState {
 /// Spin up the server. Spawns the worker, builds the Axum router,
 /// blocks until the listener returns (Ctrl-C / panic / shutdown).
 pub async fn run(config: ServeConfig) -> crate::error::Result<()> {
+    let listener = tokio::net::TcpListener::bind(&config.bind)
+        .await
+        .map_err(|e| crate::error::Error::Tool(format!("bind {}: {e}", config.bind)))?;
+    run_on(config, listener).await
+}
+
+/// Serve on a listener the caller already bound.
+///
+/// Exists so a caller can own the bind. Asking the OS for port 0, dropping the
+/// listener, and letting `run` re-bind leaves a window where anything on the
+/// machine can take that port — which is exactly what made the round-trip test
+/// fail at random under a parallel suite. Holding the listener from allocation
+/// through to serving closes it.
+pub async fn run_on(
+    config: ServeConfig,
+    listener: tokio::net::TcpListener,
+) -> crate::error::Result<()> {
     // M6.36 SERVE6 hint: keychain access doesn't make sense on a
     // headless server (no user session, often no Secret Service
     // running). Skip the keychain probe by default; users put API
@@ -342,7 +359,15 @@ pub async fn run(config: ServeConfig) -> crate::error::Result<()> {
         });
     }
 
-    run_with_engine(config, approver, shared, pending_asks, ask_broadcast).await
+    run_with_engine(
+        config,
+        approver,
+        shared,
+        pending_asks,
+        ask_broadcast,
+        Some(listener),
+    )
+    .await
 }
 
 /// Same as [`run`], but reuses an engine constructed by the caller. Used
@@ -355,6 +380,9 @@ pub async fn run_with_engine(
     shared: Arc<SharedSessionHandle>,
     pending_asks: PendingAsks,
     ask_broadcast: broadcast::Sender<String>,
+    // Pre-bound listener, or `None` to bind `config.bind` here. See
+    // `run_on` for why a caller might want to own the bind.
+    listener: Option<tokio::net::TcpListener>,
 ) -> crate::error::Result<()> {
     let workspace = match config.workspace.clone() {
         Some(p) => p,
@@ -434,6 +462,7 @@ pub async fn run_with_engine(
         }
     });
     let ws_connections = Arc::new(AtomicUsize::new(0));
+    let _ = SERVE_WORKSPACE.set(workspace.clone()); // for /healthz background-job probe
     let state = ServeState {
         shared,
         approver,
@@ -519,7 +548,9 @@ pub async fn run_with_engine(
                     .route("/workspace/sync/pull", get(sync_pull))
                     .route(
                         "/workspace/sync/push",
-                        post(sync_push).layer(DefaultBodyLimit::max(300 * 1024 * 1024)),
+                        post(sync_push).layer(DefaultBodyLimit::max(
+                            crate::cloud::wssync::MAX_SYNC_BYTES as usize,
+                        )),
                     )
                     // P2 incremental: manifest diff + per-subset transfer/trash.
                     .route("/workspace/sync/manifest", get(sync_manifest))
@@ -531,6 +562,9 @@ pub async fn run_with_engine(
                         "/workspace/sync/trash",
                         post(sync_trash).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
                     )
+                    // Agreed sync revision, recorded after a sync lands (both
+                    // directions) so the two ends name the same number.
+                    .route("/workspace/sync/revision", post(sync_revision))
                     .route_layer(axum::middleware::from_fn(sync_bearer_gate)),
             )
             .with_state(state)
@@ -549,9 +583,6 @@ pub async fn run_with_engine(
         app
     };
 
-    let listener = tokio::net::TcpListener::bind(&config.bind)
-        .await
-        .map_err(|e| crate::error::Error::Tool(format!("bind {}: {e}", config.bind)))?;
     if config.gui_shell.is_none() {
         eprintln!(
             "\x1b[36m[serve] thClaws listening on http://{}\x1b[0m",
@@ -559,6 +590,12 @@ pub async fn run_with_engine(
         );
         eprintln!("\x1b[36m[serve] open the URL above in your browser (over an SSH tunnel for remote access)\x1b[0m");
     }
+    let listener = match listener {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(&config.bind)
+            .await
+            .map_err(|e| crate::error::Error::Tool(format!("bind {}: {e}", config.bind)))?,
+    };
     axum::serve(listener, app)
         .await
         .map_err(|e| crate::error::Error::Tool(format!("serve: {e}")))?;
@@ -579,20 +616,26 @@ struct SyncStatResp {
     busy: bool,
     engine_version: &'static str,
     workspace_id: Option<String>,
+    /// Last sync revision this runner agreed to (see `sync_revision`).
+    revision: Option<u64>,
 }
 
 async fn sync_stat(State(state): State<ServeState>) -> Response {
     let root = state.workspace.as_path();
     match crate::cloud::wssync::stat_workspace(root) {
-        Ok(s) => Json(SyncStatResp {
-            file_count: s.file_count,
-            bytes: s.bytes,
-            empty: crate::cloud::wssync::is_empty(root).unwrap_or(false),
-            busy: crate::agent_activity::busy_count() > 0,
-            engine_version: env!("CARGO_PKG_VERSION"),
-            workspace_id: crate::cloud::wssync::read_binding(root).workspace_id,
-        })
-        .into_response(),
+        Ok(s) => {
+            let binding = crate::cloud::wssync::read_binding(root);
+            Json(SyncStatResp {
+                file_count: s.file_count,
+                bytes: s.bytes,
+                empty: crate::cloud::wssync::is_empty(root).unwrap_or(false),
+                busy: crate::agent_activity::busy_count() > 0,
+                engine_version: env!("CARGO_PKG_VERSION"),
+                workspace_id: binding.workspace_id,
+                revision: binding.revision,
+            })
+            .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
@@ -603,13 +646,59 @@ struct PullQuery {
     include_runtime: bool,
 }
 
+/// Streams a temp file as an `application/gzip` body, deleting it once the
+/// response finishes sending (the `TempPath` rides along and drops with the
+/// stream).
+struct TempFileStream {
+    inner: tokio_util::io::ReaderStream<tokio::fs::File>,
+    _path: tempfile::TempPath,
+}
+
+impl futures::Stream for TempFileStream {
+    type Item = std::io::Result<Bytes>;
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_next(cx)
+    }
+}
+
+async fn stream_tar_temp(tmp: tempfile::NamedTempFile) -> Response {
+    let path = tmp.into_temp_path();
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("open temp: {e}")).into_response()
+        }
+    };
+    let stream = TempFileStream {
+        inner: tokio_util::io::ReaderStream::new(file),
+        _path: path,
+    };
+    (
+        [(header::CONTENT_TYPE, "application/gzip")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 async fn sync_pull(State(state): State<ServeState>, Query(q): Query<PullQuery>) -> Response {
     if crate::agent_activity::busy_count() > 0 {
         return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
     }
-    match crate::cloud::wssync::tar_workspace(state.workspace.as_path(), q.include_runtime) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let root = state.workspace.as_path().to_path_buf();
+    let include_runtime = q.include_runtime;
+    let tmp = tokio::task::spawn_blocking(move || {
+        let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {e}"))?;
+        crate::cloud::wssync::tar_workspace_to(&root, include_runtime, tmp.as_file())?;
+        Ok::<_, String>(tmp)
+    })
+    .await;
+    match tmp {
+        Ok(Ok(tmp)) => stream_tar_temp(tmp).await,
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")).into_response(),
     }
 }
 
@@ -630,14 +719,57 @@ struct PushResp {
 async fn sync_push(
     State(state): State<ServeState>,
     Query(q): Query<PushQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     if crate::agent_activity::busy_count() > 0 {
         return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
     }
-    let root = state.workspace.as_path();
-    match crate::cloud::wssync::untar_workspace(&body, root, q.delete) {
-        Ok(r) => {
+    // Stream the upload to a temp file so a large tarball never rides in memory.
+    let tmp = match tempfile::NamedTempFile::new() {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("temp: {e}")).into_response(),
+    };
+    let write_handle = match tmp.reopen() {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("temp: {e}")).into_response(),
+    };
+    let mut afile = tokio::fs::File::from_std(write_handle);
+    let mut stream = body.into_data_stream();
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::BAD_REQUEST, format!("body: {e}")).into_response(),
+        };
+        if let Err(e) = afile.write_all(&chunk).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("write temp: {e}"),
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = afile.flush().await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("flush temp: {e}"),
+        )
+            .into_response();
+    }
+    drop(afile);
+
+    let root = state.workspace.as_path().to_path_buf();
+    let delete = q.delete;
+    let path = tmp.into_temp_path();
+    let res = tokio::task::spawn_blocking(move || {
+        let f = std::fs::File::open(&path).map_err(|e| format!("open temp: {e}"))?;
+        crate::cloud::wssync::untar_workspace_from(f, &root, delete)
+    })
+    .await;
+    match res {
+        Ok(Ok(r)) => {
+            let root = state.workspace.as_path();
             let mut b = crate::cloud::wssync::read_binding(root);
             if let Some(id) = q.workspace_id {
                 b.workspace_id = Some(id);
@@ -651,7 +783,36 @@ async fn sync_push(
             })
             .into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RevisionReq {
+    revision: u64,
+    workspace_id: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct RevisionResp {
+    revision: u64,
+}
+
+/// Record the revision the client just completed. Monotonic on purpose: a
+/// late or replayed call can only raise the counter, never walk it back to a
+/// number a user has already seen quoted.
+async fn sync_revision(State(state): State<ServeState>, Json(req): Json<RevisionReq>) -> Response {
+    let root = state.workspace.as_path();
+    let mut b = crate::cloud::wssync::read_binding(root);
+    let revision = req.revision.max(b.revision.unwrap_or(0));
+    b.revision = Some(revision);
+    if let Some(id) = req.workspace_id {
+        b.workspace_id = Some(id);
+    }
+    match crate::cloud::wssync::write_binding(root, &b) {
+        Ok(()) => Json(RevisionResp { revision }).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -678,9 +839,17 @@ async fn sync_export(State(state): State<ServeState>, Json(paths): Json<Vec<Stri
     if crate::agent_activity::busy_count() > 0 {
         return (StatusCode::CONFLICT, "workspace busy (active turn)").into_response();
     }
-    match crate::cloud::wssync::tar_paths(state.workspace.as_path(), &paths) {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let root = state.workspace.as_path().to_path_buf();
+    let tmp = tokio::task::spawn_blocking(move || {
+        let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {e}"))?;
+        crate::cloud::wssync::tar_paths_to(&root, &paths, tmp.as_file())?;
+        Ok::<_, String>(tmp)
+    })
+    .await;
+    match tmp {
+        Ok(Ok(tmp)) => stream_tar_temp(tmp).await,
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("join: {e}")).into_response(),
     }
 }
 
@@ -1068,6 +1237,21 @@ async fn sync_bearer_gate(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // dev-plan/42+45 isolation: every `/workspace/sync/*` handler operates on
+    // `state.workspace`, which in a multiuser pod is the SHARED root holding
+    // every tenant's `workspace-<id>/`. `multiuser_auth` proves who the caller
+    // is but the handlers don't scope to them — so an authenticated co-tenant
+    // could pull a tarball of everyone's workspace (`.env`, `state/kms/`,
+    // sessions) or push over all of them. Per-tenant sync isn't defined for a
+    // shared workspace, so the surface is closed rather than half-scoped.
+    if crate::workdir::is_multiuser() {
+        return (
+            StatusCode::FORBIDDEN,
+            "workspace sync is disabled on a multiuser workspace — /cloud push|pull operate on \
+             the whole pod directory, which is shared across tenants here",
+        )
+            .into_response();
+    }
     let required = std::env::var("THCLAWS_SYNC_REQUIRE_AUTH")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -1079,10 +1263,124 @@ async fn sync_bearer_gate(
     next.run(req).await
 }
 
+/// Workspace root, captured at serve startup so `serve_health` (no `State`) can
+/// probe for detached background jobs. Set once in `run_with_engine`.
+static SERVE_WORKSPACE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// True if a detached background job is still running in the workspace. Any
+/// agent that spawns one drops a `<dir>/.jobs/<id>.json` carrying a live `pid`
+/// (course.py's `job start` does this); while any such pid is alive the cloud
+/// idle-reaper must NOT pause the pod — `/healthz` reports it as busy.
+fn background_jobs_alive() -> bool {
+    let Some(root) = SERVE_WORKSPACE.get() else {
+        return false;
+    };
+    fn scan(dir: &std::path::Path, depth: u8) -> bool {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for e in rd.flatten() {
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = e.file_name();
+            let p = e.path();
+            if name == ".jobs" {
+                if jobs_dir_has_live_pid(&p) {
+                    return true;
+                }
+            } else if depth > 0
+                && !matches!(
+                    name.to_str(),
+                    Some("node_modules" | "target" | ".git" | ".venv" | ".sync-trash")
+                )
+                && scan(&p, depth - 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    scan(root, 4)
+}
+
+fn jobs_dir_has_live_pid(dir: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let pid = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("pid").and_then(|x| x.as_i64()));
+        if let Some(pid) = pid {
+            if pid_alive(pid as i32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // kill(pid, 0): 0 → alive; EPERM → alive (not ours); ESRCH → dead.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+#[cfg(not(unix))]
+fn pid_alive(_pid: i32) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod background_job_probe_tests {
+    use super::*;
+
+    #[test]
+    fn pid_alive_self_true_bogus_false() {
+        assert!(pid_alive(std::process::id() as i32));
+        assert!(!pid_alive(2_147_480_000)); // a pid that won't exist
+        assert!(!pid_alive(0));
+    }
+
+    #[test]
+    fn jobs_dir_busy_only_when_a_pid_is_live() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("store/.jobs");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(
+            live.join("import-book.json"),
+            format!(
+                r#"{{"pid": {}, "argv": ["import-book"]}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        assert!(jobs_dir_has_live_pid(&live), "own pid should read as live");
+
+        let dead = d.path().join("other/.jobs");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join("old.json"), r#"{"pid": 2147480000, "argv": []}"#).unwrap();
+        assert!(
+            !jobs_dir_has_live_pid(&dead),
+            "dead pid must not read as busy"
+        );
+    }
+}
+
 async fn serve_health() -> impl IntoResponse {
+    let busy = crate::agent_activity::is_agent_busy() || background_jobs_alive();
     axum::Json(serde_json::json!({
         "ok": true,
-        "busy": crate::agent_activity::is_agent_busy(),
+        "busy": busy,
         "busy_count": crate::agent_activity::busy_count(),
     }))
 }
@@ -1405,7 +1703,21 @@ fn resolve_session_handle(
         eprintln!("\x1b[33m[serve] HMAC rejected: {e}\x1b[0m");
         StatusCode::UNAUTHORIZED
     })?;
-    let session = mt.registry.get_or_spawn(&user_id);
+    // Display name is NOT part of the signed triple — it's advisory,
+    // for greeting the user. The id is what's authenticated.
+    // Percent-encoded UTF-8: HTTP header values are latin-1 and most of
+    // our users have Thai names, so the API encodes and we decode. A
+    // malformed value degrades to no name rather than failing the
+    // connection — it's a greeting, not an auth input.
+    let display_name = headers
+        .get("x-thclaws-user-name")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            urlencoding::decode(raw)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| raw.to_string())
+        });
+    let session = mt.registry.get_or_spawn(&user_id, display_name.as_deref());
     Ok(session.handle.clone())
 }
 
@@ -1476,8 +1788,18 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
             let sessions_dir = initial_session_roots
                 .as_ref()
                 .map(|r: &crate::multi_tenant::SessionRoots| r.sessions_dir.clone());
-            let payload = build_initial_state_payload(sessions_dir);
+            let payload = build_initial_state_payload(sessions_dir.clone());
             let _ = initial_dispatch(payload);
+            // Hydrate a chat-first gui-shell (`<thc-chat>`) with the active
+            // session's transcript on (re)connect. The worker's input queue
+            // only drains between turns, so we read the session from disk
+            // here rather than asking the worker to re-emit — a browser
+            // reconnecting MID-run gets its history immediately instead of
+            // after the (possibly minutes-long) turn finishes. Targeted to
+            // THIS client; no broadcast, no worker involvement.
+            if let Some(hist) = build_gui_shell_history_payload(sessions_dir) {
+                let _ = initial_dispatch(hist);
+            }
         }),
         on_zoom: Arc::new(|_scale| {
             // Browser handles its own zoom (Cmd-+/-); no server-side
@@ -1639,18 +1961,12 @@ async fn handle_socket(socket: WebSocket, state: ServeState, shared: Arc<SharedS
 /// fresh from disk on every WS connect so an F5 refresh always
 /// reflects the current `AppConfig` / sessions / MCP / KMS state.
 ///
-/// Auto-fallback model: if the saved model's provider has no
-/// credentials but another provider does, switch + persist so the
-/// "ready" indicator in the sidebar is accurate after the user adds
-/// a key.
+/// Reports the saved model's readiness as-is — no auto-switch. The
+/// previous behaviour rewrote settings.json to a local runtime whenever
+/// the active provider lacked credentials, without probing that the
+/// runtime existed; see the matching note in gui.rs's SendInitialState.
 fn build_initial_state_payload(sessions_dir: Option<std::path::PathBuf>) -> String {
-    let mut config = AppConfig::load().unwrap_or_default();
-    if let Some(new_model) = crate::providers::auto_fallback_model(&config) {
-        let mut project = crate::config::ProjectConfig::load().unwrap_or_default();
-        project.set_model(&new_model);
-        let _ = project.save();
-        config = AppConfig::load().unwrap_or_default();
-    }
+    let config = AppConfig::load().unwrap_or_default();
     let provider_name = config.detect_provider().unwrap_or("unknown");
     let provider_ready = provider_has_credentials(&config);
     // Consult the live MCP_TOOL_COUNTS cache (populated by the
@@ -1706,9 +2022,46 @@ fn build_initial_state_payload(sessions_dir: Option<std::path::PathBuf>) -> Stri
         "team_enabled": team_enabled,
         "shell_tab_enabled": shell_tab_enabled,
         "browser_enabled": config.browser_enabled,
+        // Whether the worker has an agent turn in flight RIGHT NOW. A
+        // browser that (re)connects mid-turn — e.g. after detaching during
+        // a long TextToSpeech/video render — must restore its "working"
+        // indicator, otherwise the still-running turn looks stopped even
+        // though it keeps producing output server-side and the result
+        // streams in when it finishes. The frontend re-subscribes to the
+        // live event stream on connect, so the terminal `done` clears it.
+        "agent_busy": crate::agent_activity::is_agent_busy(),
         "version": crate::version::VERSION,
     })
     .to_string()
+}
+
+/// Build the `gui_shell_event`/`history` envelope for the active session so
+/// a reconnecting chat-first shell (`<thc-chat>`) repaints its transcript.
+///
+/// The "active" session is the most-recent non-empty one on disk — in
+/// serve single-tenant the running turn keeps saving it, so it IS the
+/// worker's current session. This mirrors the frontend's dev-plan/36
+/// "restore most-recent non-empty session" heuristic (App.tsx), just for
+/// the gui-shell path. Reads disk (not the turn-blocked worker queue), so
+/// it works even while a run is streaming — completed turns come from the
+/// file, the in-flight turn keeps streaming live over the same WS.
+/// `None` when there's no non-empty session (fresh workspace) so the
+/// shell's own intro/"Welcome" line stands.
+fn build_gui_shell_history_payload(sessions_dir: Option<std::path::PathBuf>) -> Option<String> {
+    let store = sessions_dir
+        .map(SessionStore::new)
+        .or_else(|| SessionStore::default_path().map(SessionStore::new))?;
+    let meta = store
+        .list()
+        .ok()?
+        .into_iter()
+        .find(|m| m.message_count > 0)?;
+    let session = store.load(&meta.id).ok()?;
+    let display = crate::shared_session::DisplayMessage::from_session(&session);
+    if display.is_empty() {
+        return None;
+    }
+    Some(crate::event_render::gui_shell_history_envelope(&display))
 }
 
 /// KMS list for the initial-state payload. Mirrors the structure
@@ -1772,20 +2125,18 @@ mod tests {
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 
-        // Bind to an OS-assigned port so concurrent test runs don't
-        // collide. We pre-bind a TcpListener to discover the port,
-        // then drop the listener and let server::run rebind. Tiny
-        // window for race; in practice fine for unit tests.
+        // Bind port 0 and KEEP the listener, handing it to the server.
+        // Dropping it to let `run` re-bind used to lose the port to another
+        // test in the parallel suite often enough to fail ~1 run in 3.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
 
         let cfg = ServeConfig {
             bind: addr,
             ..Default::default()
         };
         let server_handle = tokio::spawn(async move {
-            let _ = run(cfg).await;
+            let _ = run_on(cfg, listener).await;
         });
 
         // Give the server a beat to bind. Healthz poll loop catches

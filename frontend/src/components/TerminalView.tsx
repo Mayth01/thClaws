@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { send, subscribe } from "../hooks/useIPC";
+import { promptHistory, recordPrompt } from "../hooks/promptHistory";
 import { useTheme } from "../hooks/useTheme";
 import {
   SlashCommandPopup,
@@ -211,12 +212,11 @@ export function TerminalView({ active, modalOpen }: Props) {
     // Reset to true on chat_done (next prompt is rendered) and on
     // local submit (line erased, no prompt visible until next turn).
     let promptShowing = false;
-    // Prompt-history ring for Up/Down arrow recall (bash-style). The
-    // array grows on every successful submit; `historyIndex === -1`
-    // means "not navigating — lineBuffer is the user's own typing".
-    // Anything else is an index into `history`, oldest at 0, newest
-    // at `history.length - 1`.
-    const history: string[] = [];
+    // Prompt-history ring for Up/Down arrow recall (bash-style), shared with
+    // the Chat tab and persisted across restarts (see hooks/promptHistory).
+    // `historyIndex === -1` means "not navigating — lineBuffer is the user's
+    // own typing"; anything else indexes `history`, oldest 0, newest last.
+    const history = promptHistory();
     let historyIndex = -1;
     // Snapshot of whatever the user had been typing before they
     // started pressing Up, so Down past the newest entry restores it
@@ -301,21 +301,11 @@ export function TerminalView({ active, modalOpen }: Props) {
       if (promptShowing) redrawLine();
     };
 
-    // Record a successfully-submitted prompt in the recall ring.
-    // Skips exact duplicates of the most recent entry (Ctrl+↑ in bash
-    // etc. — no value in cycling through "ls ls ls"). Also resets the
-    // navigation cursor so the next Up arrow starts from the newest.
-    const HISTORY_MAX = 200;
+    // Record a successfully-submitted prompt in the shared recall ring
+    // (trim + consecutive-dup collapse + persistence live in recordPrompt),
+    // then reset the navigation cursor so the next Up starts from the newest.
     const pushHistory = (entry: string) => {
-      const trimmed = entry.trim();
-      if (trimmed.length === 0) return;
-      if (history.length > 0 && history[history.length - 1] === trimmed) {
-        historyIndex = -1;
-        savedDraft = "";
-        return;
-      }
-      history.push(trimmed);
-      if (history.length > HISTORY_MAX) history.shift();
+      recordPrompt(entry);
       historyIndex = -1;
       savedDraft = "";
     };
@@ -372,6 +362,19 @@ export function TerminalView({ active, modalOpen }: Props) {
     term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
       const isMac = navigator.platform.startsWith("Mac");
       const mod = isMac ? e.metaKey : e.ctrlKey && e.shiftKey;
+      // Browser-mode (--serve): navigator.clipboard reaches the user's real
+      // clipboard; in wry desktop it's blocked so copy/paste route via IPC.
+      const inBrowserMode =
+        typeof window !== "undefined" && !window.ipc && !!navigator.clipboard;
+      const copyToClipboard = (text: string) => {
+        if (inBrowserMode) {
+          navigator.clipboard.writeText(text).catch((err) => {
+            console.warn("[clipboard] writeText failed:", err);
+          });
+        } else {
+          send({ type: "clipboard_write", text });
+        }
+      };
 
       // Slash-command popup: when open, intercept navigation/accept/
       // dismiss keys so xterm doesn't also process them as input. Only
@@ -464,6 +467,16 @@ export function TerminalView({ active, modalOpen }: Props) {
         e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
         (e.key === "c" || e.key === "C")
       ) {
+        // Smart Ctrl+C (Windows-Terminal / VS-Code style): when text is
+        // selected, copy it instead of interrupting. Only with an empty
+        // selection does Ctrl+C fall through to cancelling the turn — so a
+        // plain Ctrl+C still stops the agent, but Ctrl+C over a selection
+        // copies (matching Cmd+C on Mac and Ctrl+Shift+C elsewhere).
+        const sel = term.getSelection();
+        if (sel) {
+          copyToClipboard(sel);
+          return false;
+        }
         if (lineBuffer.length > 0) {
           term.write("\x1b[2K\r");
           lineBuffer = "";
@@ -528,26 +541,12 @@ export function TerminalView({ active, modalOpen }: Props) {
         }
       };
 
-      // Browser-mode detection — true under `--serve` in a real browser
-      // (no wry IPC bridge). In that mode arboard on the SERVER would
-      // touch the wrong machine's clipboard; navigator.clipboard goes
-      // to the user's actual clipboard. In wry desktop mode `window.ipc`
-      // is present and navigator.clipboard is blocked, so we keep the
-      // existing arboard-via-IPC path. Fixes #96.
-      const inBrowserMode =
-        typeof window !== "undefined" && !window.ipc && !!navigator.clipboard;
-
-      // Copy
+      // Copy — Cmd+C (Mac) / Ctrl+Shift+C (Linux/Win). Plain Ctrl+C is
+      // handled above (copy-if-selection, else cancel).
       if (mod && e.key === "c" && e.type === "keydown") {
         const sel = term.getSelection();
         if (sel) {
-          if (inBrowserMode) {
-            navigator.clipboard.writeText(sel).catch((err) => {
-              console.warn("[clipboard] writeText failed:", err);
-            });
-          } else {
-            send({ type: "clipboard_write", text: sel });
-          }
+          copyToClipboard(sel);
           return false;
         }
         if (!isMac) return false;

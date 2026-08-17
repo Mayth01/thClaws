@@ -485,7 +485,10 @@ pub async fn dispatch(
                 // runtime, not the catalogue. (Was <3, which wrongly hid the
                 // picker for 2-model providers like DeepSeek — flash/pro is a
                 // real choice.) Closes #25.
-                let runtime_loaded = matches!(prov, "ollama" | "ollama-anthropic" | "lmstudio");
+                let runtime_loaded = matches!(
+                    prov,
+                    "ollama" | "ollama-anthropic" | "lmstudio" | "vllm" | "llamacpp"
+                );
                 if !runtime_loaded {
                     let cat = crate::model_catalogue::EffectiveCatalogue::load();
                     let mut models = cat.list_models_for_provider(prov);
@@ -609,7 +612,7 @@ pub async fn dispatch(
                     Ok(loaded) => {
                         state.agent.set_history(loaded.messages.clone());
                         state.session = loaded;
-                        let display = DisplayMessage::from_messages(&state.session.messages);
+                        let display = DisplayMessage::from_session(&state.session);
                         let _ = events_tx.send(ViewEvent::HistoryReplaced(display));
                         emit(events_tx, format!("loaded session: {}", state.session.id));
                     }
@@ -2028,12 +2031,15 @@ pub async fn dispatch(
             }
         }
         SlashCommand::KmsNew { name, project } => {
-            let scope = if project {
-                crate::kms::KmsScope::Project
+            // Default (project) reuses any existing same-named KMS across
+            // scopes via `ensure_default` so `/kms new foo` can't duplicate a
+            // base that already lives in user scope. `--user` stays explicit.
+            let res = if project {
+                crate::kms::ensure_default(&name)
             } else {
-                crate::kms::KmsScope::User
+                crate::kms::create(&name, crate::kms::KmsScope::User)
             };
-            match crate::kms::create(&name, scope) {
+            match res {
                 Ok(k) => {
                     emit(
                         events_tx,
@@ -2828,10 +2834,38 @@ pub async fn dispatch(
         }
 
         // ─── MCP servers ────────────────────────────────────────────
+        SlashCommand::Tools => {
+            // Ground truth: what the model actually sees this turn (gate/env
+            // filtered, sorted) — not an LLM prose enumeration.
+            let defs = state.tool_registry.tool_defs();
+            let mut out = format!("{} tools available:\n", defs.len());
+            for d in &defs {
+                let desc = d.description.lines().next().unwrap_or("").trim();
+                let desc: String = if desc.chars().count() > 90 {
+                    format!("{}…", desc.chars().take(89).collect::<String>())
+                } else {
+                    desc.to_string()
+                };
+                out.push_str(&format!("  {} — {}\n", d.name, desc));
+            }
+            emit(events_tx, out);
+        }
         SlashCommand::Mcp => {
-            let servers = crate::config::AppConfig::load()
+            let mut servers = crate::config::AppConfig::load()
                 .map(|c| c.mcp_servers)
                 .unwrap_or_default();
+            // Fold in plugin-contributed servers — the same merge the
+            // runtime does at spawn (agent_runtime.rs) — so the list
+            // reflects what actually loads. Without this a plugin's MCP
+            // is invisible here even though its tools are live. Config
+            // wins on a name clash.
+            let mut plugin_names = std::collections::HashSet::new();
+            for p_mcp in crate::plugins::plugin_mcp_servers() {
+                if !servers.iter().any(|s| s.name == p_mcp.name) {
+                    plugin_names.insert(p_mcp.name.clone());
+                    servers.push(p_mcp);
+                }
+            }
             if servers.is_empty() {
                 emit(events_tx, "no MCP servers configured".into());
             } else {
@@ -2842,7 +2876,12 @@ pub async fn dispatch(
                     } else {
                         "stdio"
                     };
-                    out.push_str(&format!("  {} ({kind})\n", s.name));
+                    let origin = if plugin_names.contains(&s.name) {
+                        " [plugin]"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("  {} ({kind}){origin}\n", s.name));
                 }
                 emit(events_tx, out);
             }
@@ -2998,14 +3037,14 @@ pub async fn dispatch(
                 emit(events_tx, out);
             }
         }
-        SlashCommand::PluginInstall { url, user } => {
+        SlashCommand::PluginInstall { url, user, force } => {
             // Resolve marketplace slug → install_url (no-op for URLs).
             let (effective_url, abort_msg) = crate::repl::resolve_plugin_install_target(&url);
             if let Some(msg) = abort_msg {
                 emit(events_tx, msg);
                 return;
             }
-            match crate::plugins::install(&effective_url, user).await {
+            match crate::plugins::install(&effective_url, user, force).await {
                 Ok(plugin) => {
                     // Refresh the SkillTool store so plugin-contributed
                     // skills are callable in this session. Plugin-
@@ -3657,6 +3696,10 @@ pub async fn dispatch(
         SlashCommand::Cloud(sub) => {
             let cloud_cfg = crate::config::ProjectConfig::load().and_then(|c| c.cloud.clone());
             let events_tx_clone = events_tx.clone();
+            // The SESSION's root, not the process cwd: in a multiuser pod those
+            // are different directories, and every cloud command below reads or
+            // overwrites the one it is handed.
+            let cwd = state.cwd.clone();
             tokio::spawn(async move {
                 // Stream every progress line the moment it is produced, so
                 // long-running syncs show life instead of a silent wait.
@@ -3683,6 +3726,7 @@ pub async fn dispatch(
                         // reads as a stack of "pills". Same reasoning as Status.
                         let lines = crate::cloud::cmd::get_into_cwd_lines(
                             slug.clone(),
+                            &cwd,
                             None,
                             cloud_cfg.as_ref(),
                         )
@@ -3718,12 +3762,23 @@ pub async fn dispatch(
                     CloudSlash::Publish => {
                         // Single block, same reasoning as Get above.
                         let lines =
-                            crate::cloud::cmd::publish_cwd_lines(None, cloud_cfg.as_ref()).await;
+                            crate::cloud::cmd::publish_cwd_lines(&cwd, None, cloud_cfg.as_ref())
+                                .await;
                         emit(lines.join("\n"));
                     }
                     CloudSlash::Unbind => {
                         // Single block, same reasoning as Status above.
                         emit(crate::cloud::cmd::unbind_lines().join("\n"));
+                    }
+                    CloudSlash::Revision { workspace } => {
+                        let lines = crate::cloud::cmd::revision_lines(
+                            &cwd,
+                            None,
+                            cloud_cfg.as_ref(),
+                            workspace.as_deref(),
+                        )
+                        .await;
+                        emit(lines.join("\n"));
                     }
                     CloudSlash::Push {
                         delete,
@@ -3732,7 +3787,6 @@ pub async fn dispatch(
                         force_rebind,
                         force,
                     } => {
-                        let cwd = std::env::current_dir().unwrap_or_default();
                         crate::cloud::cmd::push_streaming(
                             &cwd,
                             None,
@@ -3755,7 +3809,6 @@ pub async fn dispatch(
                         force_rebind,
                         force,
                     } => {
-                        let cwd = std::env::current_dir().unwrap_or_default();
                         crate::cloud::cmd::pull_streaming(
                             &cwd,
                             None,

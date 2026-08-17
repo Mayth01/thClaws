@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "source": "baseline 2026-05-02",
-  "fetched_at": "2026-05-02T00:00:00Z",
+  "source": "baseline 2026-08-04",
+  "fetched_at": "2026-08-04T00:00:00Z",
   "skills": [
     {
       "name": "skill-creator",
@@ -26,6 +26,18 @@
       "source_path": "skills/frontend-design",
       "install_url": "https://github.com/thClaws/marketplace.git#main:skills/frontend-design",
       "homepage": "https://github.com/thClaws/marketplace/tree/main/skills/frontend-design"
+    },
+    {
+      "name": "last30days",
+      "short_description": "Research a topic from what people posted this month",
+      "description": "Research what people actually said about any topic in the last 30 days, ranked by upvotes, likes, and prediction-market money instead of SEO. Sweeps Reddit, Hacker News, Polymarket, GitHub, X, YouTube, TikTok, arXiv, and Techmeme in parallel, then synthesizes one cited brief. Use when the user asks what's trending, wants recent community sentiment on a product or person, or needs research newer than any training cutoff. Requires Python 3.12+ on PATH. Reddit, Hacker News, Polymarket, and GitHub work with no keys; other sources need API keys or an opt-in browser-cookie read during setup.",
+      "category": "research",
+      "license": "MIT",
+      "license_tier": "open",
+      "source_repo": "mvanhorn/last30days-skill",
+      "source_path": "skills/last30days",
+      "install_url": "https://github.com/mvanhorn/last30days-skill.git#main:skills/last30days",
+      "homepage": "https://github.com/mvanhorn/last30days-skill"
     }
   ],
   "mcp_servers": [
@@ -46,6 +58,23 @@
       "install_url": "https://github.com/thClaws/marketplace.git#main:mcp/weather-mcp",
       "post_install_message": "Requires `uv` (one-time: `pip install uv` or `brew install uv`). First invocation downloads the package and dependencies into an isolated env automatically — no separate pip install needed.",
       "homepage": "https://github.com/thClaws/marketplace/tree/main/mcp/weather-mcp"
+    },
+    {
+      "name": "gmail",
+      "short_description": "Gmail — read, search, and send email via your Google account",
+      "description": "Gmail MCP server — read, search, label, and send email from a Google account. Community project (gongrzhe) with an automatic OAuth flow. Desktop-oriented: the one-time browser authorization does not run inside cloud workspace pods.",
+      "category": "productivity",
+      "license": "ISC",
+      "license_tier": "open",
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@gongrzhe/server-gmail-autoauth-mcp@1.1.11"
+      ],
+      "install_url": "https://www.npmjs.com/package/@gongrzhe/server-gmail-autoauth-mcp",
+      "post_install_message": "One-time Google OAuth setup: create a Desktop OAuth client in Google Cloud (enable the Gmail API), save it to ~/.gmail-mcp/gcp-oauth.keys.json, then run `npx @gongrzhe/server-gmail-autoauth-mcp auth` once to authorize. Desktop only — the browser auth flow does not work inside cloud workspace pods.",
+      "homepage": "https://github.com/gongrzhe/server-gmail-autoauth-mcp"
     }
   ],
   "plugins": [

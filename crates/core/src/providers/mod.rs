@@ -59,6 +59,9 @@ pub mod thclaws_gateway;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
     Anthropic,
+    AtlasCloud,
+    MetaAi,
+    NineRouter,
     AgentSdk,
     OpenAI,
     OpenAIResponses,
@@ -88,6 +91,18 @@ pub enum ProviderKind {
     QwenCloud,
     ZAi,
     LMStudio,
+    /// vLLM (`vllm serve`) — the standard self-hosted inference server for
+    /// GPU boxes. OpenAI-compatible at `/v1`, default port 8000, no auth
+    /// unless started with `--api-key`. Split out of [`OpenAICompat`] so it
+    /// gets its own `vllm/` namespace, base-URL env, and local-provider
+    /// treatment (gateway bypass, live model list) instead of sharing the
+    /// generic compat slot. The served id must match what `vllm serve` was
+    /// pointed at, so the default model is a placeholder.
+    VLlm,
+    /// llama.cpp's `llama-server` — OpenAI-compatible at `/v1`, default port
+    /// 8080, no auth. Serves one GGUF at a time and ignores the `model`
+    /// field in the request, so any id routes correctly.
+    LlamaCpp,
     AzureAIFoundry,
     OpenAICompat,
     DeepSeek,
@@ -205,6 +220,9 @@ impl ProviderKind {
 impl ProviderKind {
     pub const ALL: &'static [Self] = &[
         Self::Anthropic,
+        Self::AtlasCloud,
+        Self::MetaAi,
+        Self::NineRouter,
         Self::AgentSdk,
         Self::OpenAI,
         Self::OpenAIResponses,
@@ -219,6 +237,8 @@ impl ProviderKind {
         Self::QwenCloud,
         Self::ZAi,
         Self::LMStudio,
+        Self::VLlm,
+        Self::LlamaCpp,
         Self::AzureAIFoundry,
         Self::OpenAICompat,
         Self::DeepSeek,
@@ -234,6 +254,9 @@ impl ProviderKind {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
+            Self::AtlasCloud => "atlascloud",
+            Self::MetaAi => "meta",
+            Self::NineRouter => "9router",
             Self::AgentSdk => "anthropic-agent",
             Self::OpenAI => "openai",
             Self::OpenAIResponses => "openai-responses",
@@ -248,6 +271,8 @@ impl ProviderKind {
             Self::QwenCloud => "qwen-cloud",
             Self::ZAi => "zai",
             Self::LMStudio => "lmstudio",
+            Self::VLlm => "vllm",
+            Self::LlamaCpp => "llamacpp",
             Self::AzureAIFoundry => "azure",
             Self::OpenAICompat => "openai-compat",
             Self::DeepSeek => "deepseek",
@@ -264,9 +289,20 @@ impl ProviderKind {
     pub fn default_model(&self) -> &'static str {
         match self {
             Self::Anthropic => "claude-sonnet-4-6",
+            Self::AtlasCloud => "atlascloud/qwen/qwen3.5-flash",
+            // muse-spark reasons before it answers, so it needs a large
+            // output budget — see the catalogue's max_output note.
+            Self::MetaAi => "meta/muse-spark-1.2",
+            // 9router routes by `<alias>/<model>`; `anthropic` is a standard
+            // registry alias. Users normally pick from the live /models list.
+            Self::NineRouter => "9router/anthropic/claude-sonnet-4.5",
             Self::AgentSdk => "agent/claude-sonnet-4-6",
             Self::OpenAI => "gpt-4.1",
-            Self::OpenAIResponses => "codex/gpt-5.2-codex",
+            // gpt-5.2-codex was retired by OpenAI (404 on both
+            // /v1/chat/completions and /v1/responses); gpt-5.3-codex is the
+            // live successor. A dead default means every user who picks this
+            // provider without naming a model gets a 404 on their first turn.
+            Self::OpenAIResponses => "codex/gpt-5.3-codex",
             Self::ChatGptCodex => "chatgpt-codex/gpt-5.4",
             Self::OpenRouter => "openrouter/qwen/qwen3.7-plus",
             Self::TokenRouter => "tokenrouter/anthropic/claude-sonnet-4.5",
@@ -298,6 +334,15 @@ impl ProviderKind {
             // will populate the GUI dropdown with whatever's actually
             // loaded.
             Self::LMStudio => "lmstudio/llama-3.2-3b-instruct",
+            // vLLM serves exactly the model it was launched with, and the id
+            // is whatever was passed to `vllm serve` (usually an HF path), so
+            // no default can be right. This placeholder establishes the
+            // connection; `list_models` then fills the picker with the one
+            // real id and `/model vllm/<id>` switches to it.
+            Self::VLlm => "vllm/served-model",
+            // llama-server ignores the request's `model` field entirely (one
+            // GGUF per process), so this placeholder actually works as-is.
+            Self::LlamaCpp => "llamacpp/local-model",
             // Azure AI Foundry deployments are user-specific (each subscription
             // names its own deployments), so there's no sensible default. The
             // placeholder routes to the right provider but forces the user to
@@ -358,12 +403,17 @@ impl ProviderKind {
     pub fn endpoint_env(&self) -> Option<&'static str> {
         match self {
             Self::TokenRouter => Some("TOKENROUTER_BASE_URL"),
+            Self::AtlasCloud => Some("ATLASCLOUD_BASE_URL"),
+            Self::MetaAi => Some("META_BASE_URL"),
+            Self::NineRouter => Some("NINEROUTER_BASE_URL"),
             Self::DashScope => Some("DASHSCOPE_BASE_URL"),
             Self::QwenCloud => Some("QWENCLOUD_BASE_URL"),
             Self::Ollama => Some("OLLAMA_BASE_URL"),
             Self::OllamaAnthropic => Some("OLLAMA_BASE_URL"),
             Self::ZAi => Some("ZAI_BASE_URL"),
             Self::LMStudio => Some("LMSTUDIO_BASE_URL"),
+            Self::VLlm => Some("VLLM_BASE_URL"),
+            Self::LlamaCpp => Some("LLAMACPP_BASE_URL"),
             Self::AzureAIFoundry => Some("AZURE_AI_FOUNDRY_ENDPOINT"),
             Self::OpenAICompat => Some("OPENAI_COMPAT_BASE_URL"),
             Self::DeepSeek => Some("DEEPSEEK_BASE_URL"),
@@ -389,8 +439,13 @@ impl ProviderKind {
             Self::Ollama
                 | Self::OllamaAnthropic
                 | Self::LMStudio
+                | Self::VLlm
+                | Self::LlamaCpp
                 | Self::AzureAIFoundry
-                | Self::OpenAICompat,
+                | Self::OpenAICompat
+                // Self-hosted router: base URL / port varies per user, so the
+                // Settings base-URL field must be editable (not a fixed default).
+                | Self::NineRouter,
         )
     }
 
@@ -400,6 +455,11 @@ impl ProviderKind {
     pub fn default_endpoint(&self) -> Option<&'static str> {
         match self {
             Self::TokenRouter => Some("https://api.tokenrouter.com/v1"),
+            Self::AtlasCloud => Some("https://api.atlascloud.ai/v1"),
+            Self::MetaAi => Some("https://api.meta.ai/v1"),
+            // Self-hosted router; localhost default. Override per user via
+            // NINEROUTER_BASE_URL for a remote / non-default-port instance.
+            Self::NineRouter => Some("http://localhost:20128/v1"),
             Self::DashScope => Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
             // International / Singapore region of DashScope.
             Self::QwenCloud => Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
@@ -414,6 +474,10 @@ impl ProviderKind {
             // Default port 1234; users routinely change it, hence the
             // editable Settings field above.
             Self::LMStudio => Some("http://localhost:1234/v1"),
+            // `vllm serve` binds 0.0.0.0:8000 and exposes /v1.
+            Self::VLlm => Some("http://localhost:8000/v1"),
+            // `llama-server` binds 127.0.0.1:8080 and exposes /v1.
+            Self::LlamaCpp => Some("http://localhost:8080/v1"),
             Self::AzureAIFoundry => Some("https://{resource}.services.ai.azure.com"),
             // Generic OAI-compat: users always set their own URL; this
             // placeholder just hints at the expected shape (path ending in /v1).
@@ -443,6 +507,21 @@ impl ProviderKind {
         }
     }
 
+    /// True when this provider runs on the user's own machine, so text sent
+    /// to it never leaves the host. Drives dev-plan/55 masking: PII is worth
+    /// hiding from a cloud endpoint, but masking a local model only degrades
+    /// the answer for no privacy gain.
+    ///
+    /// `OpenAICompat` is deliberately NOT listed even though it's usually a
+    /// local runtime — its base URL is user-supplied and can point anywhere,
+    /// and the safe default for a privacy gate is to treat unknown as remote.
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self,
+            Self::Ollama | Self::OllamaAnthropic | Self::LMStudio | Self::VLlm | Self::LlamaCpp
+        )
+    }
+
     /// True when the user has a usable API key for this provider —
     /// either via the OS keychain (`secrets::get`) or the relevant
     /// env var (set directly or loaded from `.env`). Providers with
@@ -450,6 +529,11 @@ impl ProviderKind {
     /// return true. Used by the skill-recommended-model resolver to
     /// pick the first candidate the user can actually call.
     pub fn has_key_available(&self) -> bool {
+        // OpenAI-compatible endpoints are local runtimes (vLLM / llama.cpp /
+        // SGLang / Atlas) — auth optional, never require a key to be usable.
+        if matches!(self, Self::OpenAICompat) {
+            return true;
+        }
         let Some(env_var) = self.api_key_env() else {
             return true; // No auth required (local runtimes, AgentSdk).
         };
@@ -471,6 +555,9 @@ impl ProviderKind {
             Self::ChatGptCodex => None,
             Self::OpenRouter => Some("OPENROUTER_API_KEY"),
             Self::TokenRouter => Some("TOKENROUTER_API_KEY"),
+            Self::AtlasCloud => Some("ATLASCLOUD_API_KEY"),
+            Self::MetaAi => Some("META_API_KEY"),
+            Self::NineRouter => Some("NINEROUTER_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
             Self::Ollama => None,
             Self::OllamaAnthropic => None,
@@ -479,6 +566,9 @@ impl ProviderKind {
             Self::QwenCloud => Some("QWENCLOUD_API_KEY"),
             Self::ZAi => Some("ZAI_API_KEY"),
             Self::LMStudio => None, // Local runtime, no auth.
+            // Self-hosted; auth only if started with --api-key, which
+            // users set through the generic compat provider instead.
+            Self::VLlm | Self::LlamaCpp => None,
             Self::AzureAIFoundry => Some("AZURE_AI_FOUNDRY_API_KEY"),
             Self::OpenAICompat => Some("OPENAI_COMPAT_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
@@ -567,6 +657,11 @@ impl ProviderKind {
             // surprise-switching to a different provider.
             Self::OpenAI
             | Self::OpenAIResponses
+            | Self::AtlasCloud
+            | Self::MetaAi
+            // 9router uses full `9router/<alias>/<model>` ids; no short-alias
+            // table (the alias segment is 9router's own, typed explicitly).
+            | Self::NineRouter
             | Self::ChatGptCodex
             | Self::AgentSdk
             | Self::Ollama
@@ -576,6 +671,8 @@ impl ProviderKind {
             | Self::QwenCloud
             | Self::ZAi
             | Self::LMStudio
+            | Self::VLlm
+            | Self::LlamaCpp
             | Self::AzureAIFoundry
             | Self::OpenAICompat
             | Self::DeepSeek
@@ -599,6 +696,20 @@ impl ProviderKind {
             // Check openrouter/ first — it's the most specific prefix.
             // Models look like openrouter/anthropic/claude-sonnet-4-6.
             Some(Self::OpenRouter)
+        } else if model.starts_with("atlascloud/") {
+            Some(Self::AtlasCloud)
+        } else if model.starts_with("meta/") {
+            // Meta AI (api.meta.ai) — BYOK only, no gateway route. Ids look
+            // like meta/muse-spark-1.2; the prefix is stripped before the
+            // upstream request. OpenRouter proxies the same models, but its
+            // ids always arrive as `openrouter/meta/...` and that branch is
+            // checked first — same arrangement as `nvidia/` above.
+            Some(Self::MetaAi)
+        } else if model.starts_with("9router/") {
+            // Self-hosted 9router gateway. Ids look like
+            // `9router/kr/claude-sonnet-4.5`; the `9router/` prefix is stripped
+            // before the request so 9router sees `kr/claude-sonnet-4.5`.
+            Some(Self::NineRouter)
         } else if model.starts_with("tokenrouter/") {
             // TokenRouter (tokenrouter.com) — OpenAI-compatible unified
             // gateway. Models look like tokenrouter/anthropic/claude-sonnet-4.5;
@@ -614,6 +725,18 @@ impl ProviderKind {
             // the broader match steals the route.
             Some(Self::ChatGptCodex)
         } else if model.starts_with("codex/") || model.contains("codex") {
+            Some(Self::OpenAIResponses)
+        } else if model.starts_with("gpt-") && model.contains("-pro") {
+            // OpenAI's `-pro` tier is Responses-only: `gpt-5-pro`,
+            // `gpt-5.2-pro`, `gpt-5.4-pro`, `gpt-5.5-pro` and their dated
+            // snapshots all answer `/v1/responses` and 404 on
+            // `/v1/chat/completions` with "This is not a chat model". They
+            // used to land on the OpenAI arm below and fail every time.
+            //
+            // Guarded on the `gpt-` prefix so it cannot catch a `-pro` model
+            // from another vendor; every routed id here is one of OpenAI's
+            // own bare names, since prefixed ones (openrouter/…, atlascloud/…)
+            // are matched earlier.
             Some(Self::OpenAIResponses)
         } else if model.starts_with("gpt-")
             || model.starts_with("o1-")
@@ -678,6 +801,15 @@ impl ProviderKind {
             // Models look like lmstudio/<loaded-model-id>; the prefix
             // is stripped before the request reaches LMStudio.
             Some(Self::LMStudio)
+        } else if model.starts_with("vllm/") {
+            // Self-hosted vLLM. Models look like vllm/<served-id>, which is
+            // often an HF path (vllm/Qwen/Qwen3-8B) — only the leading
+            // "vllm/" is stripped, so the remaining slashes survive.
+            Some(Self::VLlm)
+        } else if model.starts_with("llamacpp/") {
+            // llama.cpp's llama-server. The id after the prefix is cosmetic
+            // (the server serves whichever GGUF it was started with).
+            Some(Self::LlamaCpp)
         } else if model.starts_with("oa/") {
             Some(Self::OllamaAnthropic)
         } else if model.starts_with("ollama/") {
@@ -1133,7 +1265,15 @@ pub fn kind_has_credentials(kind: Option<ProviderKind>) -> bool {
     let Some(kind) = kind else { return false };
     match kind {
         ProviderKind::AgentSdk => true,
-        ProviderKind::Ollama | ProviderKind::OllamaAnthropic | ProviderKind::LMStudio => true,
+        ProviderKind::Ollama
+        | ProviderKind::OllamaAnthropic
+        | ProviderKind::LMStudio
+        // Self-hosted runtimes — reachability is the real gate, not a key.
+        | ProviderKind::VLlm
+        | ProviderKind::LlamaCpp => true,
+        // OpenAI-compatible = local runtimes (vLLM / llama.cpp / SGLang / Atlas)
+        // pointed at OPENAI_COMPAT_BASE_URL; auth is optional (key sent if set).
+        ProviderKind::OpenAICompat => true,
         // ChatGptCodex auths via a file-based OAuth token, not an env
         // var, so the generic api_key_env() probe below always misses.
         ProviderKind::ChatGptCodex => {
@@ -1224,9 +1364,13 @@ pub async fn build_all_models_payload() -> String {
             continue;
         }
         let provider_featured = kind.tier() == ProviderTier::Featured;
-        // (id) -> (context, featured). `featured` = gateway-servable: a
-        // Featured-tier provider with a priced catalogue entry.
-        let mut model_ids: std::collections::BTreeMap<String, (Option<u32>, bool)> =
+        // (id) -> (context, featured, context_unverified). `featured` =
+        // gateway-servable: a Featured-tier provider with a priced catalogue
+        // entry. `context_unverified` marks a window that is the provider's
+        // blanket default rather than a published figure (dev-plan/57) — the
+        // live rows appended below have no catalogue entry at all, so they
+        // carry no window and nothing to qualify.
+        let mut model_ids: std::collections::BTreeMap<String, (Option<u32>, bool, bool)> =
             std::collections::BTreeMap::new();
         let is_openrouter = matches!(kind, ProviderKind::OpenRouter);
         for (id, entry) in cat.list_models_for_provider(name) {
@@ -1242,16 +1386,23 @@ pub async fn build_all_models_payload() -> String {
                 continue;
             }
             let canonical = crate::model_catalogue::canonical_model_id(name, &id);
-            model_ids.insert(canonical, (entry.context, provider_featured && priced));
+            model_ids.insert(
+                canonical,
+                (
+                    entry.context,
+                    provider_featured && priced,
+                    entry.context_unverified(),
+                ),
+            );
         }
         if matches!(kind, ProviderKind::Ollama) {
             for id in &ollama_live {
-                model_ids.entry(id.clone()).or_insert((None, false));
+                model_ids.entry(id.clone()).or_insert((None, false, false));
             }
         }
         if matches!(kind, ProviderKind::OpenCodeGo) {
             for id in &opencodego_live {
-                model_ids.entry(id.clone()).or_insert((None, false));
+                model_ids.entry(id.clone()).or_insert((None, false, false));
             }
         }
         if model_ids.is_empty() {
@@ -1259,8 +1410,13 @@ pub async fn build_all_models_payload() -> String {
         }
         let model_rows: Vec<serde_json::Value> = model_ids
             .into_iter()
-            .map(|(id, (ctx, featured))| {
-                serde_json::json!({ "id": id, "context": ctx, "featured": featured })
+            .map(|(id, (ctx, featured, ctx_unverified))| {
+                serde_json::json!({
+                    "id": id,
+                    "context": ctx,
+                    "context_unverified": ctx_unverified,
+                    "featured": featured,
+                })
             })
             .collect();
         let tier = kind.tier();
@@ -1293,39 +1449,6 @@ pub async fn build_all_models_payload() -> String {
     .to_string()
 }
 
-/// If `cfg.model`'s provider has no credentials, pick the first
-/// **local / free** provider that's usable and return its default
-/// model. Returns `None` when the current model is already fine or
-/// no free fallback is available.
-///
-/// Paid providers are deliberately excluded from the fallback list:
-/// silently swapping a user's openrouter (or other) configuration to
-/// Anthropic / OpenAI when their key check momentarily fails has
-/// caused real bill surprises. Better UX: surface the error, let the
-/// user fix the credential or pick a provider explicitly via
-/// `/model …`. Free fallbacks (Ollama variants) stay on so a user
-/// running entirely local still gets a sane default at first launch.
-pub fn auto_fallback_model(cfg: &crate::config::AppConfig) -> Option<String> {
-    if provider_has_credentials(cfg) {
-        return None;
-    }
-    // Only no-cost providers are eligible. Each kind's
-    // `kind_has_credentials` enforces its own reachability check
-    // (Ollama variants return true unconditionally; the GUI layer
-    // probes the daemon before persisting the swap).
-    const ORDER: &[ProviderKind] = &[
-        ProviderKind::Ollama,
-        ProviderKind::OllamaAnthropic,
-        ProviderKind::LMStudio,
-    ];
-    for kind in ORDER {
-        if kind_has_credentials(Some(*kind)) {
-            return Some(kind.default_model().to_string());
-        }
-    }
-    None
-}
-
 /// Pick the default model for the highest-priority provider the user
 /// actually has usable credentials for — their own API key (env or
 /// keychain) **or** a gateway route — scanning in the order
@@ -1336,10 +1459,10 @@ pub fn auto_fallback_model(cfg: &crate::config::AppConfig) -> Option<String> {
 /// Anthropic. Returns `None` when none of the three are configured, in
 /// which case the caller keeps the compiled-in default.
 ///
-/// Distinct from [`auto_fallback_model`], which only ever falls back to
-/// free *local* providers when the *currently configured* provider is
-/// keyless; this picks the preferred *paid* default when nothing is
-/// configured yet.
+/// Distinct from `build_provider_with_fallback` (repl.rs), which swaps to
+/// a probed-reachable local runtime — in memory only — after the
+/// configured provider fails to build; this picks the preferred *paid*
+/// default when nothing is configured yet.
 pub fn preferred_default_model(cfg: &crate::config::AppConfig) -> Option<String> {
     // Ordered (provider, model) preference: the first provider the user can
     // reach — own key OR a gateway route — picks the session default. Models
@@ -1348,7 +1471,7 @@ pub fn preferred_default_model(cfg: &crate::config::AppConfig) -> Option<String>
     // each provider's standalone default. All four are priced in the
     // catalogue, so they're gateway-servable for proxied sessions.
     const ORDER: &[(ProviderKind, &str)] = &[
-        (ProviderKind::DeepSeek, "deepseek-v4-pro"),
+        (ProviderKind::DeepSeek, "deepseek-v4-flash"),
         (ProviderKind::DashScope, "dashscope/qwen3.7-max"),
         (ProviderKind::OpenAI, "gpt-5.5"),
         (ProviderKind::Anthropic, "claude-sonnet-4-6"),
@@ -1694,6 +1817,51 @@ mod tests {
         assert_eq!(ProviderKind::QwenCloud.default_model(), "qc/qwen-max");
     }
 
+    #[test]
+    fn detect_self_hosted_runtimes_split_out_of_openai_compat() {
+        // vLLM and llama.cpp used to share the generic `oai/` slot. They now
+        // carry their own namespace so each gets its own base URL and shows
+        // up separately in Settings; `oai/` keeps working for everything else.
+        assert_eq!(
+            ProviderKind::detect("vllm/Qwen/Qwen3-8B"),
+            Some(ProviderKind::VLlm),
+            "an HF-path served id keeps its inner slashes"
+        );
+        assert_eq!(
+            ProviderKind::detect("llamacpp/local-model"),
+            Some(ProviderKind::LlamaCpp)
+        );
+        assert_eq!(
+            ProviderKind::detect("oai/whatever"),
+            Some(ProviderKind::OpenAICompat),
+            "the generic compat endpoint is unchanged"
+        );
+
+        for kind in [ProviderKind::VLlm, ProviderKind::LlamaCpp] {
+            // Self-hosted: no key to check, editable endpoint, and never a
+            // gateway route (provider_segment falls through to None).
+            assert_eq!(kind.api_key_env(), None);
+            assert!(kind.endpoint_user_configurable());
+            assert!(kind_has_credentials(Some(kind)));
+            assert!(ProviderKind::ALL.contains(&kind));
+        }
+        assert_eq!(ProviderKind::VLlm.name(), "vllm");
+        assert_eq!(ProviderKind::VLlm.endpoint_env(), Some("VLLM_BASE_URL"));
+        assert_eq!(
+            ProviderKind::VLlm.default_endpoint(),
+            Some("http://localhost:8000/v1")
+        );
+        assert_eq!(ProviderKind::LlamaCpp.name(), "llamacpp");
+        assert_eq!(
+            ProviderKind::LlamaCpp.endpoint_env(),
+            Some("LLAMACPP_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::LlamaCpp.default_endpoint(),
+            Some("http://localhost:8080/v1")
+        );
+    }
+
     // Serialises the env-var mutation in `preferred_default_model_*`
     // tests (api-key + gateway-key vars are process-global).
     static PREF_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1720,6 +1888,8 @@ mod tests {
             ProviderKind::OpenAIResponses,
             ProviderKind::ChatGptCodex,
             ProviderKind::AgentSdk,
+            ProviderKind::AtlasCloud,
+            ProviderKind::NineRouter,
             ProviderKind::QwenCloud,
             ProviderKind::ThaiLLM,
             ProviderKind::Nvidia,
@@ -1814,7 +1984,7 @@ mod tests {
         cfg.gateway_use_for = vec!["openai".into(), "dashscope".into(), "deepseek".into()];
         assert_eq!(
             preferred_default_model(&cfg).as_deref(),
-            Some("deepseek-v4-pro")
+            Some("deepseek-v4-flash")
         );
 
         // None configured (no gateway route, host keys cleared) → None so
@@ -1874,6 +2044,144 @@ mod tests {
         );
         assert_eq!(ProviderKind::Minimax.name(), "minimax");
         assert_eq!(ProviderKind::Minimax.default_model(), "minimax/MiniMax-M3");
+    }
+
+    #[test]
+    fn detect_atlascloud_prefix_routes_to_atlascloud_provider() {
+        assert_eq!(
+            ProviderKind::detect("atlascloud/qwen/qwen3.5-flash"),
+            Some(ProviderKind::AtlasCloud)
+        );
+        assert_eq!(
+            ProviderKind::detect("atlascloud/deepseek-ai/deepseek-v4-pro"),
+            Some(ProviderKind::AtlasCloud)
+        );
+        assert_eq!(
+            ProviderKind::AtlasCloud.api_key_env(),
+            Some("ATLASCLOUD_API_KEY")
+        );
+        assert_eq!(
+            ProviderKind::AtlasCloud.endpoint_env(),
+            Some("ATLASCLOUD_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::AtlasCloud.default_endpoint(),
+            Some("https://api.atlascloud.ai/v1")
+        );
+        assert_eq!(ProviderKind::AtlasCloud.name(), "atlascloud");
+        assert_eq!(
+            ProviderKind::AtlasCloud.default_model(),
+            "atlascloud/qwen/qwen3.5-flash"
+        );
+    }
+
+    /// OpenAI's `-pro` tier answers `/v1/responses` and 404s on
+    /// `/v1/chat/completions` ("This is not a chat model"). Routing them to
+    /// the chat provider is a guaranteed failure, which is what every
+    /// `gpt-*-pro` row in the catalogue did until 2026-08-11.
+    #[test]
+    fn detect_routes_openai_pro_models_to_responses() {
+        for m in [
+            "gpt-5-pro",
+            "gpt-5-pro-2025-10-06",
+            "gpt-5.2-pro",
+            "gpt-5.4-pro-2026-03-05",
+            "gpt-5.5-pro",
+        ] {
+            assert_eq!(
+                ProviderKind::detect(m),
+                Some(ProviderKind::OpenAIResponses),
+                "{m} must go to the Responses endpoint"
+            );
+        }
+        // Non-pro OpenAI ids keep the chat path.
+        for m in ["gpt-5", "gpt-5.4-mini", "gpt-5.6-terra"] {
+            assert_eq!(ProviderKind::detect(m), Some(ProviderKind::OpenAI), "{m}");
+        }
+        // The `gpt-` guard keeps another vendor's `-pro` out of it; a
+        // prefixed id is matched by its own branch further up.
+        assert_eq!(
+            ProviderKind::detect("openrouter/openai/gpt-5.5-pro"),
+            Some(ProviderKind::OpenRouter)
+        );
+        assert_eq!(
+            ProviderKind::detect("atlascloud/deepseek-ai/deepseek-v4-pro"),
+            Some(ProviderKind::AtlasCloud)
+        );
+    }
+
+    #[test]
+    fn detect_meta_prefix_routes_to_meta_provider() {
+        assert_eq!(
+            ProviderKind::detect("meta/muse-spark-1.2"),
+            Some(ProviderKind::MetaAi)
+        );
+        assert_eq!(
+            ProviderKind::detect("meta/muse-spark-1.2-contributor"),
+            Some(ProviderKind::MetaAi)
+        );
+        assert_eq!(ProviderKind::MetaAi.api_key_env(), Some("META_API_KEY"));
+        assert_eq!(ProviderKind::MetaAi.endpoint_env(), Some("META_BASE_URL"));
+        assert_eq!(
+            ProviderKind::MetaAi.default_endpoint(),
+            Some("https://api.meta.ai/v1")
+        );
+        assert_eq!(ProviderKind::MetaAi.name(), "meta");
+        assert_eq!(ProviderKind::MetaAi.default_model(), "meta/muse-spark-1.2");
+    }
+
+    /// OpenRouter proxies the same models and the catalogue stores its ids
+    /// unprefixed (`meta/muse-spark-1.2`), so the two only stay apart because
+    /// `detect` checks `openrouter/` first. Reordering that chain would send
+    /// every OpenRouter Meta route to api.meta.ai — with a key most users
+    /// routing through OpenRouter do not have.
+    #[test]
+    fn openrouter_wrapper_wins_over_the_meta_prefix() {
+        assert_eq!(
+            ProviderKind::detect("openrouter/meta/muse-spark-1.2"),
+            Some(ProviderKind::OpenRouter)
+        );
+    }
+
+    /// Meta AI is BYOK-only on purpose: no gateway segment, so it must not
+    /// leak into the sold tier or the routed set.
+    #[test]
+    fn meta_is_byok_only() {
+        assert_eq!(ProviderKind::MetaAi.tier(), ProviderTier::Additional);
+        assert_eq!(
+            crate::providers::thclaws_gateway::provider_segment(ProviderKind::MetaAi),
+            None,
+            "Meta AI has no gateway route"
+        );
+        assert!(
+            !crate::shared::GATEWAY_ALL_PROVIDERS.contains(&ProviderKind::MetaAi.name()),
+            "Meta AI must stay out of the gateway-routed set"
+        );
+    }
+
+    #[test]
+    fn detect_9router_prefix_routes_to_ninerouter_provider() {
+        assert_eq!(
+            ProviderKind::detect("9router/kr/claude-sonnet-4.5"),
+            Some(ProviderKind::NineRouter)
+        );
+        assert_eq!(
+            ProviderKind::detect("9router/openai/gpt-4o-mini"),
+            Some(ProviderKind::NineRouter)
+        );
+        assert_eq!(
+            ProviderKind::NineRouter.api_key_env(),
+            Some("NINEROUTER_API_KEY")
+        );
+        assert_eq!(
+            ProviderKind::NineRouter.endpoint_env(),
+            Some("NINEROUTER_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::NineRouter.default_endpoint(),
+            Some("http://localhost:20128/v1")
+        );
+        assert_eq!(ProviderKind::NineRouter.name(), "9router");
     }
 
     #[test]

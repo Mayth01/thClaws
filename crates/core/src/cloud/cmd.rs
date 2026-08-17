@@ -101,7 +101,274 @@ pub fn status_lines(cloud_url: Option<&str>, cloud_cfg: Option<&CloudConfig>) ->
             lines.push("Agent:     (no settings.json::agent block in this folder)".to_string());
         }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        let b = wssync::read_binding(&cwd);
+        if let Some(slug) = b.slug.as_deref() {
+            lines.push(format!(
+                "Sync:      {} — rev {}{}{}",
+                slug,
+                b.revision
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "? (synced before revisions)".to_string()),
+                b.last_push
+                    .as_deref()
+                    .map(|t| format!(", pushed {}", age_string(t)))
+                    .unwrap_or_default(),
+                b.last_pull
+                    .as_deref()
+                    .map(|t| format!(", pulled {}", age_string(t)))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
     lines
+}
+
+/// Workspace-wide cloud operations act on ONE directory tree, addressed via
+/// the process working directory. A multiuser pod shares one process across
+/// every tenant, so that directory is the POD ROOT holding everyone's
+/// `workspace-<id>/` — a push would ship every tenant's files to one tenant's
+/// hosted workspace, and a get/pull would overwrite all of them. The server
+/// half of this is closed in `server::sync_bearer_gate`; this is the client
+/// half, which reads the filesystem directly and never goes through it.
+fn refuse_in_multiuser(op: &str) -> Option<String> {
+    crate::workdir::is_multiuser().then(|| {
+        format!(
+            "{op} isn't available in a multiuser workspace — it operates on the whole pod \
+             directory, which is shared across tenants here"
+        )
+    })
+}
+
+/// `/cloud revision` — what sync revision each end is on.
+///
+/// Strictly read-only: it resolves and stats the workspace but never wakes a
+/// paused one (a status query must not cost a pod resume) and never writes a
+/// binding. The local half always prints, so the command is still useful
+/// offline or logged out.
+pub async fn revision_lines(
+    cwd: &Path,
+    cloud_url: Option<&str>,
+    cloud_cfg: Option<&CloudConfig>,
+    workspace: Option<&str>,
+) -> Vec<String> {
+    if let Some(msg) = refuse_in_multiuser("/cloud revision") {
+        return vec![msg];
+    }
+    let b = wssync::read_binding(cwd);
+    let local_line = format!(
+        "Local:     {}{}{}",
+        fmt_revision(b.revision),
+        b.last_push
+            .as_deref()
+            .map(|t| format!(", pushed {}", age_string(t)))
+            .unwrap_or_default(),
+        b.last_pull
+            .as_deref()
+            .map(|t| format!(", pulled {}", age_string(t)))
+            .unwrap_or_default(),
+    );
+    if workspace.is_none() && b.slug.is_none() && b.workspace_id.is_none() {
+        return vec![
+            local_line,
+            "Cloud:     (this folder isn't paired with a hosted workspace — /cloud push pairs it)"
+                .to_string(),
+        ];
+    }
+    // Local-only, so it prints whether or not the cloud answers.
+    let drift = local_drift_lines(cwd, b.revision);
+    match fetch_remote_revision(cloud_url, cloud_cfg, workspace, &b).await {
+        Ok((ws, stat)) => {
+            let mut lines = vec![format!("Workspace: {} ({})", ws.slug, ws.id), local_line];
+            lines.extend(drift);
+            lines.push(format!(
+                "Cloud:     {}{}",
+                fmt_revision(stat.revision),
+                if stat.busy {
+                    " — busy (active turn)"
+                } else {
+                    ""
+                }
+            ));
+            // Comparing counts across a rebind is meaningless — they belong to
+            // different pairings. Say so instead of printing a bogus verdict.
+            if b.workspace_id
+                .as_deref()
+                .is_some_and(|bound| bound != ws.id)
+            {
+                lines.push(format!(
+                    "⚠ this folder is bound to {} — the two counts belong to different pairings.",
+                    b.workspace_id.as_deref().unwrap_or("?")
+                ));
+            } else {
+                lines.push(revision_verdict(b.revision, stat.revision));
+            }
+            lines
+        }
+        Err(e) => {
+            let mut lines = vec![local_line];
+            lines.extend(drift);
+            lines.push(format!("Cloud:     unavailable — {}", e));
+            lines
+        }
+    }
+}
+
+/// "Is this folder dirty?" — what changed here since the base recorded at the
+/// last successful sync. Hashes the working tree (no network, no cloud view),
+/// so it answers even when the workspace is asleep.
+fn local_drift_lines(cwd: &Path, rev: Option<u64>) -> Vec<String> {
+    let since = rev
+        .map(|r| format!("rev {r}"))
+        .unwrap_or_else(|| "the last sync".to_string());
+    let clean = || {
+        vec![format!(
+            "Changes:   clean — nothing changed here since {since}"
+        )]
+    };
+    let manifest = match wssync::build_manifest(cwd) {
+        Ok(m) => m,
+        Err(e) => return vec![format!("Changes:   (couldn't scan the folder — {e})")],
+    };
+    match wssync::read_sync_base_manifests(cwd) {
+        Some((base_local, _)) => {
+            let (changed, removed) = wssync::drift_since_base(&base_local, &manifest);
+            // Runtime state rewrites itself just by the engine running, so
+            // counting it as "your changes" would mark every folder dirty
+            // forever. It still rides the next push — hence counted, not
+            // hidden — but it's tallied apart from real work.
+            let is_state = |p: &String| wssync::is_runtime_state(p);
+            let (state_changed, changed): (Vec<String>, Vec<String>) =
+                changed.into_iter().partition(is_state);
+            let (state_removed, removed): (Vec<String>, Vec<String>) =
+                removed.into_iter().partition(is_state);
+            let state_n = state_changed.len() + state_removed.len();
+            if changed.is_empty() && removed.is_empty() {
+                return match state_n {
+                    0 => clean(),
+                    n => vec![format!(
+                        "Changes:   clean — no work changed since {since} ({n} runtime state file(s) did)"
+                    )],
+                };
+            }
+            let mut counts = Vec::new();
+            if !changed.is_empty() {
+                counts.push(format!("{} changed", changed.len()));
+            }
+            if !removed.is_empty() {
+                counts.push(format!("{} deleted", removed.len()));
+            }
+            let named: Vec<String> = changed.into_iter().chain(removed).collect();
+            vec![
+                format!(
+                    "Changes:   dirty — {} since {}{}",
+                    counts.join(", "),
+                    since,
+                    match state_n {
+                        0 => String::new(),
+                        n => format!(" (+{n} runtime state)"),
+                    }
+                ),
+                format!("           {}", name_paths(&named)),
+            ]
+        }
+        // A base written before per-file views existed answers yes/no only.
+        None if wssync::read_sync_base(cwd).is_some() => {
+            if wssync::diverged_from_base(cwd, &manifest) {
+                vec![format!(
+                    "Changes:   dirty — something changed since {since} \
+                     (per-file detail needs a newer base — the next sync records one)"
+                )]
+            } else {
+                clean()
+            }
+        }
+        None => vec![
+            "Changes:   (no sync recorded yet — a push would upload everything here)".to_string(),
+        ],
+    }
+}
+
+async fn fetch_remote_revision(
+    cloud_url: Option<&str>,
+    cloud_cfg: Option<&CloudConfig>,
+    workspace: Option<&str>,
+    binding: &wssync::Binding,
+) -> Result<
+    (
+        crate::cloud::client::WorkspaceSummary,
+        crate::cloud::client::SyncStatResp,
+    ),
+    String,
+> {
+    let url = resolve_cloud_url(cloud_url, cloud_cfg);
+    let token = crate::cloud::token();
+    if token.is_none() {
+        return Err("not logged in — paste your CLI token in Settings → thClaws.cloud".into());
+    }
+    let client = Client::new(&url, token);
+    let ws = resolve_workspace(&client, workspace.or(binding.slug.as_deref())).await?;
+    let jwt = client.cli_exchange().await?;
+    let stat = client.ws_sync_stat(&ws.url, &jwt).await.map_err(|e| {
+        format!(
+            "'{}' isn't responding ({}) — it may be paused; a push or pull resumes it",
+            ws.slug, e
+        )
+    })?;
+    Ok((ws, stat))
+}
+
+fn fmt_revision(r: Option<u64>) -> String {
+    r.map(|n| format!("rev {n}"))
+        .unwrap_or_else(|| "no revision recorded".to_string())
+}
+
+/// Read the two counters against each other. Deliberately phrased about the
+/// SYNC, not the content: matching revisions mean the ends last agreed at that
+/// number, not that the files are identical today. The `Changes:` line above
+/// answers that for THIS end; the cloud's side needs a `--dry-run`.
+fn revision_verdict(local: Option<u64>, cloud: Option<u64>) -> String {
+    match (local, cloud) {
+        (Some(l), Some(c)) if l == c => format!(
+            "✓ both ends last synced at rev {l} — the cloud may have changed since; /cloud pull --dry-run to check"
+        ),
+        (Some(l), Some(c)) if l > c => format!(
+            "⚠ local is {} rev ahead (cloud at rev {c}) — the cloud missed a sync, or a revision write didn't land",
+            l - c
+        ),
+        (Some(l), Some(c)) => format!(
+            "⚠ cloud is {} rev ahead (local at rev {l}) — something else synced this workspace; /cloud pull --dry-run first",
+            c - l
+        ),
+        (None, Some(c)) => format!(
+            "⚠ this folder has no revision yet but the cloud is at rev {c} — it was paired from another folder, or synced by an older engine"
+        ),
+        (Some(l), None) => format!(
+            "⚠ the cloud reports no revision (its engine predates revisions) — local is at rev {l}"
+        ),
+        (None, None) => {
+            "Neither end has a revision yet — the next successful sync lands rev 1.".to_string()
+        }
+    }
+}
+
+/// Render a stored unix-seconds stamp as a rough age. The binding holds raw
+/// seconds (no chrono dep in this module); users only need "how stale".
+fn age_string(stamp: &str) -> String {
+    let Ok(then) = stamp.parse::<u64>() else {
+        return stamp.to_string();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs = now.saturating_sub(then);
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
 }
 
 /// Hit the catalog and return the lines the slash dispatchers (REPL +
@@ -136,15 +403,13 @@ pub async fn list_lines(
 /// Returns ordered progress lines (including any error). Mirrors
 /// [`get_into_cwd_lines`].
 pub async fn publish_cwd_lines(
+    cwd: &Path,
     cloud_url: Option<&str>,
     cloud_cfg: Option<&CloudConfig>,
 ) -> Vec<String> {
-    let cwd = match std::env::current_dir() {
-        Ok(c) => c,
-        Err(e) => return vec![format!("/cloud publish: can't read cwd: {e}")],
-    };
     let mut lines: Vec<String> = Vec::new();
-    if let Err(e) = publish_inner(cwd, cloud_url, false, cloud_cfg, &mut lines).await {
+    if let Err(e) = publish_inner(cwd.to_path_buf(), cloud_url, false, cloud_cfg, &mut lines).await
+    {
         lines.push(format!("/cloud publish: {e}"));
     }
     lines
@@ -176,6 +441,22 @@ async fn publish_inner(
 ) -> Result<(), String> {
     let url = resolve_cloud_url(cloud_url, cloud_cfg);
     let token = crate::cloud::token();
+
+    // The chdir below is a PROCESS-GLOBAL mutation, so it needs the same two
+    // guards every other global-cwd mutator in the engine carries:
+    //
+    // - multiuser: one process serves every tenant, so relocating cwd would
+    //   move every OTHER tenant's in-flight path resolution too. `ipc.rs`
+    //   refuses `set_cwd` here for exactly this reason.
+    // - active turn: even single-tenant, Terminal and Chat share one session;
+    //   yanking cwd out from under a running turn re-points its file tools
+    //   mid-flight. `/cloud push` already refuses on a busy engine.
+    if let Some(msg) = refuse_in_multiuser("/cloud publish") {
+        return Err(msg);
+    }
+    if crate::agent_activity::busy_count() > 0 {
+        return Err("a turn is active — wait for it to finish before publishing".into());
+    }
 
     // Load this folder's project settings so we can read agent identity
     // + write the UUID back after the server assigns one. We deliberately
@@ -387,14 +668,19 @@ pub async fn get(
 /// No `--force` — for that, use the CLI's `cloud get <slug> <target> --force`.
 pub async fn get_into_cwd_lines(
     slug: String,
+    cwd: &Path,
     cloud_url: Option<&str>,
     cloud_cfg: Option<&CloudConfig>,
 ) -> Vec<String> {
-    let cwd = match std::env::current_dir() {
-        Ok(p) => p,
-        Err(e) => return vec![format!("/cloud get: can't read cwd: {e}")],
-    };
-    get_lines(slug, cwd, None, /*force=*/ false, cloud_url, cloud_cfg).await
+    get_lines(
+        slug,
+        cwd.to_path_buf(),
+        None,
+        /*force=*/ false,
+        cloud_url,
+        cloud_cfg,
+    )
+    .await
 }
 
 /// Underlying get-and-report. Errors come back as a single line so
@@ -413,6 +699,19 @@ async fn get_lines(
     if token.is_none() {
         return vec![
             "/cloud get: not logged in — paste your CLI token in Settings → thClaws.cloud (mint one at /dashboard)"
+                .to_string(),
+        ];
+    }
+
+    if let Some(msg) = refuse_in_multiuser("/cloud get") {
+        return vec![msg];
+    }
+    // `unpack` overwrites AGENTS.md / settings.json / .thclaws/ in place, so
+    // an install while a turn is running swaps the agent's own definition out
+    // from under it. Same guard `/cloud push` carries.
+    if crate::agent_activity::busy_count() > 0 {
+        return vec![
+            "/cloud get: a turn is active — wait for it to finish before installing an agent"
                 .to_string(),
         ];
     }
@@ -442,11 +741,23 @@ async fn get_lines(
         &dl.sha256.chars().take(12).collect::<String>()
     ));
 
-    if !dl.sha256.is_empty() {
-        if let Err(e) = pack::verify_sha256(&dl.bytes, &dl.sha256) {
-            lines.push(format!("/cloud get: {e}"));
-            return lines;
-        }
+    // Fail CLOSED on a missing digest. This is the only integrity check on
+    // bytes another user published, so "no header" must mean "don't install",
+    // not "install unverified" — matching how the X-Agent-UUID guard below
+    // already behaves. The catalog sets X-Agent-SHA256 on every download
+    // (`routers/agents.py`), so an absent one means a broken or spoofed
+    // endpoint, not an old backend.
+    if dl.sha256.is_empty() {
+        lines.push(
+            "/cloud get: server didn't return an X-Agent-SHA256 header — refusing to install \
+             unverified bytes. (Catalog backend or proxy probably needs a look.)"
+                .into(),
+        );
+        return lines;
+    }
+    if let Err(e) = pack::verify_sha256(&dl.bytes, &dl.sha256) {
+        lines.push(format!("/cloud get: {e}"));
+        return lines;
     }
 
     // Safety check on folders that already hold an agent: refuse unless
@@ -513,7 +824,28 @@ async fn get_lines(
     let files = match pack::unpack(&dl.bytes, &target, /*force=*/ true) {
         Ok(f) => f,
         Err(e) => {
+            // `unpack` writes in place with no rollback, so a mid-extract
+            // failure leaves the folder holding a MIX of old and new files.
+            // Carrying the installer-owned keys back is what stops that from
+            // compounding into "no API key found for provider 'anthropic'" on
+            // the next rebuild — do it here too, not just on the happy path.
             lines.push(format!("/cloud get: {e}"));
+            lines.push(format!(
+                "  ⚠ {} may be partially extracted — re-run /cloud get to finish, \
+                 or restore the folder from a backup.",
+                target.display()
+            ));
+            if let Some(prior) = prior_settings {
+                match restore_installer_settings(&target, &prior) {
+                    Ok(()) => {
+                        lines.push("  Local settings (gateway, model) were preserved.".to_string())
+                    }
+                    Err(e) => lines.push(format!(
+                        "  warning: couldn't preserve local settings ({e}) — \
+                         re-enable the gateway in Settings → thClaws.cloud if needed"
+                    )),
+                }
+            }
             return lines;
         }
     };
@@ -757,6 +1089,279 @@ mod tests {
         serde_json::from_slice(&raw).unwrap()
     }
 
+    fn ent(path: &str, sha: &str) -> wssync::FileEntry {
+        wssync::FileEntry {
+            path: path.to_string(),
+            size: sha.len() as u64,
+            sha256: sha.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn revision_lines_answer_offline_when_the_folder_is_unpaired() {
+        // No binding → nothing to ask the cloud about, so this must return
+        // without a network call (and without a token). Keeps `/cloud
+        // revision` usable on a plane / logged out.
+        let dir = tempfile::tempdir().unwrap();
+        let out = revision_lines(dir.path(), None, None, None).await;
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].contains("no revision recorded"), "{out:?}");
+        assert!(out[1].contains("isn't paired"), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn revision_lines_report_a_recorded_revision_and_age() {
+        let dir = tempfile::tempdir().unwrap();
+        // A binding with no slug/workspace_id still has nothing to query, so
+        // this stays offline while exercising the local half's rendering.
+        wssync::write_binding(
+            dir.path(),
+            &wssync::Binding {
+                revision: Some(12),
+                last_push: Some(
+                    (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        - 7200)
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out = revision_lines(dir.path(), None, None, None).await;
+        assert!(out[0].contains("rev 12"), "{out:?}");
+        assert!(out[0].contains("pushed 2h ago"), "{out:?}");
+    }
+
+    #[test]
+    fn drift_lines_report_clean_dirty_and_never_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+
+        // No base recorded → nothing to be dirty against.
+        let out = local_drift_lines(cwd, None);
+        assert!(out[0].contains("no sync recorded yet"), "{out:?}");
+
+        // Record the agreed state, then ask again: clean.
+        let base = wssync::build_manifest(cwd).unwrap();
+        wssync::write_sync_base_manifests(cwd, &base, &base).unwrap();
+        let out = local_drift_lines(cwd, Some(3));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            out[0].contains("clean") && out[0].contains("rev 3"),
+            "{out:?}"
+        );
+
+        // Edit one file, add one, delete one → dirty, named, counted.
+        std::fs::write(cwd.join("a.txt"), "two").unwrap();
+        std::fs::write(cwd.join("b.txt"), "new").unwrap();
+        let out = local_drift_lines(cwd, Some(3));
+        assert!(out[0].contains("dirty — 2 changed since rev 3"), "{out:?}");
+        assert!(
+            out[1].contains("a.txt") && out[1].contains("b.txt"),
+            "{out:?}"
+        );
+
+        std::fs::remove_file(cwd.join("a.txt")).unwrap();
+        let out = local_drift_lines(cwd, Some(3));
+        assert!(
+            out[0].contains("1 changed, 1 deleted since rev 3"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn drift_lines_keep_engine_runtime_churn_out_of_the_dirty_count() {
+        // The engine rewrites `.thclaws/state/` just by running (team status,
+        // logs, locks). Counting that as the user's work marks every folder
+        // dirty forever — but hiding it would be a lie, since a push carries
+        // it. It gets its own tally.
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join(".thclaws/state/team")).unwrap();
+        std::fs::write(cwd.join("work.md"), "v1").unwrap();
+        std::fs::write(cwd.join(".thclaws/state/team/status.json"), "idle").unwrap();
+        let base = wssync::build_manifest(cwd).unwrap();
+        wssync::write_sync_base_manifests(cwd, &base, &base).unwrap();
+
+        // Only the engine moved → still "clean" for the user, but said out loud.
+        std::fs::write(cwd.join(".thclaws/state/team/status.json"), "busy").unwrap();
+        let out = local_drift_lines(cwd, Some(5));
+        assert!(
+            out[0].contains("clean — no work changed") && out[0].contains("1 runtime state"),
+            "{out:?}"
+        );
+
+        // Real work on top → dirty, counted separately from the churn.
+        std::fs::write(cwd.join("work.md"), "v2").unwrap();
+        let out = local_drift_lines(cwd, Some(5));
+        assert!(
+            out[0].contains("dirty — 1 changed since rev 5 (+1 runtime state)"),
+            "{out:?}"
+        );
+        assert_eq!(out[1].trim(), "work.md", "only the user's file is named");
+    }
+
+    #[test]
+    fn revision_verdict_names_which_end_is_ahead() {
+        // Equal counts describe the last agreed SYNC, not today's files — the
+        // wording has to point at --dry-run rather than claim "identical".
+        let same = revision_verdict(Some(8), Some(8));
+        assert!(same.starts_with('✓'), "{same}");
+        assert!(
+            same.contains("rev 8") && same.contains("--dry-run"),
+            "{same}"
+        );
+
+        let local_ahead = revision_verdict(Some(10), Some(7));
+        assert!(
+            local_ahead.contains("local is 3 rev ahead"),
+            "{local_ahead}"
+        );
+        let cloud_ahead = revision_verdict(Some(7), Some(10));
+        assert!(
+            cloud_ahead.contains("cloud is 3 rev ahead"),
+            "{cloud_ahead}"
+        );
+        assert!(cloud_ahead.contains("/cloud pull"), "{cloud_ahead}");
+
+        // Either end unnumbered is a real state (fresh folder, older engine),
+        // not an error — each gets its own explanation.
+        assert!(revision_verdict(None, Some(4)).contains("no revision yet"));
+        assert!(revision_verdict(Some(4), None).contains("predates revisions"));
+        assert!(revision_verdict(None, None).contains("lands rev 1"));
+    }
+
+    #[test]
+    fn endangered_paths_name_only_what_this_direction_destroys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let base = vec![
+            ent("mine.rs", "a"),
+            ent("theirs.rs", "b"),
+            ent("both.rs", "c"),
+        ];
+        wssync::write_sync_base_manifests(cwd, &base, &base).unwrap();
+        let local = vec![
+            ent("mine.rs", "a_local"),
+            ent("theirs.rs", "b"),
+            ent("both.rs", "c_local"),
+        ];
+        let remote = vec![
+            ent("mine.rs", "a"),
+            ent("theirs.rs", "b_cloud"),
+            ent("both.rs", "c_cloud"),
+        ];
+
+        // A push destroys the CLOUD's work: its own edit plus the contested
+        // file. `mine.rs` is this machine's edit — the push carries it, so it
+        // is never at risk and must not be trashed.
+        let mut push = endangered_paths(cwd, &local, &remote, true);
+        push.sort();
+        assert_eq!(push, vec!["both.rs", "theirs.rs"], "{push:?}");
+
+        // A pull is the mirror image.
+        let mut pull = endangered_paths(cwd, &local, &remote, false);
+        pull.sort();
+        assert_eq!(pull, vec!["both.rs", "mine.rs"], "{pull:?}");
+
+        // Agreeing ends endanger nothing.
+        assert!(endangered_paths(cwd, &base, &base, true).is_empty());
+
+        // Without a per-file base there is nothing to name — and therefore
+        // nothing `--force` can back up, which is what the guard now says.
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(endangered_paths(fresh.path(), &local, &remote, true).is_empty());
+    }
+
+    #[test]
+    fn guard_blocks_only_the_far_end_and_names_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let base = vec![ent("mine.rs", "a"), ent("theirs.rs", "b")];
+        wssync::write_sync_base_manifests(cwd, &base, &base).unwrap();
+
+        // Only THIS machine moved: a push is free to proceed, a pull would
+        // destroy the edit and must stop.
+        let local = vec![ent("mine.rs", "a2"), ent("theirs.rs", "b")];
+        let remote = base.clone();
+        assert!(guard_divergence(cwd, "ws", &local, &remote, true).is_ok());
+        let err = guard_divergence(cwd, "ws", &local, &remote, false).unwrap_err();
+        assert!(err.contains("1 changed on local only: mine.rs"), "{err}");
+        assert!(err.contains("Push first to reconcile"), "{err}");
+
+        // Only the CLOUD moved: mirror image.
+        let remote2 = vec![ent("mine.rs", "a"), ent("theirs.rs", "b2")];
+        assert!(guard_divergence(cwd, "ws", &base, &remote2, false).is_ok());
+        let err = guard_divergence(cwd, "ws", &base, &remote2, true).unwrap_err();
+        assert!(err.contains("1 changed on cloud only: theirs.rs"), "{err}");
+        assert!(err.contains("Pull first to reconcile"), "{err}");
+
+        // Both ends moved the SAME file differently — blocked either way.
+        let local_c = vec![ent("mine.rs", "a_local"), ent("theirs.rs", "b")];
+        let remote_c = vec![ent("mine.rs", "a_cloud"), ent("theirs.rs", "b")];
+        for is_push in [true, false] {
+            let err = guard_divergence(cwd, "ws", &local_c, &remote_c, is_push).unwrap_err();
+            assert!(err.contains("1 changed on BOTH ends: mine.rs"), "{err}");
+        }
+
+        // Each end moved a DIFFERENT file: still one-directional, so each
+        // direction reports only the far end's file.
+        let err = guard_divergence(cwd, "ws", &local, &remote2, true).unwrap_err();
+        assert!(err.contains("1 changed on cloud only: theirs.rs"), "{err}");
+        assert!(!err.contains("BOTH ends"), "{err}");
+        let err = guard_divergence(cwd, "ws", &local, &remote2, false).unwrap_err();
+        assert!(err.contains("1 changed on local only: mine.rs"), "{err}");
+    }
+
+    #[test]
+    fn guard_stays_quiet_when_only_plumbing_or_pre_base_skew_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        // The runner's recorded view carries a path the client strips.
+        let base_local = vec![ent("src/main.rs", "m")];
+        let base_remote = vec![ent("src/main.rs", "m"), ent("build/out.js", "stale")];
+        wssync::write_sync_base_manifests(cwd, &base_local, &base_remote).unwrap();
+
+        // Same skew today, plus per-end plumbing churn: neither is a change.
+        let local = vec![ent("src/main.rs", "m"), ent(".thclaws/settings.json", "s1")];
+        let remote = vec![
+            ent("src/main.rs", "m"),
+            ent("build/out.js", "stale"),
+            ent(".thclaws/settings.json", "s2_gateway_overlay"),
+        ];
+        assert!(guard_divergence(cwd, "ws", &local, &remote, true).is_ok());
+        assert!(guard_divergence(cwd, "ws", &local, &remote, false).is_ok());
+    }
+
+    #[test]
+    fn guard_falls_back_to_the_v1_fingerprint_without_a_per_file_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let agreed = vec![ent("a.rs", "1")];
+        let moved = vec![ent("a.rs", "2")];
+        // A base written by a pre-3-way engine: fingerprint only.
+        wssync::write_sync_base(cwd, &wssync::manifest_fingerprint(&agreed)).unwrap();
+        assert!(wssync::read_sync_base_manifests(cwd).is_none());
+
+        // Push judges the REMOTE side, pull judges the LOCAL side.
+        assert!(guard_divergence(cwd, "ws", &moved, &agreed, true).is_ok());
+        let err = guard_divergence(cwd, "ws", &agreed, &moved, true).unwrap_err();
+        assert!(
+            err.contains("PERMANENTLY") && !err.contains("recoverable"),
+            "a v1 base can't name the at-risk files, so --force really is lossy: {err}"
+        );
+        assert!(guard_divergence(cwd, "ws", &agreed, &moved, false).is_ok());
+        assert!(guard_divergence(cwd, "ws", &moved, &agreed, false).is_err());
+
+        // No base at all → first sync, nothing to clobber.
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(guard_divergence(fresh.path(), "ws", &moved, &agreed, true).is_ok());
+    }
+
     #[test]
     fn restore_carries_gateway_proxy_over_an_agent_overwrite() {
         let dir = tempfile::tempdir().unwrap();
@@ -913,6 +1518,109 @@ async fn resolve_workspace(
     ))
 }
 
+/// Name the paths at stake, capped so a wide divergence stays readable.
+fn name_paths(paths: &[String]) -> String {
+    const MAX: usize = 5;
+    let shown = paths
+        .iter()
+        .take(MAX)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > MAX {
+        format!("{}, +{} more", shown, paths.len() - MAX)
+    } else {
+        shown
+    }
+}
+
+/// Refuse a one-directional sync that would destroy work the OTHER end did
+/// since the last agreed state. Per-file when a v2 base exists (says which end
+/// moved what), whole-workspace otherwise.
+/// The far end's changed paths — exactly the work this direction of sync would
+/// destroy. `--force` backs these up before overwriting, which is what makes
+/// the guard's "recoverable in .sync-trash" line true rather than a promise.
+/// Empty without a per-file base: nothing to name, so nothing to save.
+fn endangered_paths(
+    cwd: &Path,
+    local: &[wssync::FileEntry],
+    remote: &[wssync::FileEntry],
+    is_push: bool,
+) -> Vec<String> {
+    let Some((base_local, base_remote)) = wssync::read_sync_base_manifests(cwd) else {
+        return Vec::new();
+    };
+    let r = wssync::reconcile(&base_local, &base_remote, local, remote);
+    let theirs = if is_push { r.pull } else { r.push };
+    theirs.into_iter().chain(r.conflicts).collect()
+}
+
+fn guard_divergence(
+    cwd: &Path,
+    slug: &str,
+    local: &[wssync::FileEntry],
+    remote: &[wssync::FileEntry],
+    is_push: bool,
+) -> Result<(), String> {
+    let Some((base_local, base_remote)) = wssync::read_sync_base_manifests(cwd) else {
+        // Pre-3-way base (or none): fall back to the fingerprint of whichever
+        // side this sync would overwrite.
+        let overwritten = if is_push { remote } else { local };
+        if wssync::diverged_from_base(cwd, overwritten) {
+            // No per-file base ⇒ no way to name (and therefore back up) the
+            // at-risk files, so `--force` here really is destructive. Say so
+            // instead of the ".sync-trash" reassurance the v2 path can honour.
+            return Err(if is_push {
+                format!("'{}' has changes since your last sync — pushing would overwrite them PERMANENTLY (this workspace has no per-file sync base, so they can't be backed up). Pull first to reconcile, or re-run with --force to accept the loss.", slug)
+            } else {
+                format!("this folder has changes since your last sync — pulling '{}' would overwrite them PERMANENTLY (no per-file sync base, so they can't be backed up). Push first to reconcile, or re-run with --force to accept the loss.", slug)
+            });
+        }
+        return Ok(());
+    };
+    let r = wssync::reconcile(&base_local, &base_remote, local, remote);
+    // Only the far end's edits are at risk: a push is free to overwrite files
+    // that only this machine changed, and vice-versa.
+    let theirs = if is_push { &r.pull } else { &r.push };
+    if theirs.is_empty() && r.conflicts.is_empty() {
+        return Ok(());
+    }
+    let (head, side, fix) = if is_push {
+        (
+            format!("'{}' changed on the cloud since your last sync — pushing would overwrite that work", slug),
+            "cloud",
+            "Pull first to reconcile",
+        )
+    } else {
+        (
+            format!(
+                "this folder changed since your last sync — pulling '{}' would overwrite that work",
+                slug
+            ),
+            "local",
+            "Push first to reconcile",
+        )
+    };
+    let mut msg = format!("{} (recoverable in .sync-trash):", head);
+    if !theirs.is_empty() {
+        msg.push_str(&format!(
+            "\n  {} changed on {} only: {}",
+            theirs.len(),
+            side,
+            name_paths(theirs)
+        ));
+    }
+    if !r.conflicts.is_empty() {
+        msg.push_str(&format!(
+            "\n  {} changed on BOTH ends: {}",
+            r.conflicts.len(),
+            name_paths(&r.conflicts)
+        ));
+    }
+    msg.push_str(&format!("\n{}, or re-run with --force.", fix));
+    Err(msg)
+}
+
 async fn sync_inner(
     cwd: &Path,
     cloud_url: Option<&str>,
@@ -921,6 +1629,13 @@ async fn sync_inner(
     is_push: bool,
     emit: &mut (dyn FnMut(String) + Send),
 ) -> Result<(), String> {
+    if let Some(msg) = refuse_in_multiuser(if is_push {
+        "/cloud push"
+    } else {
+        "/cloud pull"
+    }) {
+        return Err(msg);
+    }
     // dev-plan/51 #3: both ends must be idle. Refuse if a local turn is running.
     if crate::agent_activity::busy_count() > 0 {
         return Err("a local turn is active — wait for it to finish before syncing".into());
@@ -964,6 +1679,24 @@ async fn sync_inner(
         .as_deref()
         .map(|l| format!(" (folder bound to {})", l))
         .unwrap_or_default();
+    // The number this sync will land on if it completes. Computed up front so
+    // the dry-run preview can quote the same value the real run would write.
+    let revision = wssync::next_revision(&local_binding, &ws.id, stat.revision);
+    // The ends disagreeing means one of them synced without the other (a
+    // second machine, a --force, a run that died after the far end committed).
+    // Worth a line — it's the cheapest signal that a folder isn't the only
+    // thing touching this workspace.
+    if local_bound.as_deref() == Some(ws.id.as_str()) {
+        let (mine, theirs) = (local_binding.revision, stat.revision);
+        if let (Some(m), Some(t)) = (mine, theirs) {
+            if m != t {
+                emit(format!(
+                    "Note: local is at rev {} but the cloud is at rev {} — the ends synced separately.",
+                    m, t
+                ));
+            }
+        }
+    }
 
     if is_push {
         if !stat.empty && local_bound.as_deref() != Some(ws.id.as_str()) && !opts.force_rebind {
@@ -973,39 +1706,47 @@ async fn sync_inner(
             ));
         }
         // P2: incremental when the runner exposes a manifest; else full tarball.
-        let remote_manifest = client.ws_sync_manifest(&ws.url, &jwt).await?;
-        // Divergence guard: refuse to clobber work the cloud did since the last
-        // sync. Best-effort — only checkable when the runner exposes a manifest.
-        if !opts.force {
-            if let Some(remote) = &remote_manifest {
-                if wssync::diverged_from_base(cwd, remote) {
-                    return Err(format!(
-                        "'{}' has changes since your last sync — pushing would overwrite them (recoverable in .sync-trash). Pull first to reconcile, or re-run with --force.",
-                        ws.slug
-                    ));
-                }
-            }
-        }
-        match remote_manifest {
+        match client.ws_sync_manifest(&ws.url, &jwt).await? {
             Some(remote) => {
                 let local = wssync::build_manifest(cwd)?;
+                // Divergence guard: refuse to clobber work the cloud did since
+                // the last sync. Best-effort — only checkable here, where the
+                // runner exposes a manifest to compare against.
+                if !opts.force {
+                    guard_divergence(cwd, &ws.slug, &local, &remote, true)?;
+                }
                 let (upload, extraneous) = wssync::diff(&local, &remote);
                 if opts.dry_run {
                     emit(format!(
-                        "[dry-run] incremental push → '{}': {} file(s) to upload{}",
+                        "[dry-run] incremental push → '{}': {} file(s) to upload{} (would land rev {})",
                         ws.slug,
                         upload.len(),
                         if opts.delete {
                             format!(", {} to delete on cloud", extraneous.len())
                         } else {
                             String::new()
-                        }
+                        },
+                        revision
                     ));
                     return Ok(());
                 }
+                // `--force` skipped the guard, so the cloud-side work it named
+                // is about to be overwritten in place. Move those files to the
+                // runner's `.sync-trash/` FIRST — extraction overwrites without
+                // a backup, so this is the only moment they can be saved.
+                if opts.force {
+                    let at_risk = endangered_paths(cwd, &local, &remote, true);
+                    if !at_risk.is_empty() {
+                        emit(format!(
+                            "--force: moving {} cloud file(s) to .sync-trash before overwriting…",
+                            at_risk.len()
+                        ));
+                        client.ws_sync_trash(&ws.url, &jwt, &at_risk).await?;
+                    }
+                }
                 emit(format!("Pushing {} changed file(s)…", upload.len()));
-                let tarball = wssync::tar_paths(cwd, &upload)?;
-                let r = push_with_progress(&client, &ws.url, &jwt, tarball, false, &ws.id, emit)
+                let tmp = pack_paths_temp(cwd, &upload)?;
+                let r = push_with_progress(&client, &ws.url, &jwt, tmp.path(), false, &ws.id, emit)
                     .await?;
                 let deleted = if opts.delete && !extraneous.is_empty() {
                     client
@@ -1015,23 +1756,24 @@ async fn sync_inner(
                 } else {
                     0
                 };
-                write_push_binding(cwd, &ws, &url, &local_binding)?;
+                write_push_binding(cwd, &ws, &url, &local_binding, revision)?;
                 emit(format!(
-                    "✓ pushed {} file(s){} to '{}' (incremental)",
+                    "✓ pushed {} file(s){} to '{}' (incremental) — rev {}",
                     r.written,
                     if deleted > 0 {
                         format!(", deleted {}", deleted)
                     } else {
                         String::new()
                     },
-                    ws.slug
+                    ws.slug,
+                    revision
                 ));
             }
             None => {
                 let local = wssync::stat_workspace(cwd)?;
                 if opts.dry_run {
                     emit(format!(
-                        "[dry-run] would push {} local file(s) → cloud '{}' (cloud has {}){}",
+                        "[dry-run] would push {} local file(s) → cloud '{}' (cloud has {}){} (would land rev {})",
                         local.file_count,
                         ws.slug,
                         stat.file_count,
@@ -1039,7 +1781,8 @@ async fn sync_inner(
                             ", deleting extraneous on cloud"
                         } else {
                             ""
-                        }
+                        },
+                        revision
                     ));
                     return Ok(());
                 }
@@ -1048,20 +1791,28 @@ async fn sync_inner(
                     local.file_count,
                     local.bytes as f64 / 1024.0
                 ));
-                let tarball = wssync::tar_workspace(cwd, false)?;
-                let r =
-                    push_with_progress(&client, &ws.url, &jwt, tarball, opts.delete, &ws.id, emit)
-                        .await?;
-                write_push_binding(cwd, &ws, &url, &local_binding)?;
+                let tmp = pack_workspace_temp(cwd, false)?;
+                let r = push_with_progress(
+                    &client,
+                    &ws.url,
+                    &jwt,
+                    tmp.path(),
+                    opts.delete,
+                    &ws.id,
+                    emit,
+                )
+                .await?;
+                write_push_binding(cwd, &ws, &url, &local_binding, revision)?;
                 emit(format!(
-                    "✓ pushed {} file(s){} to '{}'",
+                    "✓ pushed {} file(s){} to '{}' — rev {}",
                     r.written,
                     if r.deleted > 0 {
                         format!(", deleted {}", r.deleted)
                     } else {
                         String::new()
                     },
-                    ws.slug
+                    ws.slug,
+                    revision
                 ));
             }
         }
@@ -1073,59 +1824,82 @@ async fn sync_inner(
                 ws.slug, bound_note
             ));
         }
-        // Divergence guard: refuse to clobber local work done since the last
-        // sync. `local_manifest` is reused by the incremental branch below.
+        // `local_manifest` is both the divergence-guard input and the
+        // incremental branch's diff input — hash the tree once.
         let local_manifest = wssync::build_manifest(cwd)?;
-        if !opts.force && wssync::diverged_from_base(cwd, &local_manifest) {
-            return Err(format!(
-                "this folder has changes since your last sync — pulling '{}' would overwrite them (recoverable in .sync-trash). Push first to reconcile, or re-run with --force.",
-                ws.slug
-            ));
-        }
         match client.ws_sync_manifest(&ws.url, &jwt).await? {
             Some(remote) => {
+                // Divergence guard: refuse to clobber local work done since the
+                // last sync. Needs both sides, so it sits after the fetch.
+                if !opts.force {
+                    guard_divergence(cwd, &ws.slug, &local_manifest, &remote, false)?;
+                }
                 let local = local_manifest;
                 let (download, extraneous) = wssync::diff(&remote, &local);
                 if opts.dry_run {
                     emit(format!(
-                        "[dry-run] incremental pull ← '{}': {} file(s) to download{}",
+                        "[dry-run] incremental pull ← '{}': {} file(s) to download{} (would land rev {})",
                         ws.slug,
                         download.len(),
                         if opts.delete {
                             format!(", {} to delete locally", extraneous.len())
                         } else {
                             String::new()
-                        }
+                        },
+                        revision
                     ));
                     return Ok(());
                 }
+                // Mirror of the push side: save this folder's own at-risk work
+                // before the incoming tarball overwrites it in place.
+                if opts.force {
+                    let at_risk = endangered_paths(cwd, &local, &remote, false);
+                    if !at_risk.is_empty() {
+                        emit(format!(
+                            "--force: moving {} local file(s) to .sync-trash before overwriting…",
+                            at_risk.len()
+                        ));
+                        wssync::trash_paths(cwd, &at_risk)?;
+                    }
+                }
                 emit(format!("Pulling {} changed file(s)…", download.len()));
                 if !download.is_empty() {
-                    let bytes = client.ws_sync_export(&ws.url, &jwt, &download).await?;
-                    wssync::untar_workspace(&bytes, cwd, false)?;
+                    let tmp = client.ws_sync_export(&ws.url, &jwt, &download).await?;
+                    let f =
+                        std::fs::File::open(tmp.path()).map_err(|e| format!("open temp: {}", e))?;
+                    wssync::untar_workspace_from(f, cwd, false)?;
                 }
                 let deleted = if opts.delete && !extraneous.is_empty() {
                     wssync::trash_paths(cwd, &extraneous)?.deleted
                 } else {
                     0
                 };
-                write_pull_binding(cwd, &ws, &url, &local_binding)?;
+                write_pull_binding(cwd, &ws, &url, &local_binding, revision)?;
                 emit(format!(
-                    "✓ pulled {} file(s){} into {} (incremental)",
+                    "✓ pulled {} file(s){} into {} (incremental) — rev {}",
                     download.len(),
                     if deleted > 0 {
                         format!(", deleted {}", deleted)
                     } else {
                         String::new()
                     },
-                    cwd.display()
+                    cwd.display(),
+                    revision
                 ));
             }
             None => {
+                // Runner predates the manifest endpoint — no cloud-side view to
+                // reconcile against, so guard on the local fingerprint alone.
+                if !opts.force && wssync::diverged_from_base(cwd, &local_manifest) {
+                    return Err(format!(
+                        "this folder has changes since your last sync — pulling '{}' would overwrite them (recoverable in .sync-trash). Push first to reconcile, or re-run with --force.",
+                        ws.slug
+                    ));
+                }
                 if opts.dry_run {
                     let local = wssync::stat_workspace(cwd)?;
                     emit(format!(
-                        "[dry-run] would pull cloud '{}' ({} file(s)) → local (has {}){}",
+                        "[dry-run] would pull cloud '{}' ({} file(s)) → local (has {}){} (would land rev {})",
                         ws.slug,
                         stat.file_count,
                         local.file_count,
@@ -1133,7 +1907,8 @@ async fn sync_inner(
                             ", deleting extraneous locally"
                         } else {
                             ""
-                        }
+                        },
+                        revision
                     ));
                     return Ok(());
                 }
@@ -1141,27 +1916,75 @@ async fn sync_inner(
                     "Pulling cloud '{}' ({} file(s))…",
                     ws.slug, stat.file_count
                 ));
-                let bytes = client.ws_sync_pull(&ws.url, &jwt, false).await?;
-                let r = wssync::untar_workspace(&bytes, cwd, opts.delete)?;
-                write_pull_binding(cwd, &ws, &url, &local_binding)?;
+                let tmp = client.ws_sync_pull(&ws.url, &jwt, false).await?;
+                let f = std::fs::File::open(tmp.path()).map_err(|e| format!("open temp: {}", e))?;
+                let r = wssync::untar_workspace_from(f, cwd, opts.delete)?;
+                write_pull_binding(cwd, &ws, &url, &local_binding, revision)?;
                 emit(format!(
-                    "✓ pulled {} file(s){} into {}",
+                    "✓ pulled {} file(s){} into {} — rev {}",
                     r.written,
                     if r.deleted > 0 {
                         format!(", deleted {}", r.deleted)
                     } else {
                         String::new()
                     },
-                    cwd.display()
+                    cwd.display(),
+                    revision
                 ));
             }
         }
     }
-    // Record the now-agreed content state so the NEXT sync can tell whether
-    // either end drifted. Best-effort — a watermark failure must not fail the
+    // Record the now-agreed content state so the NEXT sync can tell WHICH end
+    // drifted, per file. Best-effort — a watermark failure must not fail the
     // sync itself. (dry-run paths already returned above.)
-    if let Ok(m) = wssync::build_manifest(cwd) {
-        let _ = wssync::write_sync_base(cwd, &wssync::manifest_fingerprint(&m));
+    //
+    // Store BOTH ends' manifests, each re-read from its own end. A local
+    // manifest can legitimately differ from the runner's export for identical
+    // work — e.g. when the client's sync strip rules change (build/ handling)
+    // before the runner's do — so each side must be judged against its OWN
+    // recorded view. Comparing local-to-local and runner-to-runner keeps that
+    // skew from reading as perpetual divergence and forcing `--force` forever.
+    match client.ws_sync_manifest(&ws.url, &jwt).await {
+        Ok(Some(remote)) => {
+            if let Ok(local) = wssync::build_manifest(cwd) {
+                let _ = wssync::write_sync_base_manifests(cwd, &local, &remote);
+            }
+        }
+        Ok(None) => {
+            // Runner predates the manifest endpoint (P2 404) — no cloud-side
+            // view exists, so fall back to the v1 whole-workspace watermark.
+            if let Ok(local) = wssync::build_manifest(cwd) {
+                let _ = wssync::write_sync_base(cwd, &wssync::manifest_fingerprint(&local));
+            }
+        }
+        // Transient fetch failure: keep the previous base rather than record a
+        // half-known one that would misattribute the next change.
+        Err(_) => {}
+    }
+    // Tell the runner which revision this sync landed on, so both ends quote
+    // the same number. One endpoint serves both directions — a pull agrees on
+    // a revision just as much as a push does. Best-effort: the local binding
+    // already holds it, and `next_revision` takes the max of the two ends, so
+    // a runner that missed this call re-converges on the next sync instead of
+    // reusing a number.
+    match client
+        .ws_sync_set_revision(&ws.url, &jwt, revision, &ws.id)
+        .await
+    {
+        // The runner refuses to count backwards, so it can answer with a
+        // HIGHER number than we asked for (its binding had already moved past
+        // the stat we read). Adopt it locally — the whole point is that a
+        // revision names the same state on both ends.
+        Ok(Some(landed)) if landed != revision => {
+            let mut b = wssync::read_binding(cwd);
+            b.revision = Some(landed);
+            let _ = wssync::write_binding(cwd, &b);
+            emit(format!(
+                "Note: the cloud was already past rev {} — this sync is rev {}.",
+                revision, landed
+            ));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1169,11 +1992,28 @@ async fn sync_inner(
 /// Upload the tarball, emitting a live percentage readout for uploads large
 /// enough that the transfer is the slow part. Small tarballs skip the ticker
 /// (the surrounding "Pushing…"/"✓ pushed" lines already bracket them).
+/// Pack the synced workspace to a temp `.tar.gz` (streamed to disk).
+fn pack_workspace_temp(
+    cwd: &Path,
+    include_runtime: bool,
+) -> Result<tempfile::NamedTempFile, String> {
+    let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {}", e))?;
+    wssync::tar_workspace_to(cwd, include_runtime, tmp.as_file())?;
+    Ok(tmp)
+}
+
+/// Pack a specific path list to a temp `.tar.gz` (streamed to disk).
+fn pack_paths_temp(cwd: &Path, paths: &[String]) -> Result<tempfile::NamedTempFile, String> {
+    let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {}", e))?;
+    wssync::tar_paths_to(cwd, paths, tmp.as_file())?;
+    Ok(tmp)
+}
+
 async fn push_with_progress(
     client: &Client,
     ws_url: &str,
     jwt: &str,
-    tarball: Vec<u8>,
+    tarball_path: &Path,
     delete: bool,
     workspace_id: &str,
     emit: &mut (dyn FnMut(String) + Send),
@@ -1181,17 +2021,19 @@ async fn push_with_progress(
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     const TICKER_THRESHOLD: u64 = 256 * 1024;
-    let total = tarball.len() as u64;
+    let total = std::fs::metadata(tarball_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     if total < TICKER_THRESHOLD {
         return client
-            .ws_sync_push(ws_url, jwt, tarball, delete, workspace_id, None)
+            .ws_sync_push(ws_url, jwt, tarball_path, delete, workspace_id, None)
             .await;
     }
     let sent = Arc::new(AtomicU64::new(0));
     let fut = client.ws_sync_push(
         ws_url,
         jwt,
-        tarball,
+        tarball_path,
         delete,
         workspace_id,
         Some(sent.clone()),
@@ -1254,6 +2096,7 @@ fn write_push_binding(
     ws: &crate::cloud::client::WorkspaceSummary,
     url: &str,
     prev: &wssync::Binding,
+    revision: u64,
 ) -> Result<(), String> {
     wssync::write_binding(
         cwd,
@@ -1263,6 +2106,7 @@ fn write_push_binding(
             cloud_url: Some(url.to_string()),
             last_push: Some(now_string()),
             last_pull: prev.last_pull.clone(),
+            revision: Some(revision),
         },
     )
 }
@@ -1272,6 +2116,7 @@ fn write_pull_binding(
     ws: &crate::cloud::client::WorkspaceSummary,
     url: &str,
     prev: &wssync::Binding,
+    revision: u64,
 ) -> Result<(), String> {
     wssync::write_binding(
         cwd,
@@ -1281,6 +2126,7 @@ fn write_pull_binding(
             cloud_url: Some(url.to_string()),
             last_push: prev.last_push.clone(),
             last_pull: Some(now_string()),
+            revision: Some(revision),
         },
     )
 }

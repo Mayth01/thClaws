@@ -289,13 +289,12 @@ fn pick_directory_native(start_dir: &str, title: &str) -> Option<String> {
 // crate::shared_session::build_session_list (the worker-side variant
 // that includes current_id) is still consumed by the worker loop.
 
-// provider_has_credentials / kind_has_credentials / auto_fallback_model
-// moved to crate::providers in M6.36 SERVE9e so the WS transport can
-// share the same readiness logic. Re-import here to keep gui.rs's
-// existing call sites compiling unchanged.
-// kind_has_credentials migrated to handle_ipc; the SendInitialState
-// builder still uses auto_fallback_model + provider_has_credentials.
-use crate::providers::{auto_fallback_model, provider_has_credentials};
+// provider_has_credentials / kind_has_credentials moved to
+// crate::providers in M6.36 SERVE9e so the WS transport can share the
+// same readiness logic. Re-import here to keep gui.rs's existing call
+// sites compiling unchanged. kind_has_credentials migrated to
+// handle_ipc; the SendInitialState builder uses provider_has_credentials.
+use crate::providers::provider_has_credentials;
 
 /// Resolve the AGENTS.md path for the Settings → Instructions editor.
 /// `scope="global"` → `~/.config/thclaws/AGENTS.md`, `scope="folder"` →
@@ -330,6 +329,50 @@ pub(crate) fn clear_mcp_tool_counts() {
     if let Ok(mut map) = mcp_tool_counts().lock() {
         map.clear();
     }
+    if let Ok(mut map) = mcp_failures().lock() {
+        map.clear();
+    }
+}
+
+/// Why a configured MCP server isn't online, keyed by server name.
+/// `McpFailed` used to only print an error line into the transcript,
+/// which scrolls away — a Connectors surface has to be able to answer
+/// "this one is configured but not working, and here's why" at any
+/// later moment.
+static MCP_FAILURES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn mcp_failures() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    MCP_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record why `server_name` failed to come online.
+pub(crate) fn record_mcp_failure(server_name: &str, error: &str) {
+    if let Ok(mut map) = mcp_failures().lock() {
+        map.insert(server_name.to_string(), error.to_string());
+    }
+}
+
+/// Forget a server's failure — it connected, or it was removed.
+pub(crate) fn clear_mcp_failure(server_name: &str) {
+    if let Ok(mut map) = mcp_failures().lock() {
+        map.remove(server_name);
+    }
+}
+
+/// Snapshot of `(name, error)` for every server currently in a failed
+/// state.
+pub(crate) fn mcp_failure_snapshot() -> std::collections::HashMap<String, String> {
+    mcp_failures().lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// Snapshot of `(name, tool_count)` for every server that connected.
+pub(crate) fn mcp_tool_count_snapshot() -> std::collections::HashMap<String, usize> {
+    mcp_tool_counts()
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default()
 }
 
 /// Build the `[{name, tools}]` array that the sidebar consumes for
@@ -344,12 +387,22 @@ pub(crate) fn clear_mcp_tool_counts() {
 /// (`.thclaws/mcp.json` / `.mcp.json` / `.claude/mcp.json`) scopes
 /// per `AppConfig::load` — project overrides user by name. Both
 /// scopes flow through unchanged here.
+///
+/// Plugin-contributed servers are appended (config wins on a name
+/// clash), mirroring the merge the worker does before spawning. The
+/// worker has spawned them since the tool-parity fix, so omitting them
+/// here listed fewer servers than the session actually had running.
 pub(crate) fn build_mcp_servers_payload(
     config: &crate::config::AppConfig,
 ) -> Vec<serde_json::Value> {
     let counts = mcp_tool_counts().lock().unwrap_or_else(|e| e.into_inner());
-    config
-        .mcp_servers
+    let mut merged = config.mcp_servers.clone();
+    for p_mcp in crate::plugins::plugin_mcp_servers() {
+        if !merged.iter().any(|s| s.name == p_mcp.name) {
+            merged.push(p_mcp);
+        }
+    }
+    merged
         .iter()
         .map(|s| {
             let tool_count = counts.get(&s.name).copied().unwrap_or(0);
@@ -434,15 +487,20 @@ fn serve_gui_shell_asset(
     registry: &crate::gui_shell::ShellRegistry,
     rest: &str,
 ) -> Response<Cow<'static, [u8]>> {
-    // rest = "<id>/<path>" or "<id>" (latter → treat as "<id>/index.html"
-    // wouldn't apply here because the loader always specifies index.html
-    // in the iframe src, so a bare id is a 404).
+    // rest = "<id>/<path>", "<id>/" or "<id>". A bare id or trailing slash
+    // (empty asset path) defaults to index.html — mirrors the cloud `--serve`
+    // route, and is what the Windows desktop hits: the WebView runs from
+    // http://thclaws.localhost/, so UIView takes the http branch and emits
+    // `gui-shell/<id>/?session=…` with no explicit index.html (#183).
     let decoded = urlencoding::decode(rest)
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| rest.to_string());
     let mut parts = decoded.splitn(2, '/');
     let shell_id = parts.next().unwrap_or("");
-    let rel = parts.next().unwrap_or("");
+    let rel = match parts.next().unwrap_or("") {
+        "" => "index.html",
+        r => r,
+    };
 
     let Some(shell) = registry.resolve(shell_id) else {
         return Response::builder()
@@ -462,7 +520,14 @@ fn serve_gui_shell_asset(
     };
 
     let body: Cow<'static, [u8]> = if mime.starts_with("text/html") {
-        Cow::Owned(inject_bridge_script(&bytes))
+        // Inline the bridge (don't `<script src="thclaws://…">` it): on Windows
+        // the WebView runs from http://thclaws.localhost/, where the `thclaws://`
+        // scheme doesn't resolve, so an external bridge script fails to load and
+        // `window.thclaws` is undefined — breaking every shell (empty model
+        // dropdowns, dead tabs; #184). Inlining works on macOS + Windows alike.
+        Cow::Owned(crate::gui_shell::serve::inject_inline_bridge_with_id(
+            &bytes, shell_id,
+        ))
     } else {
         Cow::Owned(bytes)
     };
@@ -475,9 +540,11 @@ fn serve_gui_shell_asset(
 }
 
 /// Inject `<script src="thclaws://localhost/gui-shell-bridge.js"></script>`
-/// at the start of `<head>` so shell authors don't have to include it
-/// manually. If no `<head>` is present (rare — shells are encouraged to
-/// declare one), prepend a minimal head wrapper at the top of the body.
+/// at the start of `<head>`. Superseded by the inlining path
+/// (`gui_shell::serve::inject_inline_bridge_with_id`) which also works on the
+/// Windows http://thclaws.localhost/ WebView where `thclaws://` can't load
+/// (#184); kept for reference.
+#[allow(dead_code)]
 fn inject_bridge_script(html: &[u8]) -> Vec<u8> {
     // Bridge (external, custom-protocol asset) + the shared theme/chrome
     // runtime inlined right after it — same head injection in every serve
@@ -731,6 +798,7 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 shared_for_serve,
                 pending_asks_for_serve,
                 ask_broadcast_for_serve,
+                None,
             )
             .await
             {
@@ -1458,27 +1526,17 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 ));
             }
             Event::UserEvent(UserEvent::SendInitialState) => {
-                let mut config = AppConfig::load().unwrap_or_default();
-                // If the saved model's provider has no key but another
-                // provider does, auto-switch and persist. Keeps the
-                // sidebar's "ready" indicator honest across restarts —
-                // after the user sets (say) an Agentic Press key, the
-                // next launch lands on ap/* instead of showing a stuck
-                // "no API key" on the OpenAI default.
-                if let Some(new_model) = auto_fallback_model(&config) {
-                    let mut project = crate::config::ProjectConfig::load()
-                        .unwrap_or_default();
-                    project.set_model(&new_model);
-                    let _ = project.save();
-                    // The user's `--model X` choice has been deemed
-                    // unreachable; drop the CLI override so the reload
-                    // returns the fallback (Y), not X. Without this the
-                    // session would keep re-pinning to a model whose
-                    // provider has no credentials, defeating the entire
-                    // auto-fallback affordance.
-                    crate::config::clear_cli_model_override();
-                    config = AppConfig::load().unwrap_or_default();
-                }
+                let config = AppConfig::load().unwrap_or_default();
+                // No auto-switch here. This used to rewrite settings.json to
+                // a local runtime whenever the active provider had no key —
+                // without checking that the runtime was installed, and while
+                // dropping the user's `--model` override. Most users have no
+                // local runtime, so the swap only moved the failure from an
+                // actionable "no API key" to a connection refused on the
+                // first prompt. `provider_ready` below reports the state
+                // honestly instead; the startup path
+                // (`build_provider_with_fallback`) still offers a local
+                // fallback, but only after probing that it answers.
                 let provider_name = config.detect_provider().unwrap_or("unknown");
                 let provider_ready = provider_has_credentials(&config);
                 let mcp_servers = build_mcp_servers_payload(&config);
@@ -1568,6 +1626,44 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod gui_shell_asset_tests {
+    use super::*;
+
+    // #183: on Windows the WebView runs from http://thclaws.localhost/, so
+    // UIView takes the http branch and emits `gui-shell/<id>/` with no
+    // explicit index.html. An empty asset path (bare id or trailing slash)
+    // must resolve to index.html, not 404 "asset not found".
+    #[test]
+    fn empty_asset_path_defaults_to_index_html() {
+        let reg = crate::gui_shell::ShellRegistry::builtin_only();
+        for rest in ["media-studio", "media-studio/"] {
+            let res = serve_gui_shell_asset(&reg, rest);
+            assert_eq!(res.status(), 200, "rest {rest:?} should serve index.html");
+            // #184: the html branch now inlines the bridge (Windows can't load
+            // the thclaws:// external script), so assert on the inline marker.
+            assert!(
+                String::from_utf8_lossy(res.body()).contains("__thclaws_shell_id"),
+                "rest {rest:?} should be the inline-bridge-injected index.html",
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_asset_served_and_missing_or_unknown_still_404() {
+        let reg = crate::gui_shell::ShellRegistry::builtin_only();
+        assert_eq!(
+            serve_gui_shell_asset(&reg, "media-studio/index.html").status(),
+            200,
+        );
+        assert_eq!(
+            serve_gui_shell_asset(&reg, "media-studio/nope.html").status(),
+            404,
+        );
+        assert_eq!(serve_gui_shell_asset(&reg, "unknown-shell/").status(), 404);
+    }
 }
 
 #[cfg(test)]

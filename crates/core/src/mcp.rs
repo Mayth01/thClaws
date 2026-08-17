@@ -55,6 +55,46 @@ macro_rules! mcp_debug {
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Budget for the `initialize` handshake alone.
+///
+/// A server launched through `uvx`/`npx` resolves and downloads its whole
+/// dependency tree on first run before it can answer anything — the Qwen
+/// `core` capability pulls 93 packages and takes ~38 s cold, then 0.5 s once
+/// the cache is warm. Sharing [`REQUEST_TIMEOUT_SECS`] with tool calls forces
+/// a choice between tolerating that and noticing a stalled server quickly;
+/// splitting them gets both. Only the first launch is slow, so a generous
+/// value here costs nothing in the steady state.
+pub const INIT_TIMEOUT_SECS: u64 = 300;
+
+/// Env overrides for the two budgets above, for a server slower than either
+/// default.
+fn timeout_secs(var: &str, default: u64) -> u64 {
+    parse_timeout(std::env::var(var).ok().as_deref(), default)
+}
+
+/// Core of [`timeout_secs`], parametrized on the raw value so it's testable
+/// without mutating process env. `set_var` races with the `posix_spawn` in
+/// `hooks::tests::fire_passes_env_vars_to_command` under the parallel runner —
+/// the child read an empty environment and the test failed on Linux CI while
+/// passing on macOS. Same hazard `interpolate_with` is split out for.
+///
+/// Invalid or zero values fall back rather than disabling the timeout: an
+/// unbounded wait is the failure mode these guard against, so `0` must not be
+/// a way to ask for one.
+fn parse_timeout(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+pub fn request_timeout_secs() -> u64 {
+    timeout_secs("THCLAWS_MCP_TIMEOUT_SECS", REQUEST_TIMEOUT_SECS)
+}
+
+pub fn init_timeout_secs() -> u64 {
+    timeout_secs("THCLAWS_MCP_INIT_TIMEOUT_SECS", INIT_TIMEOUT_SECS)
+}
 pub const CLIENT_NAME: &str = "thclaws-core";
 pub const CLIENT_VERSION: &str = "0.1.0";
 
@@ -850,6 +890,13 @@ pub fn collect_mcp_instructions(clients: &[Arc<McpClient>]) -> Vec<(String, Stri
 impl McpClient {
     /// Send a JSON-RPC request and wait for the matching response.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_within(method, params, request_timeout_secs())
+            .await
+    }
+
+    /// [`request`](Self::request) with an explicit deadline, for the one
+    /// caller whose wait is legitimately much longer than a tool call's.
+    async fn request_within(&self, method: &str, params: Value, secs: u64) -> Result<Value> {
         // M6.15 BUG 4: fast-fail when the transport is already known
         // dead (reader task hit EOF). Without this, callers wait 30 s
         // for the timeout to fire before learning the connection is
@@ -871,12 +918,17 @@ impl McpClient {
         });
         self.write_line(&msg).await?;
 
-        match timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), rx).await {
+        match timeout(Duration::from_secs(secs), rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::Provider("mcp response channel dropped".into())),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(Error::Provider(format!("mcp request timed out: {method}")))
+                // Name the budget that expired: "timed out: initialize" alone
+                // sent the last reader hunting for a hang that was really a
+                // cold dependency install.
+                Err(Error::Provider(format!(
+                    "mcp request timed out after {secs}s: {method}"
+                )))
             }
         }
     }
@@ -904,13 +956,14 @@ impl McpClient {
 
     pub async fn initialize(&self) -> Result<()> {
         let result = self
-            .request(
+            .request_within(
                 "initialize",
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION}
                 }),
+                init_timeout_secs(),
             )
             .await?;
         // Capture the optional `instructions` field per MCP spec
@@ -1222,6 +1275,22 @@ pub struct McpTool {
 /// `__` is used (not `.`) because provider tool-name patterns
 /// (OpenAI, Anthropic) require `^[a-zA-Z0-9_-]+$`, which excludes dots.
 pub const MCP_NAME_SEPARATOR: &str = "__";
+
+/// Is `name` acceptable for a hand-added MCP server? Stricter than what
+/// the mcp.json parser tolerates: the qualified tool name is
+/// `<server>__<tool>`, so a name that would be rewritten by
+/// [`sanitize_tool_name_segment`] (or that contains the `__` separator
+/// itself) makes the server's tools ambiguous to route. Enforced where
+/// a name arrives from a UI, not where an existing file is read — an
+/// mcp.json written by hand keeps working.
+pub fn is_valid_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains(MCP_NAME_SEPARATOR)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
 
 /// Replace any character outside `[A-Za-z0-9_-]` with `_` so the result
 /// fits the OpenAI / Anthropic tool-name regex `^[a-zA-Z0-9_-]+$`. Applied
@@ -1770,15 +1839,19 @@ pub async fn reauth_server(
     base_url_override: Option<&str>,
 ) -> crate::error::Result<ReauthOutcome> {
     let config = crate::config::AppConfig::load()?;
-    let server = config
-        .mcp_servers
-        .iter()
-        .find(|s| s.name == name)
-        .ok_or_else(|| {
-            crate::error::Error::Config(format!(
-                "no MCP server named '{name}' in mcp.json (try /mcp to list)"
-            ))
-        })?;
+    // Search the same merged set the runtime spawns: mcp.json (project ∪
+    // user) plus plugin-contributed servers. Without the plugin merge a
+    // plugin's HTTP server can't be reauthed even though it's listed and
+    // live. Config wins on a name clash.
+    let mut servers = config.mcp_servers.clone();
+    for p_mcp in crate::plugins::plugin_mcp_servers() {
+        if !servers.iter().any(|s| s.name == p_mcp.name) {
+            servers.push(p_mcp);
+        }
+    }
+    let server = servers.iter().find(|s| s.name == name).ok_or_else(|| {
+        crate::error::Error::Config(format!("no MCP server named '{name}' (try /mcp to list)"))
+    })?;
     if !server.transport.eq_ignore_ascii_case("http") {
         return Err(crate::error::Error::Config(format!(
             "server '{name}' has transport '{}' — /mcp reauth only applies to HTTP servers (OAuth)",
@@ -1787,7 +1860,7 @@ pub async fn reauth_server(
     }
     if server.url.trim().is_empty() {
         return Err(crate::error::Error::Config(format!(
-            "server '{name}' has no `url` set in mcp.json"
+            "server '{name}' has no `url` set"
         )));
     }
     let mcp_url = server.url.clone();
@@ -1851,6 +1924,36 @@ pub async fn reauth_server(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    /// The handshake gets a far longer budget than a tool call, because a
+    /// cold `uvx`/`npx` server installs its dependencies before it can answer
+    /// `initialize` at all. Collapsing the two back into one constant is the
+    /// regression this guards: it either resurrects the 30 s cold-start
+    /// failure or blunts stall detection on every subsequent call.
+    #[test]
+    fn initialize_gets_a_longer_budget_than_a_tool_call() {
+        assert!(
+            INIT_TIMEOUT_SECS > REQUEST_TIMEOUT_SECS,
+            "the initialize budget must exceed the per-request one"
+        );
+    }
+
+    #[test]
+    fn timeout_overrides_parse_or_fall_back() {
+        assert_eq!(parse_timeout(None, 30), 30, "unset → default");
+        assert_eq!(parse_timeout(Some("120"), 30), 120);
+        assert_eq!(
+            parse_timeout(Some(" 45 "), 30),
+            45,
+            "surrounding space tolerated"
+        );
+
+        // Zero would mean "expire immediately", and a non-number means the
+        // operator mistyped. Neither should silently reshape the deadline.
+        for bad in ["0", "abc", "-5", "", "   "] {
+            assert_eq!(parse_timeout(Some(bad), 30), 30, "{bad:?} should fall back");
+        }
+    }
 
     #[test]
     fn mcp_content_to_blocks_preserves_images() {
@@ -2464,6 +2567,21 @@ mod tests {
             extract_ui_resource_uri(Some(&json!({"ui": {"resourceUri": 42}}))),
             None,
         );
+    }
+
+    #[test]
+    fn valid_server_name_rejects_what_would_break_tool_routing() {
+        assert!(is_valid_server_name("notion"));
+        assert!(is_valid_server_name("my-server_2"));
+        assert!(!is_valid_server_name(""));
+        // `__` is the qualified-tool-name separator: `a__b__tool` can't
+        // be split back into server + tool unambiguously.
+        assert!(!is_valid_server_name("a__b"));
+        // Anything sanitize_tool_name_segment would rewrite.
+        assert!(!is_valid_server_name("my.server"));
+        assert!(!is_valid_server_name("has space"));
+        assert!(!is_valid_server_name("../etc"));
+        assert!(!is_valid_server_name(&"x".repeat(65)));
     }
 
     #[test]

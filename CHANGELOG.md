@@ -7,6 +7,309 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.114.0] — 2026-08-11
+
+Every OpenAI model in the picker now actually works: the `gpt-5.6` family accepts tools, the `-pro` tier reaches the endpoint that serves it, and nine models that OpenAI retired are gone for good.
+
+### Fixed
+- **`gpt-5.6-luna`, `-sol` and `-terra` refused every request that carried tools.** OpenAI defaults `reasoning_effort` to a non-'none' value for that family and then rejects the combination with function tools, so any agentic turn failed outright with an HTTP error. Nothing in thClaws sets that field — the default is OpenAI's — so the request is now retried once with `reasoning_effort: none`, which is what OpenAI's own error message asks for. The retry keys off that specific refusal rather than a list of model names, so the next model with the same behaviour is handled without a release. These models were unaffected through OpenRouter.
+- **The whole `-pro` tier failed on every turn.** `gpt-5-pro`, `gpt-5.2-pro`, `gpt-5.4-pro`, `gpt-5.5-pro` and their dated snapshots are served only by OpenAI's Responses API and answer Chat Completions with "This is not a chat model". They are now routed to the Responses endpoint, where they work.
+- **Nine retired OpenAI models are removed, and they stay removed.** The `*-chat-latest` and older `*-codex` ids answer 404 on both endpoints, but OpenAI's model listing still advertises them — so a `make catalogue` refresh kept putting them back after each removal. The refresh now excludes them by name.
+- **The OpenAI Responses provider pointed at models that no longer exist.** All three of its catalogue entries were retired ids, including the one it used as its default — selecting the provider without naming a model failed on the first turn. It now carries `gpt-5.3-codex`.
+
+## [0.113.0] — 2026-08-11
+
+46 OpenRouter models that had quietly gone missing are back in the picker, and Meta AI joins as a bring-your-own-key provider.
+
+### Added
+- **Meta AI (`api.meta.ai`) is available with your own key.** Set `META_API_KEY`, pick a `meta/muse-spark-*` model, and it works like any other provider — three models, 1M context. Bring-your-own-key only: there is no gateway route, so a hosted workspace cannot reach it without your key.
+- **46 OpenRouter models that were missing are now listed**, among them `claude-opus-5`, `claude-sonnet-5`, the `gpt-5.6` family, `grok-4.5`, `glm-5.2`, `qwen3.8-max`, `kimi-k3` and `deepseek-v4-flash-0731`. They were never unavailable — OpenRouter served them all along and typing the id worked — but they did not appear in the picker, so in practice you had to already know the name.
+
+### Fixed
+- **The catalogue can no longer fall behind OpenRouter without anyone noticing.** `make catalogue` refreshes every provider from its live API, but OpenRouter was filtered down to a single entry: the refresh could retire dead routes and never add new ones. Adding was a separate command nobody remembered to run, which is how the list drifted 46 models behind. That command is now part of `make catalogue` itself, so a release ships a current list by construction rather than by recollection. Batch-only and variant routes stay out — they are not interactive chat, and 60 of them would have buried the models people actually pick.
+- **A truncated API key can no longer be published to the gateway.** The secret-sync step copied whatever `.env` held; a two-character value made it to the live gateway and armed a 401 on every request to that provider. Implausibly short values are now refused by name before anything is written.
+
+## [0.112.0] — 2026-08-11
+
+Context windows across the catalogue are now sourced rather than guessed — including 112 rows that had been advertising eight times the space they actually have — the gateway proxies only the providers it sells, and an MCP server that installs its dependencies on first launch no longer times out doing so.
+
+### Changed
+- **The gateway proxies only the ten Featured providers.** `qwen-cloud`, `thaillm` and the Groq **LLM** segment have been withdrawn from the routed set. What the gateway sells and what it proxies had drifted apart — thirteen against ten — which meant a provider outside the sold tier was being proxied, metered and marked up without ever having been offered. **If you use these models on a hosted workspace they will stop working**; on the desktop with your own key nothing changes, since what was withdrawn is the proxy, not the provider. Groq's `/groq/audio` (Whisper) route is unaffected and still billed as before.
+- **Model pickers: a guessed context window is shown with a question mark.** Any model whose window the catalogue could not source from the provider's own documentation now renders as e.g. `200k?` rather than passing as a citation.
+
+### Fixed
+- **Catalogue: context windows are sourced at scale, and several were badly wrong.** Every remaining guess was checked against the provider's own `/v1/models`, models.dev, and — for DashScope — the published pricing tiers and console model cards. Guesses among the Featured providers fell from 70 to 3, and 340 rows across the whole catalogue gained a real source. The most consequential correction: all 112 `atlascloud` rows claimed a 1M window because that was the provider block's default, while the endpoint serves 131k for Qwen3-235B and 200k for the Claude 4 family. Overstating a window is the direction that breaks requests outright — the engine packs a prompt the endpoint then rejects — so those rows were failing rather than merely compacting early. Two models that no longer exist upstream (`openrouter/openai/gpt-5.3-chat`, `minimax/MiniMax-M2.1-highspeed`) were removed.
+- **Catalogue: the writer's context-window guesses are marked instead of hidden.** When the writer filled in a number because no source answered, that value was silently absorbed into the catalogue. It is now tagged as a guess, so the pickers and the appendix can surface the uncertainty instead of a fresh `make catalogue` quietly rebuilding the debt.
+- **MCP: the initialize handshake gets its own timeout.** A server launched through `uvx`/`npx` downloads its whole dependency tree before it can answer anything — one such server needs ~38 s on a cold cache and half a second afterwards. The handshake shared the 30-second budget used for tool calls, so that first launch always failed. It now has its own, longer budget (overridable via `THCLAWS_MCP_INIT_TIMEOUT_SECS`), while tool calls keep the short one — a handshake that takes minutes on first run is normal, a tool call that does is a hung server.
+- **Cloud sync: archive extraction is bounded in where it writes and how much.** Extraction now refuses entries that would escape the workspace root and stops reading once the decompressed stream passes its size cap, rather than after writing it.
+
+## [0.111.0] — 2026-08-10
+
+Featured-provider context windows are now sourced from real data instead of guesses, high-severity frontend vulnerabilities are patched, and the built-in manual learns to generate its own appendix from the catalogue.
+
+### Fixed
+- **Catalogue: featured-provider context windows are sourced rather than guessed.** 120 rows across nine providers were resolved from the provider's own API, LiteLLM, or OpenRouter, correcting 91 values. Rows that resisted every source now carry an explicit "context unverified" marker instead of passing silently as fact, so a floor is no longer mistaken for a specification. (The writer can still fall back to a provider default for newly-added rows; that is tracked separately.)
+- **Cloud sync: mistyped flags are refused instead of silently ignored.** A cloud command given an unrecognised flag now errors out rather than proceeding with missing intent.
+- **API: artifact snapshot outcomes are machine-readable.** `GET /v1/sessions/{id}/artifacts` used to answer 404 identically whether a run never requested artifacts, requested them and failed, or wrote an unreadable manifest — the failure itself went only to the daemon's stderr. Each outcome now has its own answer, so an orchestrator no longer has to read server logs to find out what happened. [#191](https://github.com/thClaws/thClaws/issues/191)
+- **Frontend dependencies: four high-severity advisories patched.** Vulnerable packages in the frontend lockfile were updated to their patched versions.
+
+### Changed
+- **Manual: Appendix A is generated from the model catalogue, and now lists context windows.** The hand-maintained version covered 4 of the gateway's 16 providers and had gone two months stale; it is now a view over the catalogue (652 models) carrying each model's context window beside its price. A window nobody published renders as `131k?` rather than as a citation, and a release gate fails if the appendix drifts from the catalogue again.
+- **Manual: Chapter 22 is now a tombstone instead of a deletion.** The retired chapter shows a short notice rather than breaking any existing bookmarks or links into it.
+
+## [0.110.0] — 2026-08-09
+
+Thai PII gets masked before it ever reaches the model, the dashboard shows plan expiry on every workspace card, and a stale context-window guess no longer freezes the catalogue.
+
+### Added
+- **Sensitive-data masking for Thai PII.** A new engine-wide pipeline detects, tokenizes, and masks Thai personally identifiable information — ID numbers, phone numbers, and other sensitive patterns — before the model ever sees it. A Settings toggle controls masking per workspace; when unmasked values are put back into the output, the model is briefed about what it never saw.
+- **Cloud sync numbering and revision tracking.** `/cloud push` and `/cloud pull` now assign incrementing sequence numbers, and `/cloud revision` shows the sync history.
+- **Dashboard: plan expiry on workspace cards.** Each workspace card now shows when its subscription or one-shot plan expires.
+- **Marketplace: last-30-days skill filter.** The marketplace now supports listing skills published in the last 30 days.
+
+### Fixed
+- **Model catalogue: a guessed context window no longer freezes permanently.** A one-time guess from a failed provider probe no longer hard-locks the catalogue entry. [#190](https://github.com/thClaws/thClaws/issues/190)
+- **Sensitive-data masking: false positives reduced and arming corrected.** The Thai PII rules were refined for production use and masking now arms at the correct invocation boundaries.
+- **File rendering: YAML `---` blocks detected anywhere, not just frontmatter.** Frontmatter-style `---` fences inside arbitrary files are now treated as YAML separators instead of being missed.
+- **File rendering: `---` rendered as a horizontal rule, not a setext heading.** A lone `---` line no longer turns the preceding text into an `<h2>`.
+- **Billing: lapsed one-shot plans can be renewed.** A plan that expired while still in the one-shot window is now renewable.
+- **Plugins: conventional directory layouts counted in contribution stats.** Plugin directories following conventional layouts are now tallied correctly.
+
+### Changed
+- **The retired thCompany/Paperclip product line is gone.** The `paperclip-adapter` package source, its technical-manual page, and its public-mirror sync wiring were all removed; references to it were stripped from engine comments and the rest of the manual. The `POST /agent/run` and `GET /v1/agent/info` endpoints it used are unaffected — they stay as generic orchestrator surfaces.
+
+## [0.109.0] — 2026-08-03
+
+Spark Guru lands as a Thai-language DGX assistant that diagnoses and tunes local inference engines, vLLM and llama.cpp get first-class provider support, and the managed browser is now off by default for new workspaces.
+
+### Added
+- **Spark Guru: a Thai DGX assistant with benchmarks, model downloader, and an M3 Training Coach.** The new agent diagnoses your local inference setup — a benchmark tab compares six engines (ollama, DeepSeek V4, Gemma, Qwen 9), a model downloader pulls models with hf_transfer for 20× faster downloads, provider switching and an Inference Engine tab let you reconfigure on the fly, deterministic checkup flags misconfigurations, and the M3 Training Coach walks through lab-doctor, lab-coach, and progress tracking.
+- **First-class vLLM + llama.cpp providers.** Local inference runtimes get proper provider integration; the unprobed Ollama fallback path is dropped.
+- **DGX one-liner installers.** A single command gets a DGX machine up and running with thClaws.
+
+### Changed
+- **Managed browser off by default.** New workspaces start with the browser disabled, and `THCLAWS_BROWSER_ENABLED` lets operators turn it off fleet-wide.
+- **Gateway default model → DeepSeek V4 Flash.**
+
+### Fixed
+- **Sandboxed commands can now access GPUs.** `/dev/nvidia*` and `/dev/dri` are exposed so local inference runs inside the sandbox.
+- **Tutorial Studio: tone marks render correctly on desktop.** The tone mark no longer overlaps sara am in Thai text rendering.
+- **Local OpenAI-compatible providers: no API key required.** Local runtimes skip the key check instead of demanding a dummy value.
+- **Local OpenAI-compatible providers: max_tokens clamped, thinking disabled for tool-calling.** Prevents runaway requests and incompatible parameters in tool-use scenarios.
+- **Model catalogue: Qwen3.8-max priced; Gemini Robotics-ER excluded from chat.**
+
+## [0.108.0] — 2026-07-28
+
+Media Studio gets its biggest update yet with speech mode, resumable renders, and a polished UI, plus chat history now preserves thinking and cost footers across every turn.
+
+### Added
+- **Media Studio: speech mode, renders that survive a reload, and a full UI pass.** Text → Speech is a first-class mode; a submitted video becomes a background job with live elapsed time that keeps being watched after the shell reloads, instead of blocking the panel; the gallery gained audio cards, type filters, search, and a theme that follows the app.
+- **Media Studio: "Enhance" rewrites a prompt on your active model** — translated and filled out for the image model, while text meant to appear *inside* the picture is preserved verbatim (and the rewrite is rejected if it isn't).
+- **Media Studio: the rewrite lands in its own box** — your prompt is never overwritten, and Generate uses the enhanced text only while it has any.
+- **Chat history: each turn now keeps its thinking block and cost footer** when you reopen a conversation.
+
+### Fixed
+- **Media Studio: the viewer's prompt no longer covers the video controls** — it sits below the media, hidden behind a "Show prompt" toggle.
+- **Session Explorer: sessions are listed from the store,** not from a prompt that could go stale or time out.
+- **Chat: the first turn's thinking block and `[tokens: …]` footer no longer disappear when the turn ends.** A redundant session reload was replaying stored history over the live view.
+
+## [0.107.0] — 2026-07-27
+
+The chatbot gets its biggest settings upgrade yet — Plugins and Connectors panels, My Models with bring-your-own-key, and a raft of chat refinements from pinned conversations to slash commands.
+
+### Added
+- **Settings: new Connectors and Plugins panels.** Connectors manages MCP servers — add an HTTP one, see live status and tool counts, remove — and includes the ones installed plugins contribute. Plugins lists installed bundles with what each contributes, and installs from a git or `.zip` URL; skills install from a URL too. The Telegram and Browser-extension placeholders are retired.
+- **My Models is now a real provider/model picker with bring-your-own-key** and a sticky search bar.
+- **Chat history: pin conversations, bulk-delete, rename, and search.**
+- **Chat turns: edit and resend messages, copy code blocks, paste inline images, slash commands, and read-aloud (TTS).**
+- **Turn toolbar: an approvals panel, tool-activity feed, stop button, the signed-in account name, per-model usage stats, and voice settings.**
+- **`.pptx` files now render as slides** in the file viewer instead of dumping extracted text.
+
+### Fixed
+- **Agent SDK `--allowed-tools` / `--disallowed-tools` now gate the MCP bridge,** which was registered after the tool filter ran — same class of bug as the `Task`/`WorkflowRun` fix in v0.106.0.
+- **Agent SDK CLI: the bridge-request prompt is answered during init,** cutting ~65 seconds off the first user turn that references an MCP tool.
+- **GUI Shell: `fileUrl` resolves relative paths** on desktop instead of returning broken links.
+- **Settings panels no longer use body-level dialogs** that the shell sandbox blocks — modals and name-entry fields are now scoped inside each panel.
+- **Settings nav icons have a fixed-width column,** so labels don't jump when switching between sections.
+
+## [0.106.0] — 2026-07-27
+
+Images get where they're going — through Telegram, and through the agent SDK.
+
+### Added
+- **Telegram: a photo reaches the agent instead of vanishing.** Sending a photo used to do nothing at all — no reply, no log line — because Telegram puts a photo's words in `caption` rather than `text`, so even a captioned photo looked textless and was dropped. Photos now travel the same route the GUI's paste path uses, and an uncaptioned one gets a default prompt. Thanks to [@HelloMAF](https://github.com/HelloMAF) for the diagnosis ([#187](https://github.com/thClaws/thClaws/issues/187)).
+
+### Fixed
+- **`agent/*`: a pasted or dragged image reaches the model.** The user turn was serialized as text only, so the image was silently discarded and the model answered as though nothing had been attached ([#185](https://github.com/thClaws/thClaws/issues/185), reported by [@HelloMAF](https://github.com/HelloMAF)).
+- **Windows: no more console flash on every turn under `agent/*`.** The `claude` subprocess is spawned once per turn and was missing `CREATE_NO_WINDOW`, so each message popped a console window that stole focus ([#186](https://github.com/thClaws/thClaws/issues/186), reported by [@HelloMAF](https://github.com/HelloMAF)).
+- **`--allowed-tools` / `--disallowed-tools` now cover `Task` and `WorkflowRun`.** Both are registered after the filter runs — deliberately, so a spawned subagent inherits the already-filtered tool set — which left the two tools themselves exempt from the operator's own lists.
+
+## [0.105.0] — 2026-07-26
+
+Dependency security pass — vulnerable crates out of the shipped binary and the frontend toolchain.
+
+### Security
+- **KMS search index: tantivy 0.22 → 0.26.** tantivy pinned `lru` below 0.16.3, whose `IterMut` violates Stacked Borrows, and `kms_search_index` is compiled into every published binary — so the crate shipped in the artifacts rather than staying a build-time concern.
+- **Frontend: 11 of 12 dependency advisories cleared.** js-yaml, postcss, `@babel/core` and brace-expansion move to patched releases inside their existing majors, and the unused `tiptap-markdown` is dropped — it was the only path pulling linkify-it and markdown-it. The remaining advisory reaches brace-expansion through eslint's `minimatch@3`, which has no patched 1.x release; it is dev-only and never reaches the shipped bundle.
+
+## [0.104.0] — 2026-07-26
+
+Plugins survive a workspace move, per-file cloud-sync divergence, and a catalogue refresh.
+
+### Fixed
+- **Plugins: a plugin's skills, commands, and agents no longer vanish after the workspace is pushed to a hosted workspace or moved on disk.** The registry recorded an absolute install path, so it stopped resolving anywhere else; it's now stored relative to the registry file itself, and an existing absolute entry is repaired on load.
+- **Cloud Sync: divergence is judged per file against each end's own recorded manifest.** A single changed byte on the far end no longer blocks the whole push with `--force` as the only way out — the guard names the files and blocks only on work the other end did.
+- **Serve: the "working" indicator comes back when a browser reconnects mid-turn.**
+
+### Changed
+- **Catalogue: 2026-07-26 refresh — adds the qwen3.7-flash family, priced from the Alibaba international page.**
+
+## [0.103.0] — 2026-07-26
+
+GUI Shell settings suite, cloud sync reliability improvements, and WYSIWYG editor hardening.
+
+### Added
+- **GUI Shell: full settings suite — schedule, heartbeat, skills, knowledge, mode, and profile configuration.**
+- **Cloud Sync: push and pull now preserve empty subfolders.**
+- **Files: Source ⇄ Rich text toggle when editing a `.md` — edit the raw markdown when byte-exact formatting matters.**
+
+### Fixed
+- **Files: WYSIWYG markdown editor destroyed tables, images, HTML comments, `{{…}}` placeholder tokens, and YAML frontmatter on save.**
+- **Cloud Sync: divergence detection now bases off the runner manifest instead of local state, preventing false conflicts.**
+- **Cloud Sync: content directories named `build`, `dist`, or `target` are no longer silently dropped during sync.**
+- **Cloud: bulk sync transfers force HTTP/1.1 to avoid connection failures.**
+- **Files: media controls bar no longer bleeds into other tabs.**
+
+## [0.102.0] — 2026-07-23
+
+White-label GUI Shell with sessions and memory bridge APIs, new RenderSlides built-in tool, plugin .zip installs, and catalogue refresh.
+
+### Added
+- **GUI Shell: white-label chat shell replaces the chatbot example — markdown, chat bubbles, dark theme, sessions history, and memory panel.**
+- **GUI Shell: "Set as default" button on picker cards.**
+- **RenderSlides: new built-in tool relays Marp slide decks to the slide-render service.**
+- **Plugins: install from a local `.zip` file, not just HTTP URLs.**
+
+### Fixed
+- **GUI Shell: settings drawer no longer appears on load and can be closed.**
+- **Multiuser: per-user memory root prevents cross-tenant memory leaks.**
+- **Chat: autocorrect and spellcheck disabled on the chat input.**
+- **RenderSlides: PNG output normalised to `slide-NN.png` (dash separator).**
+- **Media: Gemini pro image model corrected to `gemini-3-pro-image` (was returning 404).**
+
+### Changed
+- **Catalogue: 2026-07-22 model catalogue refresh.**
+
+## [0.101.0] — 2026-07-21
+
+New built-in TextToSpeech tool, MCP plugin-contributed server fixes, plugin install improvements, and catalogue refresh.
+
+### Added
+- **TextToSpeech: new built-in tool powered by Gemini `gemini-3.1-flash-tts-preview`.**
+- **REPL: `/tools` prints a deterministic list of all registered tools.**
+- **Plugins: install from a local folder path, `--force` reinstall, and self-heal orphaned plugin directories.**
+
+### Fixed
+- **Media: TextToSpeech tool now registers correctly in GUI, session, and headless paths.**
+- **MCP: `/mcp reauth` resolves plugin-contributed servers, and `/mcp list` includes them on GUI and server.**
+
+### Changed
+- **Catalogue: kimi-k3 updated to 1M-context window, AtlasCloud added as a kimi-k3 provider, dead and free-tier models pruned.**
+
+## [0.100.1] — 2026-07-19
+
+KMS project-scoping fix — unqualified create calls default to project scope and the research tool passes scope explicitly.
+
+### Fixed
+- **KMS: unqualified create calls now default to project scope, preventing cross-scope duplicate knowledge entries, and the research tool passes `scope:"project"` explicitly.**
+
+## [0.100.0] — 2026-07-17
+
+Windows GUI Shell bridge inline and python3 PATH fix.
+
+### Fixed
+- **Windows: the GUI Shell bridge script is inlined so custom tabs load without a fetch round-trip, and a python3 PATH shim is injected at startup so bundled tools resolve correctly.**
+
+## [0.99.0] — 2026-07-17
+
+Tutorial Studio chapter context menus and tab reattach, background-job health reporting, and cloud sync timeout fixes.
+
+### Added
+- **Tutorial Studio: right-click a chapter to rename or delete via a context menu.**
+- **Tutorial Studio: reopening a closed tab re-attaches to its running background job instead of starting fresh.**
+- **Serve: the `/healthz` endpoint reports busy while a detached background job is running.**
+
+### Fixed
+- **Tutorial Studio: the job runner strips `--` separators before re-spawning a background job.**
+- **Cloud sync: push and pull switch to a no-total-timeout client so long-running transfers don't fail spuriously.**
+
+## [0.98.0] — 2026-07-17
+
+Tutorial Studio batch workflows, Book Author drafting improvements, Moonshot Kimi K3 pricing, and a tier-s memory bump.
+
+### Added
+- **Tutorial Studio: a book-to-tutorial flow — per-slide layout picker, GUI buttons for book and prose imports.**
+- **Tutorial Studio: batch voice-over picker and a Build-all button for chapter videos.**
+- **Tutorial Studio: drafting now gives each chapter whole-course context, and prose files sort by name.**
+- **Book Author: the Idea form auto-fills when re-entering an existing book.**
+- **Pricing: Moonshot Kimi K3 model ($3 input / $15 output per million tokens).**
+- **Runner: tier-s memory limit raised from 1 GiB to 2 GiB.**
+- **Cloud sync: push and pull stream through temp files, sync cap raised to 10 GiB.**
+
+### Fixed
+- **GUI Shell: an empty asset path now defaults to `index.html` instead of failing. [#183](https://github.com/thClaws/thClaws/issues/183)**
+- **UI: streamed slash-command output is folded into a single chat bubble instead of splitting across several.**
+- **Cloud sync: `--force-rebind` now implies `--force` on push and pull.**
+- **Book Author: fails gracefully when draft staging is missing, and stale staging is cleared on startup.**
+
+## [0.97.0] — 2026-07-15
+
+New BYOK provider, prompt history in Chat, global copy selection, and a GFM table rendering fix.
+
+### Added
+- **9router: a self-hosted BYOK provider with an OpenAI-compatible API.**
+- **Chat: bash-style prompt history, now shared with Terminal.**
+- **Copy: Ctrl/Cmd+C copies a selection everywhere — Chat, Terminal, and agent shells.**
+- **GUI Shell: GFM tables now render in the shared chat component.**
+
+### Fixed
+- **Doc tools: miscounted GFM table delimiter rows are repaired before rendering.**
+
+## [0.96.0] — 2026-07-15
+
+New BYOK provider, catalogue additions, and fixes for bash cancellation and app layout.
+
+### Added
+- **Atlas Cloud: a new BYOK provider with an OpenAI-compatible API, surfaced as a managed key in Settings.**
+- **Catalogue: QwenCloud and ThaiLLM model lists are now included.**
+
+### Fixed
+- **Bash: a turn cancel now kills the in-flight process, not just its timeout.**
+- **UI: the app root is pinned to the viewport top and descendant scroll containers use `overflow-clip`, preventing the navbar from scrolling off-screen and inner scroll from shifting the app viewport.**
+
+## [0.95.0] — 2026-07-15
+
+Research engine improvements, KMS graph toggle, and Files-tab context-menu actions.
+
+### Added
+- **KMS graph: a toggle hides orphan (uncited) source nodes from the graph view.**
+- **Files tab: "Translate" added to the context menu for `.md` files.**
+- **Files tab: "Summarize" added to the context menu for `.md` files.**
+- **GUI shell: the chat transcript is now restored when reconnecting to a chat-first shell.**
+- **Marketplace: Gmail MCP (community, ISC) added to the catalog.**
+- **Subagent: cross-provider model pins are now allowed when the pinned provider is usable.**
+
+### Fixed
+- **Research: the ## Sources linker for graph page→source edges is now deterministic.** The linking order previously varied between runs.
+- **Research: "auto" depth mode is now actually adaptive.** It honours the max_iter setting (6) instead of ignoring it and falling back to a non-adaptive strategy.
+- **Engine: `/cloud push` and `/cloud pull` now hard-error when the working directory is unreadable,** instead of failing silently.
+- **Session list: subagent session files are no longer listed as user sessions.**
+- **Workflow: the parallel fan-out cap is decoupled from the CPU core count.** It previously capped at the number of cores regardless of the intended concurrency.
+
+### Changed
+- **Research: worker roles (fetcher, source-archiver) now run in parallel instead of sequentially.**
+- **Research: worker roles are pinned to deepseek-v4-flash for better performance.**
+
 ## [0.94.0] — 2026-07-13
 
 Plan-mode and KMS sidebar fixes.

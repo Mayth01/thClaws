@@ -353,6 +353,10 @@ pub enum SlashCommand {
         id: String,
     },
     Mcp,
+    /// `/tools` — deterministic dump of the actually-registered tools
+    /// (ground truth from the ToolRegistry, gate/env filtered), so users
+    /// don't rely on the model's prose enumeration.
+    Tools,
     McpAdd {
         name: String,
         url: String,
@@ -387,6 +391,7 @@ pub enum SlashCommand {
     PluginInstall {
         url: String,
         user: bool,
+        force: bool,
     },
     PluginRemove {
         name: String,
@@ -877,6 +882,9 @@ pub enum CloudSlash {
         force_rebind: bool,
         force: bool,
     },
+    /// `/cloud revision [<slug>]` — print the sync revision each end is on,
+    /// without moving a byte. Read-only: it won't wake a paused workspace.
+    Revision { workspace: Option<String> },
     /// `/cloud pull […]` — mirror a hosted cloud workspace DOWN to the cwd.
     Pull {
         delete: bool,
@@ -921,19 +929,24 @@ fn parse_plugin_subcommand(cmd: &str, args: &str) -> SlashCommand {
         "install" => {
             let mut parts: Vec<&str> = rest.split_whitespace().collect();
             let mut user = false;
-            if parts.first().copied() == Some("--user") {
-                user = true;
-                parts.remove(0);
-            } else if parts.first().copied() == Some("--project") {
+            let mut force = false;
+            loop {
+                match parts.first().copied() {
+                    Some("--user") => user = true,
+                    Some("--project") => {}
+                    Some("--force") | Some("-f") => force = true,
+                    _ => break,
+                }
                 parts.remove(0);
             }
             match parts.as_slice() {
                 [url] => SlashCommand::PluginInstall {
                     url: (*url).to_string(),
                     user,
+                    force,
                 },
                 _ => SlashCommand::Unknown(
-                    "usage: /plugin install [--user] <name-or-git-url-or-.zip>".into(),
+                    "usage: /plugin install [--user] [--force] <name-or-git-url-or-.zip>".into(),
                 ),
             }
         }
@@ -1677,6 +1690,7 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
         "rename" => SlashCommand::Rename(args.to_string()),
         "research" => parse_research_subcommand(args),
         "mcp" => parse_mcp_subcommand(args),
+        "tools" | "tool" => SlashCommand::Tools,
         "plugin" | "plugins" => parse_plugin_subcommand(cmd, args),
         "tasks" | "todo" => SlashCommand::Tasks,
         "context" => SlashCommand::Context,
@@ -1898,6 +1912,59 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
     })
 }
 
+/// Smart-dash tolerance: terminals / IMEs can turn "--" into an em (—) or en
+/// (–) dash. Normalize before flag parsing.
+fn normalize_dashes(rest: &str) -> String {
+    rest.replace(['—', '–'], "--")
+}
+
+/// Reject a dash-prefixed token we don't recognise, instead of treating it as
+/// a workspace slug (or ignoring it outright). A silently-swallowed
+/// `--dryrun` used to run a REAL push — the safety word not being spelled
+/// exactly meant no safety at all, with no hint that anything was wrong.
+///
+/// `--workspace=<slug>` counts as known: it's the form users type, and
+/// rejecting it while accepting `--workspace <slug>` would trade one silent
+/// surprise for a confusing one.
+fn reject_unknown_flags(toks: &[&str], allowed: &[&str]) -> Option<String> {
+    let bad = toks.iter().find(|t| {
+        let Some(name) = t.strip_prefix('-') else {
+            return false;
+        };
+        // A bare "-" or a slug never starts with a dash; anything that does is
+        // meant to be a flag.
+        if name.is_empty() {
+            return true;
+        }
+        let base = t.split_once('=').map(|(k, _)| k).unwrap_or(t);
+        !allowed.contains(&base)
+    })?;
+    Some(format!(
+        "unknown option '{bad}' — valid here: {}. Nothing was run; a mistyped flag is not treated as a workspace name.",
+        allowed.join(", ")
+    ))
+}
+
+/// Target workspace for the sync subcommands: `--workspace <slug>` or the
+/// first positional (non-flag) token, so `/cloud push <slug>` works without
+/// the flag. Shared by push/pull/revision so all three name a workspace the
+/// same way.
+fn parse_workspace_target(toks: &[&str]) -> Option<String> {
+    toks.iter()
+        .find_map(|t| t.strip_prefix("--workspace=").map(|v| v.to_string()))
+        .or_else(|| {
+            toks.iter()
+                .position(|t| *t == "--workspace")
+                .and_then(|i| toks.get(i + 1))
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            toks.iter()
+                .find(|t| !t.starts_with('-'))
+                .map(|s| s.to_string())
+        })
+}
+
 /// Parse `/cloud <subcommand>` — `list [--mine]` / `status`. URL +
 /// token come from settings.json::cloud.url + the secrets backend, both
 /// editable via Settings → thClaws.cloud or the CLI's `cloud login`.
@@ -1924,30 +1991,44 @@ fn parse_cloud_subcommand(args: &str) -> SlashCommand {
         }
         "publish" => SlashCommand::Cloud(CloudSlash::Publish),
         "unbind" => SlashCommand::Cloud(CloudSlash::Unbind),
-        "push" | "pull" => {
-            // Smart-dash tolerance: terminals / IMEs can turn "--" into an em (—)
-            // or en (–) dash. Normalize before flag parsing.
-            let norm = rest.replace('—', "--").replace('–', "--");
+        // `rev` because this is a thing you check often and mid-flow.
+        "revision" | "rev" => {
+            let norm = normalize_dashes(rest);
             let toks: Vec<&str> = norm.split_whitespace().collect();
+            if let Some(err) = reject_unknown_flags(&toks, &["--workspace"]) {
+                return SlashCommand::Unknown(err);
+            }
+            SlashCommand::Cloud(CloudSlash::Revision {
+                workspace: parse_workspace_target(&toks),
+            })
+        }
+        "push" | "pull" => {
+            let norm = normalize_dashes(rest);
+            let toks: Vec<&str> = norm.split_whitespace().collect();
+            if let Some(err) = reject_unknown_flags(
+                &toks,
+                &[
+                    "--delete",
+                    "--dry-run",
+                    "--force",
+                    "--force-rebind",
+                    "--workspace",
+                ],
+            ) {
+                return SlashCommand::Unknown(err);
+            }
             let has = |f: &str| toks.iter().any(|t| *t == f);
             let delete = has("--delete");
             let dry_run = has("--dry-run");
             let force_rebind = has("--force-rebind");
             // `--force` skips the divergence guard (overwrite the other end's
-            // newer changes). Distinct from `--force-rebind` (pairing check).
-            let force = has("--force");
-            // Target workspace: `--workspace <slug>` or the first positional
-            // (non-flag) token, so `/cloud push <slug>` works without the flag.
-            let workspace = toks
-                .iter()
-                .position(|t| *t == "--workspace")
-                .and_then(|i| toks.get(i + 1))
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    toks.iter()
-                        .find(|t| !t.starts_with("--"))
-                        .map(|s| s.to_string())
-                });
+            // newer changes). `--force-rebind` bypasses the binding/identity
+            // check — and since deliberately re-pointing a folder at a
+            // workspace *is* an overwrite, it's a superset that implies
+            // `--force` too. Users reasonably expect `--force-rebind` to push
+            // (or pull) through in any case, including over divergence.
+            let force = has("--force") || force_rebind;
+            let workspace = parse_workspace_target(&toks);
             if sub == "push" {
                 SlashCommand::Cloud(CloudSlash::Push {
                     delete,
@@ -1969,7 +2050,7 @@ fn parse_cloud_subcommand(args: &str) -> SlashCommand {
         other => SlashCommand::Unknown(format!(
             "unknown cloud subcommand: '{other}' \
              (try: /cloud status, /cloud list [--mine], /cloud get <slug>, \
-             /cloud publish, /cloud unbind, \
+             /cloud publish, /cloud unbind, /cloud revision, \
              /cloud push|pull [<slug>] [--delete] [--dry-run] [--force-rebind] [--force])"
         )),
     }
@@ -3956,6 +4037,7 @@ pub fn render_help() -> &'static str {
      /rename [NAME]    Rename the current session (no arg clears the title)\n  \
      /memory           List memory entries\n  \
      /memory read NAME Show a memory entry by name\n  \
+     /tools            List the tools actually registered this session\n  \
      /mcp              List active MCP servers and their tools\n  \
      /mcp add [--user] <name> <url> [--header \"K: V\"]\n  \
                        Register a remote (HTTP) MCP server. Writes to\n  \
@@ -4084,6 +4166,9 @@ pub fn render_help() -> &'static str {
      /cloud unbind        Detach the folder's agent uuid — lets you\n  \
      \x20                   /cloud get a DIFFERENT agent here, or\n  \
      \x20                   /cloud publish it as a new (forked) entry.\n  \
+     /cloud revision      Show the sync revision this folder and its\n  \
+     \x20                   hosted workspace are each on. Read-only —\n  \
+     \x20                   never wakes a paused workspace.\n  \
      \x20                   (Configure URL + token via Settings →\n  \
      \x20                   thClaws.cloud; mint tokens at /dashboard.)\n\n  \
      ! <command>       Run a shell command directly (e.g. ! git status)"
@@ -4166,11 +4251,32 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
             // `mcp__thclaws__Bash`, … instead of Claude Code's
             // Write/Bash/etc. Solves the long-standing UX gap
             // where KMS / Memory tools were unreachable on agent/*.
-            let tools = crate::providers::agent_sdk::AgentSdkProvider::with_default_thclaws_tools();
+            let mut bridge =
+                crate::providers::agent_sdk::AgentSdkProvider::default_bridge_registry();
+            // The bridge is a second, independent registry — the
+            // operator's --allowed-tools / --disallowed-tools were
+            // applied to the agent's registry only, so under agent/* a
+            // run restricted to `Read` still advertised Bash, Write and
+            // Edit over the bridge and the model could call them. Apply
+            // the same lists here.
+            for name in bridge
+                .names()
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+            {
+                if !tool_passes_filters(
+                    &name,
+                    config.allowed_tools.as_deref(),
+                    config.disallowed_tools.as_deref(),
+                ) {
+                    bridge.remove(&name);
+                }
+            }
             return Ok(Arc::new(
                 crate::providers::agent_sdk::AgentSdkProvider::new()
                     .with_bin(bin)
-                    .with_tools(tools),
+                    .with_tools(Arc::new(bridge)),
             ));
         }
         ProviderKind::Ollama => {
@@ -4206,6 +4312,29 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
                 OpenAIProvider::new("lm-studio".to_string())
                     .with_base_url(url)
                     .with_strip_model_prefix("lmstudio/"),
+            ));
+        }
+        ProviderKind::VLlm | ProviderKind::LlamaCpp => {
+            // Self-hosted OpenAI-compatible servers. Auth is off by default
+            // (vLLM only checks a key when launched with --api-key), so send
+            // a placeholder — the OpenAI client always emits an
+            // Authorization header and both servers ignore it when unset.
+            // Honors the per-kind base-URL env, then the Settings-editable
+            // default.
+            let (env_var, fallback, prefix) = match kind {
+                ProviderKind::VLlm => ("VLLM_BASE_URL", "http://localhost:8000/v1", "vllm/"),
+                _ => ("LLAMACPP_BASE_URL", "http://localhost:8080/v1", "llamacpp/"),
+            };
+            let base = std::env::var(env_var).unwrap_or_else(|_| fallback.to_string());
+            let url = if base.ends_with("/chat/completions") {
+                base
+            } else {
+                format!("{}/chat/completions", base.trim_end_matches('/'))
+            };
+            return Ok(Arc::new(
+                OpenAIProvider::new("local-no-auth".to_string())
+                    .with_base_url(url)
+                    .with_strip_model_prefix(prefix),
             ));
         }
         ProviderKind::ChatGptCodex => {
@@ -4253,6 +4382,11 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
         {
             String::from("gateway-placeholder")
         }
+        // OpenAI-compatible endpoints are commonly local runtimes (vLLM /
+        // llama.cpp / SGLang / Atlas) with no auth. The OpenAI client always
+        // sends *some* Authorization header, so a placeholder is harmless —
+        // never block a local compat endpoint on a missing key.
+        None if matches!(kind, ProviderKind::OpenAICompat) => String::from("local-no-auth"),
         None => {
             let envar = kind.api_key_env().unwrap_or("<none>");
             return Err(Error::Config(format!(
@@ -4294,6 +4428,68 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
                 }
             }
             Ok(Arc::new(provider))
+        }
+        ProviderKind::AtlasCloud => {
+            // Atlas Cloud exposes an OpenAI-compatible LLM API. Model ids
+            // use the `atlascloud/<id>` routing prefix locally, stripped
+            // before the upstream request so Atlas sees ids such as
+            // `qwen/qwen3.5-flash` or `deepseek-ai/deepseek-v4-pro`.
+            let (key, url) = compat_endpoint(
+                config,
+                kind,
+                "ATLASCLOUD_BASE_URL",
+                "https://api.atlascloud.ai/v1",
+                api_key,
+            );
+            Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("atlascloud/"),
+            ))
+        }
+        ProviderKind::MetaAi => {
+            // Meta AI (api.meta.ai) — OpenAI-compatible chat/completions.
+            // BYOK only: there is no gateway segment for it, so a hosted
+            // workspace without META_API_KEY simply cannot reach it.
+            //
+            // muse-spark reasons before answering and bills that to the same
+            // budget as the reply — "2+2" spends ~257 reasoning tokens for an
+            // 11-token answer. Too small a max_tokens returns HTTP 200 with
+            // empty content and finish_reason=length, which reads like a
+            // broken provider rather than an exhausted budget.
+            let (key, url) = compat_endpoint(
+                config,
+                kind,
+                "META_BASE_URL",
+                "https://api.meta.ai/v1",
+                api_key,
+            );
+            Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("meta/"),
+            ))
+        }
+        ProviderKind::NineRouter => {
+            // 9router (github.com/decolua/9router) — self-hosted OpenAI-
+            // compatible router/gateway (default localhost:20128). Model ids
+            // use the `9router/<alias>/<model>` routing prefix locally; the
+            // `9router/` prefix is stripped before the request so 9router sees
+            // `<alias>/<model>` (e.g. `kr/claude-sonnet-4.5`), which its model
+            // resolver splits on the first `/`. BYOK — the user runs the
+            // instance and supplies NINEROUTER_API_KEY.
+            let (key, url) = compat_endpoint(
+                config,
+                kind,
+                "NINEROUTER_BASE_URL",
+                "http://localhost:20128/v1",
+                api_key,
+            );
+            Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("9router/"),
+            ))
         }
         ProviderKind::TokenRouter => {
             // TokenRouter (tokenrouter.com) — OpenAI-compatible unified
@@ -4619,6 +4815,8 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
         ProviderKind::Ollama
         | ProviderKind::OllamaAnthropic
         | ProviderKind::LMStudio
+        | ProviderKind::VLlm
+        | ProviderKind::LlamaCpp
         | ProviderKind::AgentSdk
         | ProviderKind::ChatGptCodex => {
             unreachable!("handled above")
@@ -4659,10 +4857,13 @@ impl Provider for NoProviderPlaceholder {
 /// key) doesn't crash the app — the user ends up on whichever provider
 /// is actually configured, with a yellow warning explaining the swap.
 ///
-/// Fallback order picks providers that don't need auth first (Ollama
-/// variants), then hosted providers in an order that usually matches
-/// user preference. If *nothing* is available, returns `None` so the
-/// caller can start the REPL in a degraded state where the user is
+/// Fallback order is local-only (Ollama variants) and every entry is
+/// probed before it's offered — a user with no key and no local runtime
+/// gets `None` and an actionable error, not a swap to something that
+/// isn't installed. Nothing here is persisted: the swap lives in the
+/// caller's in-memory `AppConfig`, so `settings.json` and any `--model`
+/// override survive untouched. If *nothing* is available, returns `None`
+/// so the caller can start the REPL in a degraded state where the user is
 /// prompted to configure a key before the first turn.
 pub async fn build_provider_with_fallback(
     config: &mut AppConfig,
@@ -4712,7 +4913,7 @@ pub async fn build_provider_with_fallback(
     config.model = original;
     (None, Some(
         format!(
-            "no usable LLM provider for `{}` and no local fallback (Ollama / LMStudio) reachable. Set an API key via Settings → Provider API keys, run `/model <provider>/<model>` to switch, or start a local runtime (see Chapter 2).",
+            "no usable LLM provider for `{}` and no local fallback (Ollama / LMStudio / vLLM / llama.cpp) reachable. Set an API key via Settings → Provider API keys, run `/model <provider>/<model>` to switch, or start a local runtime (see Chapter 2).",
             config.model
         ),
     ))
@@ -4849,6 +5050,9 @@ pub async fn run_print_mode_with(
     verbose: bool,
     save_session: bool,
 ) -> Result<()> {
+    // Both binaries call THIS, not the `run_print_mode` wrapper — a hook on
+    // the wrapper armed nothing and `-p` shipped PII unmasked.
+    config.apply_process_globals();
     let cwd = std::env::current_dir()?;
 
     let mut tool_registry = ToolRegistry::with_builtins();
@@ -4858,6 +5062,8 @@ pub async fn run_print_mode_with(
     if config.image_tools_enabled {
         tool_registry.register(Arc::new(crate::tools::TextToImageTool));
         tool_registry.register(Arc::new(crate::tools::ImageToImageTool));
+        tool_registry.register(Arc::new(crate::tools::TextToSpeechTool));
+        tool_registry.register(Arc::new(crate::tools::RenderSlidesTool));
         tool_registry.register(Arc::new(crate::tools::TextToVideoTool));
         tool_registry.register(Arc::new(crate::tools::ImageToVideoTool));
         tool_registry.register(Arc::new(crate::tools::MediaJobStatusTool));
@@ -5265,6 +5471,8 @@ pub async fn run_agent_workflow(
     if config.image_tools_enabled && !dry_tools {
         tool_registry.register(Arc::new(crate::tools::TextToImageTool));
         tool_registry.register(Arc::new(crate::tools::ImageToImageTool));
+        tool_registry.register(Arc::new(crate::tools::TextToSpeechTool));
+        tool_registry.register(Arc::new(crate::tools::RenderSlidesTool));
         tool_registry.register(Arc::new(crate::tools::TextToVideoTool));
         tool_registry.register(Arc::new(crate::tools::ImageToVideoTool));
         tool_registry.register(Arc::new(crate::tools::MediaJobStatusTool));
@@ -5434,12 +5642,32 @@ fn refresh_repl_system_prompt(
 
 /// Interactive REPL. Reads from stdin via `rustyline`, streams assistant
 /// output live, handles slash commands. Runs until `/quit`, EOF, or Ctrl-C.
+/// Whether `name` survives the operator's `--allowed-tools` /
+/// `--disallowed-tools`. An absent list means "no restriction"; an
+/// allow-list that doesn't name the tool removes it, and the deny-list
+/// wins over the allow-list.
+///
+/// Split out because Task and WorkflowRun are registered *after* the
+/// main filter pass (deliberately — the subagent has to inherit the
+/// already-filtered `base_tools`), so they need the same rules applied
+/// separately, and that pass sits too deep inside `run_repl` to test.
+fn tool_passes_filters(
+    name: &str,
+    allowed: Option<&[String]>,
+    disallowed: Option<&[String]>,
+) -> bool {
+    if disallowed.is_some_and(|d| d.iter().any(|t| t == name)) {
+        return false;
+    }
+    allowed.is_none_or(|a| a.iter().any(|t| t == name))
+}
+
 pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     // Push the configured stream-chunk timeout into the providers'
     // global atomic. Same hook the GUI/serve worker uses at boot —
     // ensures CLI users get the configurable timeout too (default
     // 120s, override via `stream_chunk_timeout_secs` in settings.json).
-    crate::providers::set_stream_chunk_timeout_secs(config.stream_chunk_timeout_secs);
+    config.apply_process_globals();
 
     let cwd = std::env::current_dir()?;
     // Keep `memory_store` around for the `/memory list/show/dump/...`
@@ -5473,6 +5701,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     if config.image_tools_enabled {
         tool_registry.register(Arc::new(crate::tools::TextToImageTool));
         tool_registry.register(Arc::new(crate::tools::ImageToImageTool));
+        tool_registry.register(Arc::new(crate::tools::TextToSpeechTool));
+        tool_registry.register(Arc::new(crate::tools::RenderSlidesTool));
         tool_registry.register(Arc::new(crate::tools::TextToVideoTool));
         tool_registry.register(Arc::new(crate::tools::ImageToVideoTool));
         tool_registry.register(Arc::new(crate::tools::MediaJobStatusTool));
@@ -5671,6 +5901,9 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     };
     let approver = ReplApprover::new();
 
+    // (see `tool_passes_filters` for the post-registration pass that
+    // applies these same lists to Task / WorkflowRun.)
+    //
     // M6.33 SUB3: tool filtering MUST run BEFORE registering the Task
     // tool — otherwise the subagent's `base_tools` snapshot includes
     // tools the parent was forbidden from using, so a model that
@@ -5793,6 +6026,24 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
             config.model.clone(),
             Some(subagent_arc),
         )));
+    }
+
+    // Task and WorkflowRun are registered AFTER the filter above — which
+    // is deliberate (the subagent must inherit the already-filtered
+    // base_tools, see M6.33 SUB3) but left these two exempt from the
+    // operator's own restriction. `--allowed-tools ''` still handed the
+    // model both, and in one-shot print mode a turn spent calling one is
+    // a turn that produces no text: `scripts/changelog-stub.sh` came
+    // back empty three releases running. Re-apply the lists to just
+    // these names, after the fact.
+    for name in ["Task", "WorkflowRun"] {
+        if !tool_passes_filters(
+            name,
+            config.allowed_tools.as_deref(),
+            config.disallowed_tools.as_deref(),
+        ) {
+            tool_registry.remove(name);
+        }
     }
 
     // If a team exists, inject lead coordination rules into the system prompt.
@@ -7979,7 +8230,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         }
                     }
                 }
-                SlashCommand::PluginInstall { url, user } => {
+                SlashCommand::PluginInstall { url, user, force } => {
                     // Allow `/plugin install <name>` to resolve a
                     // marketplace slug to its install_url. If `url`
                     // already looks like a URL, this is a no-op.
@@ -7988,7 +8239,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         println!("{COLOR_YELLOW}{msg}{COLOR_RESET}");
                         continue;
                     }
-                    match crate::plugins::install(&effective_url, user).await {
+                    match crate::plugins::install(&effective_url, user, force).await {
                         Ok(plugin) => {
                             let manifest = plugin.manifest().ok();
                             let scope = if user { "user" } else { "project" };
@@ -8528,6 +8779,19 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         Err(e) => {
                             println!("{COLOR_YELLOW}[mcp] reauth failed: {e}{COLOR_RESET}");
                         }
+                    }
+                }
+                SlashCommand::Tools => {
+                    let defs = agent.tool_defs();
+                    println!("{COLOR_DIM}{} tools available:{COLOR_RESET}", defs.len());
+                    for d in &defs {
+                        let desc = d.description.lines().next().unwrap_or("").trim();
+                        let desc: String = if desc.chars().count() > 90 {
+                            format!("{}…", desc.chars().take(89).collect::<String>())
+                        } else {
+                            desc.to_string()
+                        };
+                        println!("{COLOR_DIM}  {} — {}{COLOR_RESET}", d.name, desc);
                     }
                 }
                 SlashCommand::Mcp => {
@@ -9639,12 +9903,14 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     }
                 }
                 SlashCommand::KmsNew { name, project } => {
-                    let scope = if project {
-                        crate::kms::KmsScope::Project
+                    // Default (project) reuses an existing same-named KMS in
+                    // any scope; `--user` stays an explicit global opt-in.
+                    let res = if project {
+                        crate::kms::ensure_default(&name)
                     } else {
-                        crate::kms::KmsScope::User
+                        crate::kms::create(&name, crate::kms::KmsScope::User)
                     };
-                    match crate::kms::create(&name, scope) {
+                    match res {
                         Ok(k) => println!(
                             "{COLOR_DIM}created KMS '{}' ({}) → {}{COLOR_RESET}",
                             k.name,
@@ -11091,8 +11357,11 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             }
                         }
                         CloudSlash::Get { slug } => {
+                            let cwd = std::env::current_dir()
+                                .unwrap_or_else(|_| std::path::PathBuf::from("."));
                             let lines = crate::cloud::cmd::get_into_cwd_lines(
                                 slug.clone(),
+                                &cwd,
                                 None,
                                 cloud_cfg.as_ref(),
                             )
@@ -11120,7 +11389,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             }
                         }
                         CloudSlash::Publish => {
+                            let cwd = std::env::current_dir()
+                                .unwrap_or_else(|_| std::path::PathBuf::from("."));
                             for line in crate::cloud::cmd::publish_cwd_lines(
+                                &cwd,
                                 None,
                                 cloud_cfg.as_ref(),
                             )
@@ -11134,15 +11406,33 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 println!("{line}");
                             }
                         }
+                        CloudSlash::Revision { workspace } => {
+                            match std::env::current_dir() {
+                                Ok(cwd) => {
+                                    for line in crate::cloud::cmd::revision_lines(&cwd, None, cloud_cfg.as_ref(), workspace.as_deref()).await {
+                                        println!("{line}");
+                                    }
+                                }
+                                Err(e) => println!("/cloud revision: can't read cwd: {e}"),
+                            }
+                        }
                         CloudSlash::Push { delete, dry_run, workspace, force_rebind, force } => {
-                            let cwd = std::env::current_dir().unwrap_or_default();
-                            let opts = crate::cloud::cmd::SyncOpts { delete, dry_run, workspace, force_rebind, force };
-                            crate::cloud::cmd::push_streaming(&cwd, None, cloud_cfg.as_ref(), opts, &mut |line| println!("{line}")).await;
+                            match std::env::current_dir() {
+                                Ok(cwd) => {
+                                    let opts = crate::cloud::cmd::SyncOpts { delete, dry_run, workspace, force_rebind, force };
+                                    crate::cloud::cmd::push_streaming(&cwd, None, cloud_cfg.as_ref(), opts, &mut |line| println!("{line}")).await;
+                                }
+                                Err(e) => println!("push failed: can't read cwd: {e}"),
+                            }
                         }
                         CloudSlash::Pull { delete, dry_run, workspace, force_rebind, force } => {
-                            let cwd = std::env::current_dir().unwrap_or_default();
-                            let opts = crate::cloud::cmd::SyncOpts { delete, dry_run, workspace, force_rebind, force };
-                            crate::cloud::cmd::pull_streaming(&cwd, None, cloud_cfg.as_ref(), opts, &mut |line| println!("{line}")).await;
+                            match std::env::current_dir() {
+                                Ok(cwd) => {
+                                    let opts = crate::cloud::cmd::SyncOpts { delete, dry_run, workspace, force_rebind, force };
+                                    crate::cloud::cmd::pull_streaming(&cwd, None, cloud_cfg.as_ref(), opts, &mut |line| println!("{line}")).await;
+                                }
+                                Err(e) => println!("pull failed: can't read cwd: {e}"),
+                            }
                         }
                     }
                 }
@@ -12161,6 +12451,73 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `--allowed-tools ''` parses to `Some([""])` (app.rs splits the
+    /// empty string), which must mean "nothing survives" — the case
+    /// `scripts/changelog-stub.sh` relies on to get a tool-free
+    /// one-shot generation.
+    #[test]
+    /// The agent/* SDK bridge is a SECOND registry, built fresh in
+    /// `build_provider`. The operator's lists were only ever applied to
+    /// the agent's own registry, so a run restricted to `Read` still
+    /// advertised `mcp__thclaws__Bash` / `Write` / `Edit` to the model.
+    /// Same predicate now gates both.
+    #[test]
+    fn bridge_registry_honours_the_operator_lists() {
+        let full = crate::providers::agent_sdk::AgentSdkProvider::default_bridge_registry();
+        let names: Vec<String> = full.names().iter().map(|s| s.to_string()).collect();
+        assert!(names.iter().any(|n| n == "Bash"), "baseline has Bash");
+        assert!(names.iter().any(|n| n == "Read"), "baseline has Read");
+
+        let allow_read = vec!["Read".to_string()];
+        let kept: Vec<&String> = names
+            .iter()
+            .filter(|n| tool_passes_filters(n, Some(&allow_read), None))
+            .collect();
+        assert_eq!(kept, vec!["Read"], "allow-list keeps only what it names");
+
+        let deny = vec!["Bash".to_string(), "Write".to_string()];
+        let kept: Vec<&String> = names
+            .iter()
+            .filter(|n| tool_passes_filters(n, None, Some(&deny)))
+            .collect();
+        assert!(!kept.iter().any(|n| *n == "Bash" || *n == "Write"));
+        assert!(kept.iter().any(|n| *n == "Read"), "unrelated tools survive");
+    }
+
+    #[test]
+    fn tool_filters_govern_task_and_workflow_run() {
+        let empty_allow = vec![String::new()];
+        assert!(!tool_passes_filters("Task", Some(&empty_allow), None));
+        assert!(!tool_passes_filters(
+            "WorkflowRun",
+            Some(&empty_allow),
+            None
+        ));
+
+        // No lists at all → unrestricted.
+        assert!(tool_passes_filters("Task", None, None));
+
+        // An allow-list keeps only what it names.
+        let allow_read = vec!["Read".to_string()];
+        assert!(!tool_passes_filters("Task", Some(&allow_read), None));
+        let allow_task = vec!["Read".to_string(), "Task".to_string()];
+        assert!(tool_passes_filters("Task", Some(&allow_task), None));
+        assert!(!tool_passes_filters("WorkflowRun", Some(&allow_task), None));
+
+        // Deny wins over allow.
+        let deny_task = vec!["Task".to_string()];
+        assert!(!tool_passes_filters(
+            "Task",
+            Some(&allow_task),
+            Some(&deny_task)
+        ));
+        assert!(tool_passes_filters(
+            "Task",
+            None,
+            Some(&vec!["Bash".into()])
+        ));
+    }
+
     #[test]
     fn cloud_push_pull_positional_slug_and_em_dash() {
         // positional slug (no --workspace)
@@ -12267,6 +12624,146 @@ mod tests {
         assert_eq!(parse_slash("/quit"), Some(SlashCommand::Quit));
         assert_eq!(parse_slash("/q"), Some(SlashCommand::Quit));
         assert_eq!(parse_slash("/exit"), Some(SlashCommand::Quit));
+    }
+
+    #[test]
+    fn parse_slash_cloud_rejects_a_mistyped_flag_instead_of_running() {
+        // The one that motivated this: `--dryrun` used to be swallowed and
+        // the push ran for real. A typo in the safety word must not silently
+        // mean "no safety".
+        for input in [
+            "/cloud push --dryrun",
+            "/cloud pull --dry_run",
+            "/cloud push --forcerebind",
+            "/cloud push -delete",
+            "/cloud rev --delete", // valid flag, wrong subcommand
+        ] {
+            match parse_slash(input) {
+                Some(SlashCommand::Unknown(msg)) => {
+                    assert!(msg.contains("unknown option"), "{input:?} → {msg}");
+                    assert!(
+                        msg.contains("Nothing was run"),
+                        "the message must say nothing happened: {msg}"
+                    );
+                }
+                other => panic!("{input:?} should have been refused, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_slash_cloud_still_accepts_every_real_flag_form() {
+        // Guard against the rejection being over-eager.
+        let ok = |input: &str| match parse_slash(input) {
+            Some(SlashCommand::Cloud(c)) => c,
+            other => panic!("{input:?} should have parsed, got {other:?}"),
+        };
+        match ok("/cloud push --delete --dry-run --force-rebind") {
+            CloudSlash::Push {
+                delete,
+                dry_run,
+                force_rebind,
+                force,
+                ..
+            } => assert!(delete && dry_run && force_rebind && force),
+            other => panic!("{other:?}"),
+        }
+        // Both `--workspace` spellings, plus the bare positional.
+        for input in [
+            "/cloud push --workspace my-ws",
+            "/cloud push --workspace=my-ws",
+            "/cloud push my-ws",
+            "/cloud push —workspace=my-ws", // em-dash tolerance still applies
+        ] {
+            match ok(input) {
+                CloudSlash::Push { workspace, .. } => {
+                    assert_eq!(workspace.as_deref(), Some("my-ws"), "{input:?}")
+                }
+                other => panic!("{input:?} → {other:?}"),
+            }
+        }
+        match ok("/cloud rev --workspace=my-ws") {
+            CloudSlash::Revision { workspace } => {
+                assert_eq!(workspace.as_deref(), Some("my-ws"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_slash_cloud_revision_takes_an_optional_target() {
+        for input in ["/cloud revision", "/cloud rev"] {
+            assert_eq!(
+                parse_slash(input),
+                Some(SlashCommand::Cloud(CloudSlash::Revision {
+                    workspace: None
+                })),
+                "{input:?}"
+            );
+        }
+        // Named the same way push/pull name a workspace: bare positional or
+        // the explicit flag (em-dash tolerated, as elsewhere).
+        for input in [
+            "/cloud revision nvidia-gpu",
+            "/cloud rev --workspace nvidia-gpu",
+            "/cloud revision —workspace nvidia-gpu",
+        ] {
+            assert_eq!(
+                parse_slash(input),
+                Some(SlashCommand::Cloud(CloudSlash::Revision {
+                    workspace: Some("nvidia-gpu".to_string())
+                })),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_slash_cloud_push_force_rebind_implies_force() {
+        // `--force-rebind` is a superset of `--force`: it must also skip the
+        // divergence guard so the push goes through in any case. Also tolerates
+        // an em-dash (—force-rebind) from smart-dash terminals/IMEs.
+        for input in [
+            "/cloud push nvidia-gpu --force-rebind",
+            "/cloud push nvidia-gpu —force-rebind",
+        ] {
+            match parse_slash(input) {
+                Some(SlashCommand::Cloud(CloudSlash::Push {
+                    force_rebind,
+                    force,
+                    ..
+                })) => {
+                    assert!(force_rebind, "force_rebind should be set for {input:?}");
+                    assert!(force, "force-rebind must imply force for {input:?}");
+                }
+                other => panic!("expected Cloud::Push for {input:?}, got {other:?}"),
+            }
+        }
+        // Plain push: neither flag.
+        match parse_slash("/cloud push nvidia-gpu") {
+            Some(SlashCommand::Cloud(CloudSlash::Push {
+                force,
+                force_rebind,
+                ..
+            })) => {
+                assert!(!force && !force_rebind);
+            }
+            other => panic!("expected Cloud::Push, got {other:?}"),
+        }
+        // Pull honours the same superset rule.
+        match parse_slash("/cloud pull nvidia-gpu --force-rebind") {
+            Some(SlashCommand::Cloud(CloudSlash::Pull {
+                force,
+                force_rebind,
+                ..
+            })) => {
+                assert!(
+                    force_rebind && force,
+                    "force-rebind must imply force on pull"
+                );
+            }
+            other => panic!("expected Cloud::Pull, got {other:?}"),
+        }
     }
 
     #[test]
@@ -14472,10 +14969,11 @@ mod tests {
     }
 
     /// Regression: an exported-but-empty env var ("ANTHROPIC_API_KEY=")
-    /// must NOT count as configured. Before the fix, it did — and
-    /// auto_fallback_model in the GUI refused to switch off Anthropic
-    /// even after the user pasted a key for a different provider, because
-    /// `std::env::var(name).is_ok()` returns true for empty values.
+    /// must NOT count as configured. Before the fix, it did — the GUI's
+    /// post-key switch refused to move off Anthropic even after the user
+    /// pasted a key for a different provider, because
+    /// `std::env::var(name).is_ok()` returns true for empty values. Still
+    /// load-bearing: `provider_has_credentials` gates that switch.
     /// Trace: https://github.com/thClaws/thClaws (screenshot in Thai)
     #[test]
     fn empty_env_var_treated_as_unset() {

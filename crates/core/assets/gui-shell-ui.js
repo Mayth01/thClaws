@@ -526,6 +526,87 @@
     return out.join("\n");
   }
 
+  // GFM pipe tables → <table>. Lenient like the doc renderers' delimiter
+  // repair: a header row followed by a delimiter row (cells of :?-+:?) starts a
+  // table regardless of exact column-count match — rows are padded/truncated to
+  // the header width, so an LLM's miscounted delimiter still renders.
+  function chatTableCells(line) {
+    var t = line.trim();
+    if (t.charAt(0) === "|") t = t.slice(1);
+    if (t.charAt(t.length - 1) === "|") t = t.slice(0, -1);
+    return t.split("|").map(function (c) {
+      return c.trim();
+    });
+  }
+  function chatDelimRow(line) {
+    var t = line.trim();
+    if (t.indexOf("|") === -1 || t.indexOf("-") === -1) return false;
+    var cells = chatTableCells(line);
+    if (!cells.length) return false;
+    for (var i = 0; i < cells.length; i++) {
+      if (!/^:?-+:?$/.test(cells[i])) return false;
+    }
+    return true;
+  }
+  function chatCellAlign(cell) {
+    var l = cell.charAt(0) === ":";
+    var r = cell.charAt(cell.length - 1) === ":";
+    if (l && r) return "center";
+    if (r) return "right";
+    return "";
+  }
+  function chatGroupTable(src) {
+    var lines = src.split("\n");
+    var out = [];
+    var i = 0;
+    while (i < lines.length) {
+      var header = lines[i];
+      if (
+        header.indexOf("|") !== -1 &&
+        header.trim() !== "" &&
+        i + 1 < lines.length &&
+        chatDelimRow(lines[i + 1])
+      ) {
+        var head = chatTableCells(header);
+        var aligns = chatTableCells(lines[i + 1]).map(chatCellAlign);
+        var ncol = head.length;
+        var rows = [];
+        var j = i + 2;
+        while (
+          j < lines.length &&
+          lines[j].indexOf("|") !== -1 &&
+          lines[j].trim() !== "" &&
+          !chatDelimRow(lines[j])
+        ) {
+          rows.push(chatTableCells(lines[j]));
+          j++;
+        }
+        var style = function (c) {
+          return aligns[c] ? ' style="text-align:' + aligns[c] + '"' : "";
+        };
+        var html = '<table class="thc-md-table"><thead><tr>';
+        for (var h = 0; h < ncol; h++) {
+          html += "<th" + style(h) + ">" + (head[h] || "") + "</th>";
+        }
+        html += "</tr></thead><tbody>";
+        for (var r = 0; r < rows.length; r++) {
+          html += "<tr>";
+          for (var c = 0; c < ncol; c++) {
+            html += "<td" + style(c) + ">" + (rows[r][c] || "") + "</td>";
+          }
+          html += "</tr>";
+        }
+        html += "</tbody></table>";
+        out.push(html);
+        i = j;
+      } else {
+        out.push(header);
+        i++;
+      }
+    }
+    return out.join("\n");
+  }
+
   function chatMarkdown(src) {
     if (!src) return "";
     var codeBlocks = [];
@@ -548,12 +629,13 @@
     });
     src = chatGroupList(src, "^- (.+)$", "ul");
     src = chatGroupList(src, "^\\d+\\. (.+)$", "ol");
+    src = chatGroupTable(src);
     src = src
       .split(/\n{2,}/)
       .map(function (chunk) {
         var trimmed = chunk.trim();
         if (!trimmed) return "";
-        if (/^(<h\d|<ul|<ol|<pre|<p)/.test(trimmed)) return trimmed;
+        if (/^(<h\d|<ul|<ol|<pre|<p|<table)/.test(trimmed)) return trimmed;
         return "<p>" + trimmed.replace(/\n/g, "<br>") + "</p>";
       })
       .join("\n");
@@ -604,6 +686,12 @@
       t.on("error", function (p) {
         self._onError(p);
       });
+      // Session (re)load / reconnect: repaint the whole transcript so a
+      // browser that detached from a running turn lands back on its
+      // history instead of a blank view.
+      t.on("history", function (p) {
+        self._hydrate(p && p.messages);
+      });
     }
 
     // ── public API ──
@@ -628,6 +716,31 @@
       this._scroll.innerHTML = "";
       this._body = null;
       this._buffer = "";
+    }
+    // Repaint the transcript from a `history` snapshot (session (re)load /
+    // reconnect). Replaces whatever is on screen with the past messages —
+    // user/agent bubbles + tool chips — so it stays in sync with the
+    // engine's session. No-op on an empty/absent list so a fresh session's
+    // intro line survives. Public so a shell can also drive it directly.
+    hydrate(messages) {
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      this.clear();
+      for (var i = 0; i < messages.length; i++) {
+        var m = messages[i] || {};
+        if (m.role === "user") this._append("user", m.content || "");
+        else if (m.role === "assistant") this._append("agent", m.content || "");
+        else if (m.role === "tool") {
+          var chip = document.createElement("div");
+          chip.className = "thc-chat-tool";
+          chip.textContent = m.content || "tool";
+          this._scroll.appendChild(chip);
+        }
+        // system prompts / unknown roles aren't rendered as bubbles
+      }
+      this._toBottom();
+    }
+    _hydrate(messages) {
+      this.hydrate(messages);
     }
     get busy() {
       return !!this._busy;

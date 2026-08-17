@@ -262,6 +262,15 @@ pub struct AppConfig {
     #[serde(default, alias = "halEnabled")]
     pub hal_enabled: bool,
 
+    /// dev-plan/55: detect Thai PII (national ID, phone, plate, titled
+    /// names, user dictionary) and swap it for `[ID_1]`-style placeholders
+    /// before text leaves the machine, restoring the real values in the
+    /// reply. Off by default — the detector (`crate::sensitive`) is tuned
+    /// for precision over recall, but masking rewrites the prompt, so it
+    /// stays opt-in. settings.json `sensitive.enabled`.
+    #[serde(default)]
+    pub sensitive_enabled: bool,
+
     /// Engine-managed browser automation (docs/browser, Phase 0+1).
     /// When `true`, `AppConfig::load()` injects the official Playwright
     /// MCP server as a synthetic engine-managed stdio config named
@@ -516,7 +525,21 @@ fn default_auto_learn_kms() -> String {
 /// skipped when the launch command isn't on PATH, so node-less
 /// desktops see the Browser tab's setup hint instead of spawn errors.
 fn default_browser_enabled() -> bool {
-    true
+    // `THCLAWS_BROWSER_ENABLED=0` flips the DEFAULT off for a whole
+    // fleet without touching anyone's settings.json — cloud runners set
+    // it, because the managed Chromium is spawned at startup whether or
+    // not a workspace ever asks for a browser tool, and it OOM-killed a
+    // runner that never did. This is only the default: a workspace that
+    // sets `"browserEnabled": true` still gets it, since project/user
+    // settings are layered on top of this value.
+    !matches!(
+        std::env::var("THCLAWS_BROWSER_ENABLED")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
 }
 
 /// Resolve a launch command on PATH (or as an absolute path). Shared
@@ -584,7 +607,8 @@ impl Default for AppConfig {
             openrouter_free_only: false,
             image_tools_enabled: false,
             hal_enabled: false,
-            browser_enabled: true,
+            sensitive_enabled: false,
+            browser_enabled: default_browser_enabled(),
             browser_headless: None,
             gateway_use_for: Vec::new(),
             gateway_proxy: false,
@@ -786,6 +810,10 @@ pub struct ProjectConfig {
     /// `WebScrape`). See [`AppConfig::hal_enabled`].
     #[serde(rename = "halEnabled")]
     pub hal_enabled: Option<bool>,
+    /// Sensitive-data masking — `{ "enabled": true }`. Nested (not a bare
+    /// flag) because dev-plan/55 §6 adds mode routing here later:
+    /// tokenize (mask + restore) vs gate (refuse to send).
+    pub sensitive: Option<SensitiveSettings>,
     /// Engine-managed Playwright browser automation. See
     /// [`AppConfig::browser_enabled`].
     #[serde(rename = "browserEnabled")]
@@ -794,6 +822,11 @@ pub struct ProjectConfig {
     /// [`AppConfig::browser_headless`].
     #[serde(rename = "browserHeadless")]
     pub browser_headless: Option<bool>,
+    /// Show the desktop SSO sign-in button (Google / enterprise IdP). Off by
+    /// default — the sign-in flow isn't wired to a usable feature yet, so the
+    /// button stays hidden until this is set true in `.thclaws/settings.json`.
+    #[serde(rename = "ssoSignInEnabled")]
+    pub sso_sign_in_enabled: Option<bool>,
     /// Print the assistant's raw text to stderr after each turn (dim, fenced
     /// block). Same effect as `THCLAWS_SHOW_RAW=1`. The env var wins if set.
     /// Useful when debugging model output / formatting issues.
@@ -944,8 +977,10 @@ impl Default for ProjectConfig {
             shell_tab_enabled: Some(false),
             image_tools_enabled: Some(false),
             hal_enabled: Some(false),
+            sensitive: None,
             browser_enabled: None,
             browser_headless: None,
+            sso_sign_in_enabled: None,
             show_raw_response: None,
             kms: None,
             bash: None,
@@ -974,6 +1009,33 @@ pub struct KmsSettings {
     /// every name in the list gets its `index.md` spliced into the
     /// system prompt.
     pub active: Vec<String>,
+}
+
+impl AppConfig {
+    /// Push the settings that live in process-wide state, rather than being
+    /// read from an `AppConfig` at use time. Call once per surface right
+    /// after loading (REPL, `-p`, GUI/serve worker) and again whenever the
+    /// settings file is re-read.
+    ///
+    /// One function on purpose: these hooks used to be pasted per entry
+    /// point, and both had already drifted — `-p` calls
+    /// `run_print_mode_with` directly, so a hook on the `run_print_mode`
+    /// wrapper armed nothing (dev-plan/55 masking shipped off in print mode,
+    /// and `stream_chunk_timeout_secs` was never applied there at all).
+    pub fn apply_process_globals(&self) {
+        crate::providers::set_stream_chunk_timeout_secs(self.stream_chunk_timeout_secs);
+        // dev-plan/55 PII masking. The custom-dictionary term list has no
+        // settings field yet (plan step 1's CSV) — empty until it does.
+        crate::sensitive::configure(self.sensitive_enabled, Vec::new());
+    }
+}
+
+/// dev-plan/55: `sensitive` block in settings.json — PII masking before
+/// text leaves the machine. See [`AppConfig::sensitive_enabled`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SensitiveSettings {
+    pub enabled: Option<bool>,
 }
 
 /// dev-plan/49: `bash` block in settings.json — OS-level Bash confinement.
@@ -1142,6 +1204,7 @@ impl ProjectConfig {
   "_doc": "thClaws project settings. Every available field is listed below at its default value — change a value to override, or delete a field (or set it to null on Option fields) to inherit the global default. windowWidth/windowHeight default to a monitor-resolution-aware size picked at GUI startup (1760x962 on >=1920x1080 displays, 1200x800 otherwise) when left null. See user-manual ch10 for the field reference.",
   "_doc_model": "null = pick automatically from the first provider you have credentials for (DeepSeek → DashScope → OpenAI → Anthropic). Set an explicit id (e.g. \"claude-sonnet-4-6\") to pin one.",
   "_doc_askTools": "Tool names that ALWAYS prompt for approval even under permissions:auto (e.g. [\"Bash\",\"Write\"]). Interactive only — desktop GUI / CLI where a human can answer; ignored under -p, team agents, and multiuser pods (auto-approved, no one to ask).",
+  "_doc_browserEnabled": "Managed Playwright/Chromium browser tools. NEW workspaces start with this OFF — headless Chromium is the heaviest thing the engine launches (it OOM-killed a 1Gi cloud runner that never used it), so it's opt-in per workspace rather than a cost every project pays. Set true to turn it on; delete the key to inherit the built-in default (on). Existing workspaces are unaffected.",
   "workspaceVersion": 2,
   "model": null,
   "permissions": "auto",
@@ -1154,6 +1217,7 @@ impl ProjectConfig {
   "skillsListingStrategy": "full",
   "teamEnabled": false,
   "shellTabEnabled": false,
+  "browserEnabled": false,
   "halEnabled": false,
   "showRawResponse": false,
   "allowedTools": null,
@@ -1531,6 +1595,11 @@ impl ProjectConfig {
         if let Some(b) = self.hal_enabled {
             config.hal_enabled = b;
         }
+        if let Some(ref sensitive) = self.sensitive {
+            if let Some(b) = sensitive.enabled {
+                config.sensitive_enabled = b;
+            }
+        }
         if let Some(b) = self.browser_enabled {
             config.browser_enabled = b;
         }
@@ -1645,6 +1714,14 @@ impl ProjectConfig {
     pub fn set_gateway_proxy(&mut self, on: bool) {
         self.gateway_proxy = Some(on);
         self.gateway_use_for = None;
+    }
+
+    /// Set (or clear with `None`) the workspace's default GUI Shell. Uses
+    /// the shorthand form so it applies to BOTH the GUI Shell tab
+    /// (`tabDefault`) and `--serve` (`serveDefault`) — i.e. "the default UI
+    /// for this workspace". Persisted to the project `.thclaws/settings.json`.
+    pub fn set_gui_shell_default(&mut self, shell_id: Option<&str>) {
+        self.gui_shell = shell_id.map(|id| GuiShellSetting::Shorthand(id.to_string()));
     }
 
     /// Load project-level MCP servers. Checks (in order):
@@ -1854,6 +1931,13 @@ pub fn remove_mcp_server(name: &str, user: bool) -> Result<(bool, PathBuf, Optio
     Ok((removed, path, removed_url))
 }
 
+/// Public, non-failing view of [`mcp_config_path`] — callers that only
+/// want to read one scope's file (e.g. "which scope is this server in?")
+/// shouldn't have to handle a `Result` they'd only map to `None`.
+pub fn mcp_config_path_for(user: bool) -> Option<PathBuf> {
+    mcp_config_path(user).ok()
+}
+
 fn mcp_config_path(user: bool) -> Result<PathBuf> {
     if user {
         let home = crate::util::home_dir()
@@ -2009,7 +2093,7 @@ impl AppConfig {
         // point a proxy user with no BYOK keys would find no reachable
         // provider and fall back to the compiled-in Anthropic placeholder
         // (claude-sonnet-4-6) instead of the intended gateway default
-        // (deepseek-v4-pro).
+        // (deepseek-v4-flash).
         let in_gateway_pod = crate::workdir::is_multiuser()
             || std::env::var("THCLAWS_USES_GATEWAY").ok().as_deref() == Some("1");
         // DERIVE the routed set from a single source of truth: the `gatewayProxy`
@@ -2850,6 +2934,69 @@ mod tests {
     /// When a new field is added to ProjectConfig, both the bootstrap
     /// body and the `expected` list below must grow — the field-list
     /// assertion fails otherwise.
+    /// `THCLAWS_BROWSER_ENABLED=0` turns the browser off for a whole
+    /// fleet — but only as the DEFAULT. A workspace that asks for it in
+    /// settings.json still gets it, which is what makes this safe to set
+    /// platform-wide.
+    #[test]
+    fn browser_env_sets_the_default_but_explicit_settings_still_win() {
+        let _guard = crate::kms::test_env_lock();
+
+        std::env::remove_var("THCLAWS_BROWSER_ENABLED");
+        assert!(default_browser_enabled(), "unset → on");
+
+        for off in ["0", "false", "off", "no", "FALSE"] {
+            std::env::set_var("THCLAWS_BROWSER_ENABLED", off);
+            assert!(!default_browser_enabled(), "{off} should disable");
+            assert!(
+                !AppConfig::default().browser_enabled,
+                "{off} must reach the base config, not just the serde default"
+            );
+        }
+
+        std::env::set_var("THCLAWS_BROWSER_ENABLED", "1");
+        assert!(default_browser_enabled(), "1 → on");
+
+        // The whole point: an explicit opt-in still overrides the fleet default.
+        std::env::set_var("THCLAWS_BROWSER_ENABLED", "0");
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.browser_enabled);
+        let pc: ProjectConfig = serde_json::from_str(r#"{"browserEnabled": true}"#).unwrap();
+        pc.apply_to(&mut cfg);
+        assert!(
+            cfg.browser_enabled,
+            "settings.json wins over the env default"
+        );
+
+        std::env::remove_var("THCLAWS_BROWSER_ENABLED");
+    }
+
+    /// New workspaces opt OUT of the managed browser. The compiled
+    /// default stays ON, so existing projects (whose settings.json has
+    /// no such key) keep it — this is a first-run choice, not a global
+    /// flip.
+    #[test]
+    fn new_workspace_template_disables_the_browser_without_moving_the_global_default() {
+        let _guard = crate::kms::test_env_lock();
+        let dir = tempdir().unwrap();
+        std::env::set_var("THCLAWS_PROJECT_ROOT", dir.path());
+        assert!(ProjectConfig::ensure_default_exists());
+
+        let raw = std::fs::read_to_string(dir.path().join(".thclaws/settings.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["browserEnabled"], serde_json::json!(false));
+
+        let cfg: ProjectConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(cfg.browser_enabled, Some(false), "the loader reads it back");
+
+        // A workspace that simply doesn't mention the key is unchanged.
+        let silent: ProjectConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(silent.browser_enabled, None);
+        assert!(default_browser_enabled(), "global default still on");
+
+        std::env::remove_var("THCLAWS_PROJECT_ROOT");
+    }
+
     #[test]
     fn ensure_default_exists_writes_full_template_then_is_idempotent() {
         let _guard = crate::kms::test_env_lock();
@@ -3188,5 +3335,44 @@ mod tests {
             std::fs::read_to_string(tc.join("state/workflows/run.js")).unwrap(),
             "// v2"
         );
+    }
+
+    /// The masking toggle only bites if something actually pushes it into
+    /// the process global. It shipped broken in `-p` once because the hook
+    /// sat on a wrapper both binaries skip, so pin the single hook here —
+    /// every surface calls this one function.
+    #[test]
+    fn apply_process_globals_arms_and_disarms_masking() {
+        let _guard = crate::kms::test_env_lock();
+        let mut cfg = AppConfig::default();
+
+        cfg.sensitive_enabled = true;
+        cfg.apply_process_globals();
+        let armed = crate::sensitive::active().is_some();
+
+        cfg.sensitive_enabled = false;
+        cfg.apply_process_globals();
+        let disarmed = crate::sensitive::active().is_none();
+
+        assert!(armed, "enabled setting did not arm the masker");
+        assert!(disarmed, "disabled setting left the masker armed");
+    }
+
+    /// dev-plan/55 masking toggle: the nested `sensitive` block reaches
+    /// `AppConfig`, and its absence leaves masking OFF. A settings file that
+    /// fails to parse silently defaults every flag off (see
+    /// `ProjectConfig::load`), so pin the wiring rather than the UI.
+    #[test]
+    fn sensitive_block_drives_the_masking_flag() {
+        let parse = |json: &str| {
+            let pc: ProjectConfig = serde_json::from_str(json).unwrap();
+            let mut cfg = AppConfig::default();
+            pc.apply_to(&mut cfg);
+            cfg.sensitive_enabled
+        };
+        assert!(parse(r#"{"sensitive":{"enabled":true}}"#));
+        assert!(!parse(r#"{"sensitive":{"enabled":false}}"#));
+        assert!(!parse(r#"{"sensitive":{}}"#), "empty block must not enable");
+        assert!(!parse("{}"), "absent block must not enable");
     }
 }
