@@ -1015,75 +1015,20 @@ export default function App() {
             setActiveTab("ui");
             setFullscreen(true);
           }}
+          className="flex items-center justify-center p-2 sm:p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
+          title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
+          style={{ color: "var(--text-secondary)", opacity: 0.7 }}
         >
-          {/* Hamburger — opens the sidebar drawer on mobile only. */}
-          <button
-            onClick={() => setSidebarOpen((v) => !v)}
-            className="sm:hidden flex items-center justify-center p-2 shrink-0"
-            title="Menu"
-            aria-label="Toggle sidebar"
-            style={{ color: "var(--text-secondary)" }}
-          >
-            <Menu size={18} />
-          </button>
-          {/* Tabs — horizontally scrollable when they don't fit (mobile);
-            labels collapse to icons below `sm`. */}
-          <div className="flex items-center overflow-x-auto no-scrollbar">
-            {TABS.map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => {
-                  setActiveTab(tab.id);
-                  // M6.39.12: switching tabs closes both the KMS viewer
-                  // pane and the KMS browser sidebar — the user is moving
-                  // back to "real work" (chat / terminal / files / team)
-                  // and the KMS browse session is implicitly done.
-                  setViewerTarget(null);
-                  setBrowsingKms(null);
-                  setGraphKms(null);
-                }}
-                className="flex items-center gap-1.5 px-3 sm:px-4 py-2.5 sm:py-2 text-xs font-medium transition-colors shrink-0"
-                style={{
-                  color:
-                    effectiveTab === tab.id
-                      ? "var(--text-primary)"
-                      : "var(--text-secondary)",
-                  background:
-                    effectiveTab === tab.id
-                      ? "var(--bg-primary)"
-                      : "transparent",
-                  borderBottom:
-                    effectiveTab === tab.id
-                      ? "2px solid var(--accent)"
-                      : "2px solid transparent",
-                }}
-              >
-                {tab.icon}
-                <span className="hidden sm:inline">{tab.label}</span>
-              </button>
-            ))}
-          </div>
-          <div className="flex-1" />
-          <RunningChip />
-          <button
-            onClick={() => {
-              setActiveTab("ui");
-              setFullscreen(true);
-            }}
-            className="flex items-center justify-center p-2 sm:p-1.5 mr-1 rounded hover:opacity-100 transition-opacity"
-            title={`Full-screen UI (${navigator.platform.startsWith("Mac") ? "⌘⇧U" : "Ctrl⇧U"})`}
-            style={{ color: "var(--text-secondary)", opacity: 0.7 }}
-          >
-            <Maximize2 size={14} />
-          </button>
-          {/* Sign-in button gated by `ssoSignInEnabled` in settings.json (default
+          <Maximize2 size={14} />
+        </button>
+        {/* Sign-in button gated by `ssoSignInEnabled` in settings.json (default
             false) until the SSO feature is usable. Also stays hidden on any
             cloud-hosted workspace (gateway OR BYOK): the engine returns
             "hosted" from secrets_backend_get whenever THCLAWS_WORKSPACE_ID
             (or THCLAWS_GATEWAY_API_KEY) is set, so the visitor is already
             authenticated at the cloud-routing layer and a second SSO flow
             inside the workspace is just noise. */}
-          {ssoSignInEnabled && secretsBackend !== "hosted" && <LoginButton />}
+        {ssoSignInEnabled && secretsBackend !== "hosted" && <LoginButton />}
         </div>
       )}
 

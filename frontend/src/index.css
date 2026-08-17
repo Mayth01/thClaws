@@ -414,6 +414,7 @@ html, body, #root {
 /* idle state — no animation */
 .running-chip:not(:has(.running-chip-dot[style*="pulse"])) .running-chip-dot {
   animation: none;
+}
 
 /* Inactive tab panels are hidden with `visibility: hidden` (NOT
    display:none — that would zero xterm's grid; see App.tsx). But
