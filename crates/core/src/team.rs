@@ -217,32 +217,6 @@ pub fn resume_teammate(name: &str) {
 }
 
 /// True when (a) a git merge is currently in progress in the repo that
-/// Walk up from `start` to find the `.git` directory (or `.git` file for
-/// worktrees, in which case follow the gitdir pointer). Returns the path
-/// to the canonical git dir for that repo / worktree.
-fn find_git_dir(start: &Path) -> Option<PathBuf> {
-    let mut cur = if start.is_absolute() {
-        start.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(start)
-    };
-    loop {
-        let candidate = cur.join(".git");
-        if candidate.is_dir() {
-            return Some(candidate);
-        }
-        if candidate.is_file() {
-            // Worktree: contains "gitdir: /abs/path/to/.git/worktrees/name".
-            let s = std::fs::read_to_string(&candidate).ok()?;
-            let line = s.lines().next()?;
-            let p = line.strip_prefix("gitdir:")?.trim();
-            return Some(PathBuf::from(p));
-        }
-        if !cur.pop() {
-            return None;
-        }
-    }
-}
 
 // ── Data structures ─────────────────────────────────────────────────
 
