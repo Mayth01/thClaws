@@ -15,7 +15,7 @@ use crate::providers::{
     Provider, ProviderKind,
 };
 use crate::session::{Session, SessionStore};
-use crate::subagent::{ProductionAgentFactory, SubAgentTool};
+use crate::subagent::{ProductionAgentFactory, SubAgentTool, SubagentResultTool};
 use crate::tools::ToolRegistry;
 use futures::StreamExt;
 use std::io::Write;
@@ -5254,12 +5254,14 @@ pub async fn run_print_mode_with(
         cancel: None,
         hooks: Some(hooks_arc.clone()),
     });
-    let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(
-        SubAgentTool::new(factory)
-            .with_depth(0)
-            .with_agent_defs(agent_defs),
-    );
+    let subagent_tool = SubAgentTool::new(factory)
+        .with_depth(0)
+        .with_agent_defs(agent_defs);
+    let worker_store = subagent_tool.worker_store();
+    let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(subagent_tool);
     tool_registry.register(subagent_arc.clone());
+    // S335 worker: poll tool for background Task workers (same store).
+    tool_registry.register(Arc::new(SubagentResultTool::new(worker_store)));
 
     // WorkflowRun: model-callable wrapper around `/workflow run`.
     // `subagent_arc` is threaded in so scripts' `thclaws.subagent(...)`
@@ -5555,11 +5557,13 @@ pub async fn run_agent_workflow(
         cancel: None,
         hooks: Some(hooks_arc),
     });
-    let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(
-        SubAgentTool::new(factory)
-            .with_depth(0)
-            .with_agent_defs(agent_defs),
-    );
+    let subagent_tool = SubAgentTool::new(factory)
+        .with_depth(0)
+        .with_agent_defs(agent_defs);
+    let worker_store = subagent_tool.worker_store();
+    let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(subagent_tool);
+    // S335 worker: poll tool for background Task workers (same store).
+    tool_registry.register(Arc::new(SubagentResultTool::new(worker_store)));
 
     let wfrun = crate::tools::WorkflowRunTool::new(
         provider.clone(),
@@ -6009,14 +6013,16 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
             cancel: Some(repl_cancel.clone()),
             hooks: Some(hooks_arc.clone()),
         });
-        let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(
-            SubAgentTool::new(factory)
-                .with_depth(0)
-                .with_agent_defs(agent_defs),
-        );
-        tool_registry.register(subagent_arc.clone());
-        // WorkflowRun: model-callable wrapper around the `/workflow
-        // run` slash command. Captures the live provider + current
+    let subagent_tool = SubAgentTool::new(factory)
+        .with_depth(0)
+        .with_agent_defs(agent_defs);
+    let worker_store = subagent_tool.worker_store();
+    let subagent_arc: Arc<dyn crate::tools::Tool> = Arc::new(subagent_tool);
+    tool_registry.register(subagent_arc.clone());
+    // S335 worker: poll tool for background Task workers (same store).
+    tool_registry.register(Arc::new(SubagentResultTool::new(worker_store)));
+    // WorkflowRun: model-callable wrapper around `/workflow
+    // run` slash command. Captures the live provider + current
         // model so the workflow author sees the same engine as the
         // calling agent. `subagent_arc` is threaded in so scripts'
         // `thclaws.subagent(...)` calls dispatch to the Task tool the

@@ -17,7 +17,7 @@ use crate::config::AppConfig;
 use crate::context::ProjectContext;
 use crate::memory::MemoryStore;
 use crate::permissions::{ApprovalSink, AutoApprover, PermissionMode};
-use crate::subagent::{ProductionAgentFactory, SubAgentTool};
+use crate::subagent::{ProductionAgentFactory, SubAgentTool, SubagentResultTool};
 use crate::tools::ToolRegistry;
 use crate::Result;
 
@@ -124,11 +124,13 @@ pub async fn run(
         cancel: None,
         hooks: None,
     });
-    tools.register(Arc::new(
-        SubAgentTool::new(factory)
-            .with_depth(0)
-            .with_agent_defs(agent_defs),
-    ));
+    let subagent_tool = SubAgentTool::new(factory)
+        .with_depth(0)
+        .with_agent_defs(agent_defs);
+    let worker_store = subagent_tool.worker_store();
+    tools.register(Arc::new(subagent_tool));
+    // S335 worker: poll tool for background Task workers (same store).
+    tools.register(Arc::new(SubagentResultTool::new(worker_store)));
     let task_tool = tools.get(crate::subagent::TOOL_NAME);
 
     let mut logger = crate::workflow::WorkflowLogger::new(workflow_id.clone(), &cwd)?;

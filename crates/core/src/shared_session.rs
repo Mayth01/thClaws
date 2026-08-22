@@ -1820,12 +1820,17 @@ async fn run_worker(
             // hooks see Task-spawned tool calls.
             hooks: Some(hooks_arc.clone()),
         });
-        let subagent_arc: std::sync::Arc<dyn crate::tools::Tool> = std::sync::Arc::new(
-            crate::subagent::SubAgentTool::new(factory.clone())
-                .with_depth(0)
-                .with_agent_defs(agent_defs_state.clone()),
-        );
+        let subagent_tool = crate::subagent::SubAgentTool::new(factory.clone())
+            .with_depth(0)
+            .with_agent_defs(agent_defs_state.clone());
+        let worker_store = subagent_tool.worker_store();
+        let subagent_arc: std::sync::Arc<dyn crate::tools::Tool> =
+            std::sync::Arc::new(subagent_tool);
         tools.register(subagent_arc.clone());
+        // S335 worker: poll tool for background Task workers (same store).
+        tools.register(std::sync::Arc::new(
+            crate::subagent::SubagentResultTool::new(worker_store),
+        ));
         // WorkflowRun: model-callable wrapper around `/workflow run`.
         // GUI / --serve get the same engine as the worker's agent
         // (provider + model) plus the live Task tool so scripts'
@@ -5693,10 +5698,17 @@ fn kind_has_credentials(kind: crate::providers::ProviderKind) -> bool {
 /// starts from the compacted view. Emits a dim `[compacted: N → M]`
 /// slash-output so the user knows earlier messages dropped out of the
 /// provider's context window.
-pub(crate) fn maybe_auto_compact(
+pub(crate) async fn maybe_auto_compact(
     state: &mut WorkerState,
     events_tx: &broadcast::Sender<ViewEvent>,
 ) {
+    // S335: `auto_compact: false` in settings.json disables the automatic
+    // compaction entirely — every message survives verbatim (only explicit
+    // `/compact` compacts then). Long sessions then rely on provider
+    // context windows at their own risk.
+    if !state.config.auto_compact {
+        return;
+    }
     let history = state.agent.history_snapshot();
     if history.is_empty() {
         return;
@@ -5710,7 +5722,18 @@ pub(crate) fn maybe_auto_compact(
     // Target a shrink to ~50% of budget so we don't retrigger
     // on the very next turn just because we added one more.
     let target = budget / 2;
-    let compacted = crate::compaction::compact(&history, target);
+    // S335: smart summary (structured digest → KB/temps/ + pointer) with
+    // drop-oldest fallback inside. Previously this auto path dropped
+    // oldest messages outright, silently losing constraints/decisions.
+    let compacted = crate::compaction::compact_with_summary(
+        &history,
+        target,
+        state.agent.provider().as_ref(),
+        state.agent.model(),
+        &state.session.id,
+        std::path::Path::new(&state.session.cwd),
+    )
+    .await;
     if compacted.len() >= history.len() {
         // `compact()` couldn't find anywhere to trim (e.g. all
         // history is one big recent turn). Nothing to persist.

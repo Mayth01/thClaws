@@ -23,6 +23,62 @@ use std::sync::{Arc, RwLock};
 pub const TOOL_NAME: &str = "Task";
 pub const DEFAULT_MAX_DEPTH: usize = 3;
 
+/// S335 worker: shared per-session store of background subagent results.
+/// The root `Task` tool creates one; child `Task` tools propagate the same
+/// `Arc` so a worker spawned at any depth is pollable at any depth. The
+/// `Arc` lives in the session's tool registry — dropped with the session.
+#[derive(Default)]
+pub struct WorkerStore {
+    inner: std::sync::Mutex<std::collections::HashMap<String, WorkerStatus>>,
+    active: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone)]
+pub enum WorkerStatus {
+    Running,
+    Done(String),
+    Error(String),
+}
+
+impl WorkerStore {
+    /// S335: free-tier RPM + the shared credit pool — never more than this
+    /// many workers running concurrently per session.
+    pub const MAX_CONCURRENT: usize = 3;
+
+    /// Reserve a worker slot. Fails once [`MAX_CONCURRENT`](Self::MAX_CONCURRENT)
+    /// workers are in flight (the poll tool + one-line turn-start notice
+    /// keep the parent aware without blocking).
+    pub fn try_acquire(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let current = self.active.load(Ordering::Relaxed);
+        current < Self::MAX_CONCURRENT
+            && self
+                .active
+                .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    pub fn release(&self) {
+        use std::sync::atomic::Ordering;
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn start(&self, id: String) {
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(id, WorkerStatus::Running);
+    }
+
+    pub fn finish(&self, id: &str, status: WorkerStatus) {
+        self.inner.lock().unwrap().insert(id.to_string(), status);
+    }
+
+    pub fn get(&self, id: &str) -> Option<WorkerStatus> {
+        self.inner.lock().unwrap().get(id).cloned()
+    }
+}
+
 /// File-write tools that 47.2 `writePaths` scoping wraps. Each takes a
 /// target path under one of the keys in [`WRITE_PATH_KEYS`]; the wrapper
 /// refuses a target outside the agent def's globs before delegating.
@@ -184,6 +240,20 @@ pub trait AgentFactory: Send + Sync {
         child_depth: usize,
     ) -> Result<Agent>;
 
+    /// S335 worker: build a child with a per-call `model` pin and extra
+    /// tools merged onto the kit. Default = plain `build` (no overrides) —
+    /// test stubs and exotic factories need no changes.
+    async fn build_worker(
+        &self,
+        prompt: &str,
+        agent_def: Option<&AgentDef>,
+        child_depth: usize,
+        _model_pin: Option<&str>,
+        _extra_tools: &[String],
+    ) -> Result<Agent> {
+        self.build(prompt, agent_def, child_depth).await
+    }
+
     /// The factory's base model id — used to attribute a subagent's
     /// token usage when its `agent_def` doesn't pin its own model.
     /// Default `"unknown"` keeps test stubs simple.
@@ -273,6 +343,95 @@ fn subagent_model<'a>(
     }
 }
 
+/// S335 worker: poll a background subagent launched with
+/// `Task { background: true }`. Input: `{"id": "w-..."}`. Returns
+/// `running | done(result) | error(reason)`; an unknown id means the
+/// worker belonged to another (already dropped) session.
+pub struct SubagentResultTool {
+    store: Arc<WorkerStore>,
+}
+
+impl SubagentResultTool {
+    pub fn new(store: Arc<WorkerStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentResultTool {
+    fn name(&self) -> &'static str {
+        "SubagentResult"
+    }
+
+    fn description(&self) -> &'static str {
+        "Poll a background worker launched with Task { background: true }. \
+         Input: {\"id\": \"w-...\"}. Returns {\"status\": \"running\"} while \
+         it works, then {\"status\": \"done\", \"result\": ...} or \
+         {\"status\": \"error\", \"reason\": ...}."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
+    }
+
+    fn parallelizable(&self) -> bool {
+        true
+    }
+
+    async fn call(&self, input: Value) -> Result<String> {
+        let id = req_str(&input, "id")?;
+        match self.store.get(&id) {
+            None => Err(Error::Agent(format!(
+                "unknown worker id '{id}' — the worker may belong to another session (dropped with it)"
+            ))),
+            Some(WorkerStatus::Running) => Ok(json!({"subagent_id": id, "status": "running"}).to_string()),
+            Some(WorkerStatus::Done(text)) => Ok(
+                json!({"subagent_id": id, "status": "done", "result": text}).to_string()
+            ),
+            Some(WorkerStatus::Error(reason)) => Ok(
+                json!({"subagent_id": id, "status": "error", "reason": reason}).to_string()
+            ),
+        }
+    }
+}
+
+/// Record a sub-agent's turn usage: workflow sink + global per-model
+/// tracker + per-workspace ledger. Shared by the foreground Task path and
+/// the S335 background worker (which runs in its own tokio task and can't
+/// borrow `self`).
+fn record_subagent_usage(
+    outcome_usage: Option<&crate::providers::Usage>,
+    agent_def: Option<&AgentDef>,
+    factory: &Arc<dyn AgentFactory>,
+    agent_name: Option<&str>,
+) {
+    let Some(u) = outcome_usage else { return };
+    crate::workflow::push_worker_usage(u.clone());
+    // A subagent's tokens were otherwise DROPPED outside a workflow —
+    // the orchestrator's `cumulative_usage` only counts the parent's own
+    // provider calls, not the work a Task spawned. Attribute to the
+    // subagent's *effective* model (its `agent_def` may pin a cheaper one
+    // than the parent) — same selection as the build path, so a
+    // cross-provider pin that fell back to the session model is billed to
+    // what actually ran.
+    let base_model = factory.base_model();
+    let attr_config = crate::config::AppConfig::load().unwrap_or_default();
+    let eff_model = subagent_model(
+        agent_def.and_then(|d| d.model.as_deref()),
+        &base_model,
+        &attr_config,
+    );
+    let provider = crate::providers::ProviderKind::detect(eff_model)
+        .map(|k| k.name())
+        .unwrap_or("unknown");
+    let role = agent_name.unwrap_or("subagent");
+    crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path())
+        .record(provider, eff_model, u);
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::usage::append_usage_ledger(&cwd, role, provider, eff_model, u);
+    }
+}
+
 /// Persist a completed sub-agent's transcript to its own child session
 /// file, for audit + debugging. Best-effort — a logging failure never
 /// affects the run. Shared by Task (`SubAgentTool`) and isolated
@@ -306,9 +465,38 @@ impl AgentFactory for ProductionAgentFactory {
 
     async fn build(
         &self,
+        prompt: &str,
+        agent_def: Option<&AgentDef>,
+        child_depth: usize,
+    ) -> Result<Agent> {
+        self.build_inner(prompt, agent_def, child_depth, None, &[]).await
+    }
+
+    async fn build_worker(
+        &self,
+        prompt: &str,
+        agent_def: Option<&AgentDef>,
+        child_depth: usize,
+        model_pin: Option<&str>,
+        extra_tools: &[String],
+    ) -> Result<Agent> {
+        self.build_inner(prompt, agent_def, child_depth, model_pin, extra_tools)
+            .await
+    }
+}
+
+impl ProductionAgentFactory {
+    /// Shared implementation. `model_pin` (per-call override) wins over the
+    /// agent def's own pin; `extra_tools` merge onto the kit AFTER the
+    /// allow/deny lists, so a worker call can add e.g. `Write` to the
+    /// gatherer preset without widening the agent def itself.
+    async fn build_inner(
+        &self,
         _prompt: &str,
         agent_def: Option<&AgentDef>,
         child_depth: usize,
+        model_pin: Option<&str>,
+        extra_tools: &[String],
     ) -> Result<Agent> {
         // Snapshot the live parent state ONCE — system + tools +
         // model/provider are all needed and we want them to come from
@@ -333,7 +521,7 @@ impl AgentFactory for ProductionAgentFactory {
         // if that build unexpectedly fails we degrade to the session model on
         // the parent provider rather than misrouting the pinned id.
         let (model, provider): (String, Arc<dyn Provider>) =
-            match agent_def.and_then(|d| d.model.as_deref()) {
+            match model_pin.or(agent_def.and_then(|d| d.model.as_deref())) {
                 None => (session_model.clone(), provider),
                 Some(pin) => {
                     let sub_config = crate::config::AppConfig::load().unwrap_or_default();
@@ -394,6 +582,14 @@ impl AgentFactory for ProductionAgentFactory {
         if let Some(def) = agent_def {
             for name in &def.disallowed_tools {
                 tools.remove(name);
+            }
+        }
+
+        // S335 worker: per-call `tools` merge — extra names from the Task
+        // input land on top of whatever the allow/deny lists produced.
+        for name in extra_tools {
+            if let Some(tool) = base_tools.get(name) {
+                tools.register(tool);
             }
         }
 
@@ -556,7 +752,14 @@ impl AgentFactory for ProductionAgentFactory {
             if let Some(c) = self.cancel.clone() {
                 child_tool = child_tool.with_cancel(c);
             }
-            tools.register(Arc::new(child_tool));
+            // S335 worker: each child owns its own store for v1 — a worker
+            // spawned BY a worker is pollable within that subtree. Sharing
+            // the root store across depths would need the store on the
+            // factory snapshot; folded as a later refinement.
+            let child_store = child_tool.worker_store();
+            let child_tool: Arc<dyn crate::tools::Tool> = Arc::new(child_tool);
+            tools.register(child_tool.clone());
+            tools.register(Arc::new(SubagentResultTool::new(child_store)));
         }
 
         // M6.33 SUB4: thread parent's cancel token into the child agent
@@ -588,6 +791,10 @@ pub struct SubAgentTool {
     /// `collect_agent_turn_with_cancel` so ctrl-C reaches a runaway
     /// subagent. None when no parent cancel is wired (CLI today).
     cancel: Option<CancelToken>,
+    /// S335 worker: session-scoped background-worker store. Created in
+    /// `new()`, shared with `SubagentResultTool` at registration, and
+    /// propagated to child Task tools so nested workers stay pollable.
+    worker_store: Arc<WorkerStore>,
 }
 
 impl SubAgentTool {
@@ -600,7 +807,21 @@ impl SubAgentTool {
                 &crate::plugins::plugin_agent_dirs(),
             ),
             cancel: None,
+            worker_store: Arc::new(WorkerStore::default()),
         }
+    }
+
+    /// The session's worker store — wire the same `Arc` into
+    /// `SubagentResultTool` at registration so the model can poll.
+    pub fn worker_store(&self) -> Arc<WorkerStore> {
+        self.worker_store.clone()
+    }
+
+    /// Share an existing session store (child Task tools use this so a
+    /// worker spawned at any depth is pollable at any depth).
+    pub fn with_worker_store(mut self, store: Arc<WorkerStore>) -> Self {
+        self.worker_store = store;
+        self
     }
 
     pub fn with_depth(mut self, depth: usize) -> Self {
@@ -707,6 +928,17 @@ impl Tool for SubAgentTool {
 
         let prompt = req_str(&input, "prompt")?.to_string();
         let agent_name = input.get("agent").and_then(Value::as_str);
+        // S335 worker call contract: `background: true` spawns detached
+        // (returns an id immediately; poll via SubagentResult). Optional
+        // per-call overrides: `model` pins the worker's model, `tools`
+        // merges extra names onto the kit.
+        let background = input.get("background").and_then(Value::as_bool).unwrap_or(false);
+        let model_pin = input.get("model").and_then(Value::as_str);
+        let extra_tools: Vec<String> = input
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+            .unwrap_or_default();
 
         // Look up named agent definition if specified.
         let agent_def = agent_name.and_then(|name| self.agent_defs.get(name));
@@ -724,7 +956,83 @@ impl Tool for SubAgentTool {
         }
 
         let child_depth = self.depth + 1;
-        let agent = self.factory.build(&prompt, agent_def, child_depth).await?;
+        let agent = self
+            .factory
+            .build_worker(&prompt, agent_def, child_depth, model_pin, &extra_tools)
+            .await?;
+
+        // S335 worker: background delegation. Build the agent FIRST (no API
+        // call happens here — `run_turn` does that) so config/recursion
+        // errors surface synchronously; only the LLM turn runs detached.
+        if background {
+            if !self.worker_store.try_acquire() {
+                return Ok(format!(
+                    "worker concurrency cap of {} reached — poll an existing worker (SubagentResult) or wait for one to finish",
+                    WorkerStore::MAX_CONCURRENT
+                ));
+            }
+            let id = format!(
+                "w-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            self.worker_store.start(id.clone());
+            let store = self.worker_store.clone();
+            let factory = self.factory.clone();
+            let def_for_usage = agent_def.cloned();
+            let name_for_usage = agent_name.map(String::from);
+            let cancel = self.cancel.clone();
+            let id_in_task = id.clone();
+            tokio::spawn(async move {
+                let outcome =
+                    match collect_agent_turn_with_cancel(agent.run_turn(prompt), cancel).await {
+                        Ok(o) => o,
+                        Err(e) => {
+                            store.finish(&id_in_task, WorkerStatus::Error(format!("{e}")));
+                            store.release();
+                            eprintln!("\x1b[31m[worker {id_in_task} error: {e}]\x1b[0m");
+                            return;
+                        }
+                    };
+                persist_subagent_session(
+                    &agent,
+                    &factory.base_model(),
+                    name_for_usage.as_deref().unwrap_or("Task"),
+                );
+                record_subagent_usage(
+                    outcome.usage.as_ref(),
+                    def_for_usage.as_ref(),
+                    &factory,
+                    name_for_usage.as_deref(),
+                );
+                let text = if outcome.text.is_empty() {
+                    // Same empty-text handling as the foreground path:
+                    // surface tool activity instead of a spurious error.
+                    if outcome.tool_calls.is_empty() {
+                        "(worker returned no text and no tool calls)".to_string()
+                    } else {
+                        format!(
+                            "(worker finished without a final text message; ran {} tool call(s): {})",
+                            outcome.tool_calls.len(),
+                            outcome.tool_calls.join(", ")
+                        )
+                    }
+                } else {
+                    outcome.text
+                };
+                store.finish(&id_in_task, WorkerStatus::Done(text));
+                store.release();
+                // Turn-start surface: one line. The result itself is
+                // delivered via the SubagentResult poll tool.
+                eprintln!("\x1b[32m[worker {id_in_task} done]\x1b[0m");
+            });
+            return Ok(json!({"subagent_id": id.clone(), "status": "running",
+                "note": "background worker started — poll with SubagentResult {\"id\": ...}"})
+                .to_string());
+        }
+
         let stream = agent.run_turn(prompt);
         // M6.33 SUB4: collect_agent_turn_with_cancel observes the
         // parent's cancel token between stream events. Pre-fix the
@@ -742,39 +1050,13 @@ impl Tool for SubAgentTool {
         // dev-plan/32 Stage I: push this turn's Usage to the workflow
         // usage sink if one is active on this thread. No-op outside
         // `/workflow run` — model-driven Task calls and tests stay
-        // unaffected.
-        if let Some(u) = outcome.usage.as_ref() {
-            crate::workflow::push_worker_usage(u.clone());
-
-            // A subagent's tokens were otherwise DROPPED outside a
-            // workflow — the orchestrator's `cumulative_usage` only
-            // counts the parent's own provider calls, not the work a
-            // Task spawned. Record the subagent's usage to the global
-            // per-model tracker AND the per-workspace ledger so a
-            // task's true cost (orchestrator + every subagent) is
-            // captured. Attribute to the subagent's *effective* model
-            // (its `agent_def` may pin a cheaper one than the parent) —
-            // same selection as the build path, so a cross-provider pin that
-            // fell back to the session model is billed to what actually ran.
-            let base_model = self.factory.base_model();
-            // Same selection as the build path (same config-driven usability
-            // check) so a cross-provider pin is billed to what actually ran.
-            let attr_config = crate::config::AppConfig::load().unwrap_or_default();
-            let eff_model = subagent_model(
-                agent_def.and_then(|d| d.model.as_deref()),
-                &base_model,
-                &attr_config,
-            );
-            let provider = crate::providers::ProviderKind::detect(eff_model)
-                .map(|k| k.name())
-                .unwrap_or("unknown");
-            let role = agent_name.unwrap_or("subagent");
-            crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path())
-                .record(provider, eff_model, u);
-            if let Ok(cwd) = std::env::current_dir() {
-                crate::usage::append_usage_ledger(&cwd, role, provider, eff_model, u);
-            }
-        }
+        // unaffected. Shared with the background worker path (S335).
+        record_subagent_usage(
+            outcome.usage.as_ref(),
+            agent_def,
+            &self.factory,
+            agent_name,
+        );
 
         if outcome.text.is_empty() {
             // L1: distinguish "did nothing" from "acted but produced no
@@ -972,6 +1254,93 @@ mod tests {
         let tool = SubAgentTool::new(factory);
         let out = tool.call(json!({"prompt": "go"})).await.unwrap();
         assert_eq!(out, "done");
+    }
+
+    #[tokio::test]
+    async fn background_worker_spawns_and_polls_to_done() {
+        let factory = SimpleFactory::new(vec![vec![text_script(&["worker-result"])]]);
+        let tool = SubAgentTool::new(factory);
+        let out = tool
+            .call(json!({"prompt": "go", "background": true}))
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let id = v["subagent_id"].as_str().unwrap().to_string();
+        assert_eq!(v["status"], "running");
+        assert!(id.starts_with("w-"), "worker id prefix: {id}");
+
+        // The call returned before the turn ran — but the worker's tokio
+        // task shares this runtime, so it must complete as we poll.
+        let poll = SubagentResultTool::new(tool.worker_store());
+        let mut result = String::new();
+        for _ in 0..100 {
+            result = poll.call(json!({"id": id.clone()})).await.unwrap();
+            if result.contains("\"done\"") {
+                break;
+            }
+            assert!(result.contains("\"running\""), "lifecycle: {result}");
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            result.contains("worker-result"),
+            "worker result text, got: {result}"
+        );
+        // Cap slot released after completion.
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            tool.worker_store().active.load(Ordering::Relaxed),
+            0,
+            "worker slot freed"
+        );
+    }
+
+    #[test]
+    fn worker_cap_limits_concurrent() {
+        let store = Arc::new(WorkerStore::default());
+        assert!(store.try_acquire());
+        assert!(store.try_acquire());
+        assert!(store.try_acquire());
+        assert!(
+            !store.try_acquire(),
+            "4th concurrent worker refused (cap {})",
+            WorkerStore::MAX_CONCURRENT
+        );
+        store.release();
+        assert!(store.try_acquire(), "slot freed after release");
+    }
+
+    #[tokio::test]
+    async fn poll_unknown_worker_errors() {
+        let store = Arc::new(WorkerStore::default());
+        let poll = SubagentResultTool::new(store);
+        let err = poll.call(json!({"id": "w-nope"})).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unknown worker"),
+            "actionable error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_build_failure_fails_fast_and_releases_slot() {
+        // No scripts → SimpleFactory::build errors → the background call
+        // must surface the error synchronously (not async in the poll)
+        // and must not leak the acquired cap slot.
+        let factory = SimpleFactory::new(vec![]);
+        let tool = SubAgentTool::new(factory);
+        let err = tool
+            .call(json!({"prompt": "boom", "background": true}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("factory exhausted"),
+            "build error surfaces sync, got: {err}"
+        );
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            tool.worker_store().active.load(Ordering::Relaxed),
+            0,
+            "cap slot released after failed build"
+        );
     }
 
     #[tokio::test]
