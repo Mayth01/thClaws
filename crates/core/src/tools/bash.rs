@@ -74,6 +74,11 @@ impl BashTool {
     pub fn with_cancel(cancel: crate::cancel::CancelToken) -> Self {
         Self { cancel: Some(cancel) }
     }
+
+    /// No cancellation token — used by tests and one-shot callers.
+    pub fn new() -> Self {
+        Self { cancel: None }
+    }
 }
 
 #[async_trait]
@@ -1483,7 +1488,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn echoes_stdout() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo hello-bash"}))
             .await
             .unwrap();
@@ -1742,7 +1747,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn captures_stderr() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo oops >&2"}))
             .await
             .unwrap();
@@ -1753,7 +1758,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn nonzero_exit_appended_to_output() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo done; exit 3"}))
             .await
             .unwrap();
@@ -1764,7 +1769,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stdout_and_stderr_both_captured() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo out; echo err >&2"}))
             .await
             .unwrap();
@@ -1778,7 +1783,7 @@ mod tests {
     async fn honors_cwd_argument() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("marker.txt"), "").unwrap();
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({
                 "command": "ls",
                 "cwd": dir.path().to_string_lossy(),
@@ -1791,7 +1796,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_long_running_commands() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({
                 "command": "sleep 5",
                 "timeout": 1000,
@@ -1809,7 +1814,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_secs_legacy_alias_works() {
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({
                 "command": "sleep 5",
                 "timeout_secs": 1,
@@ -1827,13 +1832,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn missing_command_errors() {
-        let err = BashTool.call(json!({})).await.unwrap_err();
+        let err = BashTool::new().call(json!({})).await.unwrap_err();
         assert!(format!("{err}").contains("command"));
     }
 
     #[test]
     fn bash_requires_approval() {
-        let bash = BashTool;
+        let bash = BashTool::new();
         assert!(bash.requires_approval(&json!({"command": "ls"})));
     }
 
@@ -2059,7 +2064,7 @@ mod tests {
         // If this env var doesn't reach the child, all the other
         // workarounds in M6.8 B1 are also broken, so this acts as
         // the canary for the whole apply_noninteractive_env path.
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo \"CI=$CI\""}))
             .await
             .unwrap();
@@ -2076,7 +2081,7 @@ mod tests {
         // bars, no interactive prompts." Tools like `less` /
         // `git log` / `vim` use it to skip pager / fall back to
         // non-interactive behaviour.
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo \"TERM=$TERM\""}))
             .await
             .unwrap();
@@ -2092,7 +2097,7 @@ mod tests {
         // npm respects this for confirmation prompts. Sample test
         // ensures the env var array stays in sync with the code
         // (a future refactor that drops it should fail this test).
-        let out = BashTool
+        let out = BashTool::new()
             .call(json!({"command": "echo \"NPM_CONFIG_YES=$NPM_CONFIG_YES\""}))
             .await
             .unwrap();
@@ -2206,7 +2211,7 @@ mod tests {
         crate::sandbox::Sandbox::init().unwrap();
 
         // A) cwd outside the workspace root → sandbox denies.
-        let a = BashTool
+        let a = BashTool::new()
             .call(json!({"command": "echo hi", "cwd": outside.path().to_str().unwrap()}))
             .await;
         eprintln!("[A cwd-outside] {a:?}");
@@ -2219,7 +2224,7 @@ mod tests {
 
         // B) command runs with default root; the command STRING is not
         //    path-checked, so an in-workspace echo just works.
-        let b = BashTool
+        let b = BashTool::new()
             .call(json!({"command": "echo IN_WS_OK"}))
             .await
             .expect("default-root command should run");
@@ -2229,7 +2234,7 @@ mod tests {
         // C) absolute exe path in the command, no cwd → NOT a sandbox
         //    denial. It runs and fails as a plain shell error (exit
         //    code / not found) — never "access denied".
-        let c = BashTool
+        let c = BashTool::new()
             .call(json!({"command": "/no/such/python_zzz_119 --version"}))
             .await
             .expect("a failing command returns Ok(output-with-exit-code), not Err");
