@@ -11,7 +11,7 @@
 
 use crate::tokens::estimate_tokens;
 use crate::types::{ContentBlock, Message, Role, ToolResultContent};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Plan-mode tool names whose tool_result content is always preserved
 /// during step-boundary compaction. Their outputs are short (a status

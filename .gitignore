@@ -60,3 +60,4 @@ Thumbs.db
 
 # Cargo mutants
 **/mutants.out*/
+tmp/

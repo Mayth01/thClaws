@@ -24,6 +24,11 @@ pub mod defaults {
     pub const WORKTREE: &str = include_str!("default_prompts/worktree.md");
     pub const COMPACTION: &str = include_str!("default_prompts/compaction.md");
     pub const COMPACTION_SYSTEM: &str = include_str!("default_prompts/compaction_system.md");
+    /// S335 smart-summary: structured distillation (current state /
+    /// completed / active work / key facts / next steps / open questions)
+    /// instead of blind compression. Used by `compact_with_summary` when
+    /// it writes the summary to `KB/temps/` and keeps a pointer in context.
+    pub const COMPACTION_SMART: &str = include_str!("default_prompts/compaction_smart.md");
     /// M6.29: audit-driven goal-continue prompt fired by `/goal continue`.
     /// Variables: {{ objective }}, {{ time_used_seconds }},
     /// {{ tokens_used }}, {{ token_budget }}, {{ remaining_tokens }},
