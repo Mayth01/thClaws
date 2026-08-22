@@ -139,6 +139,14 @@ pub struct AppConfig {
     ///   (20+ steps) where compaction alone isn't enough.
     pub plan_context_strategy: String,
 
+    /// S335: auto-compact the session at 80% of budget_tokens. `true`
+    /// (default) — long sessions stay inside the provider window with a
+    /// structured summary + pointer. Set `false` to disable automatic
+    /// compaction entirely (only explicit `/compact` then) — for sessions
+    /// where every message must survive verbatim.
+    #[serde(default = "default_auto_compact")]
+    pub auto_compact: bool,
+
     /// How installed skills are surfaced to the model (dev-plan/06 P2).
     /// Trade-offs between system-prompt token cost and discoverability.
     /// - `"full"` (default): every skill listed with name + description
@@ -516,6 +524,13 @@ fn default_stream_chunk_timeout_secs() -> u64 {
     120
 }
 
+/// S335: auto-compaction defaults ON. Field-level default (not struct-level)
+/// so a settings file that predates the key keeps compacting instead of
+/// silently turning it off via `bool::default()`.
+fn default_auto_compact() -> bool {
+    true
+}
+
 fn default_auto_learn_kms() -> String {
     "self_learn".to_string()
 }
@@ -593,6 +608,10 @@ impl Default for AppConfig {
             // M6.2 compact-between-steps is the safe default. M6.4
             // opt-in `clear` requires explicit project config.
             plan_context_strategy: "compact".to_string(),
+            // S335: auto-compaction ON by default — matches pre-S335
+            // behavior for existing settings files (missing key must not
+            // silently disable it).
+            auto_compact: default_auto_compact(),
             // dev-plan/06 P2: "full" is the safe default — preserves
             // pre-P2 behavior. Power users with many skills can opt
             // into "names-only" or "discover-tool-only".
@@ -721,6 +740,10 @@ pub struct ProjectConfig {
     /// Anything else falls back to `"compact"`.
     #[serde(rename = "planContextStrategy")]
     pub plan_context_strategy: Option<String>,
+    /// S335: `false` disables automatic session compaction entirely
+    /// (every message survives verbatim; only explicit `/compact`).
+    #[serde(rename = "autoCompact")]
+    pub auto_compact: Option<bool>,
     /// dev-plan/06 P2: how installed skills are surfaced in the
     /// system prompt. Accepts `"full"` (default), `"names-only"`,
     /// `"discover-tool-only"`. Anything else falls back to `"full"`.
@@ -962,6 +985,7 @@ impl Default for ProjectConfig {
             max_tokens: None,
             max_iterations: None,
             plan_context_strategy: None,
+            auto_compact: None,
             skills_listing_strategy: None,
             extract_save_skill_models: None,
             translator_subagent_model: None,
@@ -1526,6 +1550,9 @@ impl ProjectConfig {
                     // doesn't have a logging channel yet — defer.
                 }
             }
+        }
+        if let Some(b) = self.auto_compact {
+            config.auto_compact = b;
         }
         if let Some(ref s) = self.skills_listing_strategy {
             // Same merge-boundary validation as plan_context_strategy.
@@ -2491,6 +2518,25 @@ mod tests {
         let mut cfg2 = AppConfig::default();
         pc2.apply_to(&mut cfg2);
         assert!(!cfg2.hooks.any_configured());
+    }
+
+    /// S335: a settings file that predates the `autoCompact` key must NOT
+    /// silently disable compaction — struct-level `#[serde(default)]` would
+    /// default a missing bool to `false`; the field-level default fn keeps
+    /// it ON for existing files.
+    #[test]
+    fn settings_missing_auto_compact_defaults_on() {
+        let raw = r#"{"model": "claude-sonnet-4-6"}"#;
+        let pc: ProjectConfig = serde_json::from_str(raw).unwrap();
+        let mut cfg = AppConfig::default();
+        pc.apply_to(&mut cfg);
+        assert!(cfg.auto_compact, "missing key → compaction stays ON");
+        // Explicit opt-out works.
+        let raw_off = r#"{"autoCompact": false}"#;
+        let pc_off: ProjectConfig = serde_json::from_str(raw_off).unwrap();
+        let mut cfg_off = AppConfig::default();
+        pc_off.apply_to(&mut cfg_off);
+        assert!(!cfg_off.auto_compact, "autoCompact: false honored");
     }
 
     #[test]
