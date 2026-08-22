@@ -2,15 +2,16 @@
 //!
 //! Two strategies:
 //! 1. **`compact()`** — fast, synchronous drop-oldest. Used as a fallback.
-//! 2. **`compact_with_summary()`** — async, uses the provider to summarize
-//!    older messages into a compact text block before dropping. Preserves
-//!    more context quality at the cost of an extra API call.
-//!
-//! The agent loop calls `compact_with_summary()` when a provider is
-//! available, falling back to `compact()` on error.
+//! 2. **`compact_with_summary()`** — async, uses the provider to
+//!    smart-summarize older messages into a structured digest, writes the
+//!    full summary to `KB/temps/` under the session workspace, and keeps
+//!    only a short digest + file pointer in context (S335). The tail
+//!    (last 6 messages) stays verbatim. Falls back to drop-oldest on
+//!    provider error.
 
 use crate::tokens::estimate_tokens;
 use crate::types::{ContentBlock, Message, Role, ToolResultContent};
+use std::path::{Path, PathBuf};
 
 /// Plan-mode tool names whose tool_result content is always preserved
 /// during step-boundary compaction. Their outputs are short (a status
@@ -223,21 +224,29 @@ pub fn sanitize_tool_pairs(messages: &mut Vec<Message>) {
     messages.retain(|m| !m.content.is_empty());
 }
 
-/// Summarize older messages into a compact text block, then keep only
-/// the summary + recent messages. Returns the compacted message list.
+/// Smart-summarize older messages into a structured digest, write the full
+/// summary to `KB/temps/` under the session workspace, and keep a short
+/// digest + file pointer in context (S335). The tail (last 6 messages /
+/// 3 user-assistant turns) stays verbatim.
 ///
 /// Strategy:
 /// 1. Split messages into "old" (to be summarized) and "recent" (to keep).
-///    Keep at least the last 4 messages (2 turns) untouched.
+///    Keep at least the last 6 messages (3 turns) untouched.
 /// 2. Render old messages into a text block for the summarizer.
-/// 3. Call the provider to generate a summary (max 2K tokens output).
-/// 4. Prepend a synthetic user message with the summary, then append recent.
+/// 3. Call the provider to generate a structured summary (max 2K tokens
+///    output) using the smart-summary prompt.
+/// 4. Write the full summary to `<workspace>/KB/temps/ctx-<session>-<ts>.md`
+///    and prepend a synthetic user message with a short digest of the
+///    summary + the file path as a pointer, then append recent.
+///    If the file write fails, the full summary text is inlined instead.
 /// 5. If the API call fails, fall back to drop-oldest.
 pub async fn compact_with_summary(
     messages: &[Message],
     budget_tokens: usize,
     provider: &dyn crate::providers::Provider,
     model: &str,
+    session_id: &str,
+    workspace: &Path,
 ) -> Vec<Message> {
     if messages.is_empty() {
         return Vec::new();
@@ -248,8 +257,8 @@ pub async fn compact_with_summary(
         return messages.to_vec();
     }
 
-    // Keep at least the last 4 messages (2 user-assistant turns).
-    let keep_recent = messages.len().min(4).max(1);
+    // Keep at least the last 6 messages (3 user-assistant turns).
+    let keep_recent = messages.len().min(6).max(1);
     let split_at = messages.len().saturating_sub(keep_recent);
     if split_at == 0 {
         return compact(messages, budget_tokens);
@@ -264,10 +273,10 @@ pub async fn compact_with_summary(
         return compact(messages, budget_tokens);
     }
 
-    // Ask the provider to summarize.
+    // Ask the provider to summarize — structured smart summary (S335).
     let summary_prompt = crate::prompts::render_named(
-        "compaction",
-        crate::prompts::defaults::COMPACTION,
+        "compaction_smart",
+        crate::prompts::defaults::COMPACTION_SMART,
         &[("conversation", &rendered)],
     );
     let summary_system = crate::prompts::load(
@@ -293,15 +302,14 @@ pub async fn compact_with_summary(
             let result = crate::providers::collect_turn(crate::providers::assemble(stream)).await;
             match result {
                 Ok(turn) if !turn.text.is_empty() => {
+                    let pointer_msg =
+                        save_summary_file(session_id, workspace, &turn.text);
                     let mut out = Vec::with_capacity(1 + recent.len());
                     // Synthetic summary message as a system-context user message.
                     out.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
-                            text: format!(
-                                "[Conversation summary — earlier messages were compacted]\n\n{}",
-                                turn.text
-                            ),
+                            text: pointer_msg,
                         }],
                     });
                     out.extend_from_slice(recent);
@@ -311,6 +319,63 @@ pub async fn compact_with_summary(
             }
         }
         Err(_) => compact(messages, budget_tokens),
+    }
+}
+
+/// Write the summary to `<workspace>/KB/temps/ctx-<session>-<ts>.md` and
+/// build the in-context pointer message: a short digest (first ~500 chars
+/// — the smart prompt leads with "Current State") plus the file path the
+/// model can Read on demand. On any write failure, degrade to inlining
+/// the full summary text (pre-S335 behavior).
+fn save_summary_file(session_id: &str, workspace: &Path, summary: &str) -> String {
+    let sanitized: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(16)
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = workspace.join("KB").join("temps");
+    let path = dir.join(format!("ctx-{sanitized}-{ts}.md"));
+    if std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&path, summary))
+        .is_ok()
+    {
+        prune_summary_files(&dir, &sanitized, 5);
+        let digest: String = summary.chars().take(500).collect();
+        format!(
+            "[Context condensed — earlier turns summarized; tail kept verbatim]\n\n{digest}\n\nFull summary saved to: {} — use the Read tool if you need earlier decisions, constraints, or tool results.",
+            path.display()
+        )
+    } else {
+        format!("[Context condensed — earlier turns summarized]\n\n{summary}")
+    }
+}
+
+/// Keep only the `keep` newest `ctx-<session>-*` files in `dir`.
+/// Timestamp-padded filenames sort chronologically, so a sorted prefix is
+/// the oldest set. Oldest are removed once the per-session cap is hit.
+fn prune_summary_files(dir: &Path, session: &str, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("ctx-{session}-");
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(&prefix))
+        .collect();
+    names.sort();
+    for n in names.iter().take(names.len().saturating_sub(keep)) {
+        let _ = std::fs::remove_file(dir.join(n));
     }
 }
 
@@ -1107,5 +1172,120 @@ mod tests {
         );
         // Step 2's edit result is post-latest-boundary → preserved.
         assert_eq!(first_tool_result_text(&msgs[6]).unwrap().len(), 4_000,);
+    }
+
+    // ---- S335 smart-summary: save_summary_file / prune ----
+
+    #[test]
+    fn summary_file_writes_and_returns_pointer() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let summary = "## Current State\nmid-compaction session";
+        let pointer = save_summary_file("sess-abc123", dir.path(), summary);
+
+        // File exists under KB/temps/ with the sanitized session prefix.
+        let kb_temps = dir.path().join("KB").join("temps");
+        let entries: Vec<_> = std::fs::read_dir(&kb_temps)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one ctx file: {entries:?}");
+        assert!(
+            entries[0].starts_with("ctx-sess-abc123-"),
+            "session-prefixed name, got {entries:?}"
+        );
+        assert!(
+            std::fs::read_to_string(kb_temps.join(&entries[0])).unwrap() == summary,
+            "full summary written, not a digest"
+        );
+
+        // Pointer message: digest + resolvable path + Read hint.
+        assert!(pointer.contains(summary), "digest carries the head");
+        assert!(
+            pointer.contains("ctx-sess-abc123-"),
+            "pointer names the file, got: {pointer}"
+        );
+        assert!(pointer.contains("Read tool"), "recovery net discoverable");
+    }
+
+    #[test]
+    fn summary_file_sanitizes_session_id() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        save_summary_file("sess-18ce0fa8/..//weird id!", dir.path(), "x");
+        let kb_temps = dir.path().join("KB").join("temps");
+        let entries: Vec<_> = std::fs::read_dir(&kb_temps)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].starts_with("ctx-sess-18ce0fa8_"),
+            "path separators neutralized, got {entries:?}"
+        );
+        assert!(
+            !entries[0].contains('/') && !entries[0].contains(".."),
+            "no traversal possible: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn summary_file_prunes_to_keep() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        for i in 0..7 {
+            save_summary_file("sess-prune", dir.path(), &format!("summary {i}"));
+        }
+        let kb_temps = dir.path().join("KB").join("temps");
+        let entries: Vec<_> = std::fs::read_dir(&kb_temps)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries.len(), 5, "capped at 5 per session: {entries:?}");
+        // Oldest removed — the kept set is the 3 latest "summary N" bodies.
+        let kept: Vec<String> = entries
+            .iter()
+            .map(|n| std::fs::read_to_string(kb_temps.join(n)).unwrap())
+            .collect();
+        assert!(
+            kept.contains(&"summary 6".to_string())
+                && kept.contains(&"summary 5".to_string())
+                && kept.contains(&"summary 4".to_string()),
+            "newest survive: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn summary_file_digests_long_text() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let long = "D".repeat(2_000);
+        let pointer = save_summary_file("sess-digest", dir.path(), &long);
+        assert!(pointer.contains(&"D".repeat(500)), "digest = first 500");
+        assert!(
+            !pointer.contains(&"D".repeat(501)),
+            "pointer never carries the full body"
+        );
+    }
+
+    #[test]
+    fn summary_file_falls_back_to_inline_on_write_failure() {
+        use tempfile::tempdir;
+        // workspace path is a FILE → KB/temps cannot be created.
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let pointer = save_summary_file("sess-fail", &file, "FULL SUMMARY BODY");
+        assert!(
+            pointer.contains("FULL SUMMARY BODY"),
+            "full summary inlined on failure, got: {pointer}"
+        );
+        assert!(
+            !pointer.contains("Read tool"),
+            "no dangling pointer when nothing was written: {pointer}"
+        );
     }
 }
