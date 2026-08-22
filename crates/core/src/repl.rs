@@ -8908,6 +8908,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         target,
                         provider.as_ref(),
                         &config.model,
+                        &session.id,
+                        std::path::Path::new(&session.cwd),
                     )
                     .await;
                     let old_id = session.id.clone();

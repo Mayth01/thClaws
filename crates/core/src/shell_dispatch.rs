@@ -929,6 +929,8 @@ pub async fn dispatch(
                 target,
                 provider.as_ref(),
                 &state.config.model,
+                &state.session.id,
+                std::path::Path::new(&state.session.cwd),
             )
             .await;
             let fallback_note = if summary_history.len() < history.len()
