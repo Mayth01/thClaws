@@ -1138,8 +1138,13 @@ mod tests {
             "child should see initial tools, got {names1:?}"
         );
         assert!(
-            child1.system_text().contains("INITIAL_SYSTEM"),
-            "child should see initial system; got: {:?}",
+            child1.system_text().contains("# Sub-agent mode"),
+            "child should get the lean sub-agent system (S334); got: {:?}",
+            child1.system_text()
+        );
+        assert!(
+            !child1.system_text().contains("INITIAL_SYSTEM"),
+            "lean system must NOT inherit the parent's full prompt; got: {:?}",
             child1.system_text()
         );
 
@@ -1172,13 +1177,14 @@ mod tests {
             "child built after refresh must NOT see old tool, got {names2:?}"
         );
         assert!(
-            child2.system_text().contains("REFRESHED_SYSTEM"),
-            "child built after refresh must see fresh system; got: {:?}",
+            child2.system_text().contains("# Sub-agent mode"),
+            "child built after refresh still gets the lean sub-agent system; got: {:?}",
             child2.system_text()
         );
         assert!(
-            !child2.system_text().contains("INITIAL_SYSTEM"),
-            "child built after refresh must NOT see stale system; got: {:?}",
+            !child2.system_text().contains("INITIAL_SYSTEM")
+                && !child2.system_text().contains("REFRESHED_SYSTEM"),
+            "lean system must never carry the snapshot's system (S334); got: {:?}",
             child2.system_text()
         );
         // The grok-main/deepseek-workers bug: an unpinned subagent must
