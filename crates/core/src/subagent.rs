@@ -314,7 +314,7 @@ impl AgentFactory for ProductionAgentFactory {
         // model/provider are all needed and we want them to come from
         // the same instant (so a refresh between reads can't tear,
         // e.g. a model id from provider A paired with provider B).
-        let (parent_system, base_tools, session_model, provider) = {
+        let (_parent_system, base_tools, session_model, provider) = {
             // L2: recover from a poisoned lock instead of panicking — the
             // only writers do trivial field assignments, so the inner
             // data is always consistent even if a writer panicked.
@@ -353,26 +353,20 @@ impl AgentFactory for ProductionAgentFactory {
                 }
             };
 
-        // System prompt: parent's full prompt + (optional) agent
-        // instructions + (when nested) the subagent-mode addendum.
+        // System prompt (S334): lean base, not the parent's full prompt.
+        // The sub-agent runs a BOUNDED delegation — it does not inherit the
+        // parent's CLAUDE.md + memory + KMS + skills cascade (~40-50K
+        // tokens/call). It gets its own role instructions (if any) plus the
+        // canonical subagent-mode text. The tools carry their own docs, and
+        // safety invariants are STRUCTURALLY enforced (D-GOV-4 blocked
+        // tools / Python gates), not prompt-carried — so nothing is lost.
         let mut system = agent_def
-            .map(|d| {
-                if d.instructions.is_empty() {
-                    parent_system.clone()
-                } else {
-                    format!(
-                        "{}\n\n# Agent instructions\n{}",
-                        parent_system, d.instructions
-                    )
-                }
-            })
-            .unwrap_or_else(|| parent_system.clone());
-        if child_depth > 0 {
-            system.push_str(&crate::prompts::load(
-                "subagent",
-                crate::prompts::defaults::SUBAGENT,
-            ));
-        }
+            .map(|d| d.instructions.clone())
+            .unwrap_or_default();
+        system.push_str(&crate::prompts::load(
+            "subagent",
+            crate::prompts::defaults::SUBAGENT,
+        ));
         let max_iter = agent_def
             .map(|d| d.max_iterations)
             .unwrap_or(self.max_iterations);
