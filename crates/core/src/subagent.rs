@@ -899,6 +899,20 @@ impl Tool for SubAgentTool {
                         if agent_names.is_empty() { "none configured".to_string() }
                         else { agent_names.join(", ") }
                     )
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "S335 worker: spawn detached — returns a worker id (w-...) immediately instead of blocking; poll it with the SubagentResult tool.",
+                    "default": false
+                },
+                "model": {
+                    "type": "string",
+                    "description": "S335 worker: pin the worker to a specific model id (overrides the agent def's model)."
+                },
+                "tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "S335 worker: extra tool names to ADD to the worker's kit (merged after allow/deny lists)."
                 }
             },
             "required": ["prompt"]
