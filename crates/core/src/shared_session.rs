@@ -4720,7 +4720,7 @@ async fn handle_line(
     // small and the in-memory history bounded. Silent except for a
     // dim `[compacted: …]` notice — users should know when earlier
     // messages stop reaching the model.
-    maybe_auto_compact(state, events_tx);
+    maybe_auto_compact(state, events_tx).await;
 
     let lead_mb = crate::team::Mailbox::new(crate::team::Mailbox::default_dir());
     let _ = lead_mb.write_status("lead", "working", None);
@@ -4779,7 +4779,7 @@ async fn handle_line_with_images(
         &format!("\n\x1b[36m❯ {display}\x1b[0m\n\x1b[32m"),
     );
 
-    maybe_auto_compact(state, events_tx);
+    maybe_auto_compact(state, events_tx).await;
 
     let lead_mb = crate::team::Mailbox::new(crate::team::Mailbox::default_dir());
     let _ = lead_mb.write_status("lead", "working", None);
