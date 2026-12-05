@@ -79,7 +79,7 @@ a sidebar with provider/sessions/knowledge/MCP sections, and a gear
 icon for Settings. [Chapter 4](ch04-desktop-gui-tour.md) is the full
 tour with screenshots and keyboard shortcuts.
 
-![thClaws Desktop GUI](../user-manual-img/ch-01/main-window-layout.png)
+![thClaws Desktop GUI](../user-manual-img/ch-04/main-window.png)
 
 ### Interactive CLI
 
@@ -90,7 +90,7 @@ thclaws --cli
 Same agent, just in a terminal. Every feature in this manual works
 here — it's the backbone the GUI wraps.
 
-![thClaws Interactive CLI](../user-manual-img/ch-03/thclaws-interactive-cli.png)
+![The CLI REPL on launch — startup lines, the banner with version, model, permission mode and session id, then the `>` prompt](../user-manual-img/ch-03/interactive-cli.png)
 
 Inside the REPL, lines you type fall into three buckets:
 
@@ -157,7 +157,7 @@ The `--resume` chain is also what powers **heartbeat schedules** —
 recurring jobs that keep one growing conversation instead of starting
 amnesiac every fire. See [Chapter 19](ch19-scheduling.md#heartbeats).
 
-![thClaws Non-Interactive Mode](../user-manual-img/ch-03/thclaws-non-interactive.png)
+![Print mode — one turn, the tool calls it made, the answer, then exit](../user-manual-img/ch-03/non-interactive.png)
 
 ### `--serve` (HTTP/WebSocket server)
 
@@ -168,7 +168,7 @@ thclaws --serve --bind 0.0.0.0        # bind all interfaces (auth required)
 thclaws --serve --gui                 # plus open desktop window on same engine
 ```
 
-![thClaws --serve mode](../user-manual-img/ch-03/thclaws-serve-mode.png)
+![`--serve` on launch — the host URL, then the per-agent URL to open in a browser](../user-manual-img/ch-03/serve-mode.png)
 
 The same agent engine, exposed over HTTP + WebSocket — covers two
 use cases:
@@ -179,10 +179,11 @@ use cases:
   open a public port).
 - **AI Agent (API server) surface** — `--serve` also exposes
   `/v1/chat/completions` (OpenAI-compatible, so Cursor, Aider, n8n,
-  openai-python can call it as-is) and `/agent/run` +
-  `/v1/agent/info` (thClaws-native, for orchestrators). One agent
-  instance can serve humans and
-  other software at the same time.
+  openai-python can call it as-is), `/v1/messages`
+  (Anthropic-compatible, for the `anthropic` SDKs or anything set up
+  with `ANTHROPIC_BASE_URL`), and `/agent/run` + `/v1/agent/info`
+  (thClaws-native, for orchestrators). One agent instance can serve
+  humans and other software at the same time.
 
 Default bind is `127.0.0.1` only (single-user, localhost loopback).
 To expose to other machines use `--bind 0.0.0.0` and set
@@ -217,7 +218,7 @@ LINE / browser bridge built on top of `--serve`.
 
 ## Sessions
 
-Every turn is auto-saved to `./.thclaws/sessions/<id>.jsonl`. Sessions
+Every turn is auto-saved to `./.thclaws/state/sessions/<id>.jsonl`. Sessions
 are **project-scoped** — start thClaws in a fresh directory and you
 get an empty session list.
 
@@ -229,26 +230,60 @@ sessions interact with provider / model switches.
 
 The sandbox root also holds project-scoped config and runtime state:
 
+Since **workspace v2** the directory has two tiers, and the split is
+worth knowing because it decides what travels with your agent and what
+stays on the machine.
+
+**Config tier — the agent itself.** Deployable, publishable, worth
+committing:
+
 ```
 .thclaws/
-├── settings.json     project config (model, permissions, tool lists, kms.active)
-├── mcp.json          project MCP servers
-├── agents/           agent definitions (*.md)
-├── skills/           installed skills
-├── commands/         legacy prompt-template slash commands
-├── plugins/          installed plugin bundles
-├── plugins.json      plugin registry (project scope)
-├── prompt/           prompt overrides
-├── sessions/         session history — see Chapter 7
-├── memory/           MEMORY.md + per-topic memory files — see Chapter 8
-├── kms/              project-scope knowledge bases — see Chapter 9
-├── rules/            extra *.md rules injected into the system prompt
-├── AGENTS.md         project-level agent instructions
-└── team/             Agent Teams runtime state — see Chapter 17
+├── settings.json      project config (model, permissions, tool lists, kms.active)
+├── mcp.json           project MCP servers
+├── AGENTS.md          project-level agent instructions
+├── agents/            agent definitions (*.md)
+├── skills/            installed skills
+├── commands/          legacy prompt-template slash commands
+├── plugins/           installed plugin bundles
+├── plugins.json       plugin registry (project scope)
+├── prompt/            prompt overrides
+├── rules/             extra *.md rules injected into the system prompt
+├── data/              files the agent ships with
+├── agent_workflow/    authored workflow scripts (*.js) — see Chapter 25
+└── memory/            MEMORY.md + per-topic memory files — see Chapter 8
 ```
 
-Check these into git to share with your team; add `.thclaws/sessions/`
-and `.thclaws/team/` to `.gitignore` since those are runtime state.
+**State tier — this machine's runtime.** Gitignored, never published,
+preserved across agent updates:
+
+```
+.thclaws/state/
+├── sessions/          session history — see Chapter 7
+├── kms/               project-scope knowledge bases — see Chapter 9
+├── team/              Agent Teams runtime state — see Chapter 17
+├── workflows/         workflow run state — see Chapter 25
+├── schedule/          scheduled-job state — see Chapter 19
+├── todos.md           the agent's scratchpad
+├── usage/  usage.jsonl  token accounting
+├── media-jobs.jsonl   in-flight video jobs — see Chapter 11
+├── phone-home.json    thClaws Remote binding
+├── cache/             assorted caches
+└── browser-profile/   the managed Chromium profile — see Chapter 28
+```
+
+> **Upgrading from an older version?** Nothing to do. The first time
+> thClaws opens a pre-v2 workspace it moves these entries under
+> `state/` for you — a move, not a copy, so nothing is lost. `memory/`
+> deliberately stays at the top level: it is part of the agent, not
+> machine state.
+
+Publishing an agent (`/cloud publish`) or deploying one (`/deploy`)
+carries the config tier and skips `state/` entirely, which is why a
+published agent never leaks your sessions, knowledge bases or cookies.
+
+Check these into git to share with your team; add `.thclaws/state/sessions/`
+and `.thclaws/state/team/` to `.gitignore` since those are runtime state.
 
 User-global equivalents live under `~/.config/thclaws/` (plus
 `~/.claude/` as a Claude Code fallback).
@@ -278,8 +313,8 @@ template file that lists every field at its default value. Open
 | `model` | string | `"claude-sonnet-4-6"` | [Chapter 6](ch06-providers-models-api-keys.md) |
 | `maxTokens` | number | `32000` | (max output tokens per turn) |
 | `maxIterations` | number | `50` | (per-turn tool-call loop cap) |
-| `thinkingBudget` | number | `10000` | [Chapter 6](ch06-providers-models-api-keys.md) (Anthropic extended-thinking) |
-| `searchEngine` | string | `"auto"` | (`auto` / `tavily` / `brave` / `serpapi` / `duckduckgo`) |
+| `thinkingBudget` | number | *(unset = auto)* | [Chapter 6](ch06-providers-models-api-keys.md) — thinking level as a token budget: `0` off, `2048` low, `10000` medium, `32000` high; written by `/thinking` and the sidebar pills |
+| `searchEngine` | string | `"auto"` | (`auto` / `tavily` / `brave` / `serpapi` / `youcom` / `serply` / `keenable` / `duckduckgo`) |
 
 #### Permissions & tools
 

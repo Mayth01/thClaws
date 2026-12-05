@@ -2,6 +2,9 @@
 
 **knowledge base** (KMS — Knowledge Management System) คือโฟลเดอร์ของ markdown page ที่คุณดูแลเอง พร้อมกับ `index.md` ที่ทำหน้าที่เป็นสารบัญซึ่ง agent อ่านทุก turn แนวคิดนี้ได้แรงบันดาลใจมาจาก [LLM wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) ของ Andrej Karpathy โดย thClaws ใส่ KMS มาให้ในตัวอยู่แล้ว ไม่มี embeddings ไม่มี vector store มีแค่ grep กับ read
 
+![knowledge base ที่ attach เข้ากับโปรเจกต์แล้ว — ส่วน Knowledge ในแถบข้างแสดงรายการพร้อมกล่องติ๊ก และ `(proj)` บอกขอบเขต](../user-manual-img/ch-09/kms-attached.png)
+
+
 Use case:
 
 - **บันทึกส่วนตัว** — ทุกสิ่งที่คุณเรียนรู้เกี่ยวกับ API, library หรือ codebase ของลูกค้า
@@ -24,7 +27,7 @@ Use case:
 มีสอง scope ที่มีโครงสร้างภายในเหมือนกัน
 
 - **User** — `~/.config/thclaws/kms/<name>/` — ใช้ได้ในทุกโปรเจกต์
-- **Project** — `.thclaws/kms/<name>/` — อยู่กับ repo และตามไปกับ git ถ้าถูก track ไว้
+- **Project** — `.thclaws/state/kms/<name>/` — อยู่กับ repo และตามไปกับ git ถ้าถูก track ไว้
 
 หากมีชื่อซ้ำกันทั้งสอง scope ฝั่ง **project** จะถูกเลือกใช้ก่อน
 
@@ -52,7 +55,7 @@ Use case:
 ```yaml
 ---
 title: ชื่อหน้าที่อ่านออก       # ใส่ไม่ครบ → fallback ใช้ชื่อไฟล์
-topic: บรรยายในบรรทัดเดียว     # render เป็น Description: …; ขาดบรรทัดนี้ก็ถูก omit
+topic: บรรยายในบรรทัดเดียว     # คือสิ่งที่ index แสดงสำหรับหน้านี้ — ควรเขียนไว้
 sources: ["https://…", "memory"]  # **บังคับ** — provenance (URLs, session-XYZ, memory, หรือ [] สำหรับ opinion)
 category: หมวดหมู่ (optional)
 tags: [optional, free-form]
@@ -74,8 +77,6 @@ verified: 2026-05-11                  # stamp เฉพาะตอน /research
 ---
 
 # {title}
-Description: {topic}
----
 
 (body)
 ```
@@ -158,9 +159,9 @@ auto-learn ไม่แตะ KMS ที่คุณ curate เอง (`notes`, 
 - **คุมเสียงรบกวน** — session บางอันไม่ได้มี insight ทุกครั้ง ไม่อยากให้
   KMS หลักโดน pollute
 - **reset ง่าย** — เลิกชอบสิ่งที่ agent เรียนรู้? `rm -rf
-  .thclaws/kms/self_learn/` แล้วเริ่มใหม่
-- **review แยกได้** — `git diff .thclaws/kms/self_learn/` ดูเฉพาะที่
-  agent เรียนรู้จากตัวเอง, `git diff .thclaws/kms/notes/` ดูเฉพาะที่
+  .thclaws/state/kms/self_learn/` แล้วเริ่มใหม่
+- **review แยกได้** — `git diff .thclaws/state/kms/self_learn/` ดูเฉพาะที่
+  agent เรียนรู้จากตัวเอง, `git diff .thclaws/state/kms/notes/` ดูเฉพาะที่
   คุณ curate เอง
 
 ### Setting เพิ่มเติม
@@ -224,6 +225,31 @@ To grep all pages, call `KmsSearch(kms: "notes", pattern: "...")`.
 
 พร้อมทั้งลงทะเบียน `KmsRead` / `KmsSearch` (และ `KmsWrite` / `KmsAppend` / `KmsDelete` ที่ mutate ได้) ไว้ในรายการ tool ให้ด้วย **slash command หลายตัวด้านล่างต้องการ KMS ที่ active อย่างน้อยหนึ่งตัว** — ถ้าไม่มี KMS active เลย tools ของ KMS จะไม่ถูก register เข้า registry และ agent จะแอ็กเซส KMS ใด ๆ ทาง name ไม่ได้
 
+### การดึงข้อมูลอัตโนมัติ (ไม่ต้องบอกว่า "จาก KMS")
+
+index ด้านบนบอก agent ว่า *มีอะไรอยู่บ้าง* แต่การหวังให้โมเดล **ตัดสินใจ**
+ไปเปิดดูเองนั้นไม่แน่นอน — พอถามแบบลำลองหรือถามว่า "เล่าเรื่อง X ให้ฟังหน่อย"
+โมเดล (แม้แต่ตัวเก่งๆ) มักตอบจากข้อมูลที่เทรนมาแล้วข้าม KMS ไป thClaws จึงทำ
+**pre-retrieval แบบกำหนดแน่นอน** เพิ่มอีกชั้น: ทุกข้อความที่ส่งเข้ามา engine
+จะค้น KMS ที่ active อยู่ด้วย keyword ของข้อความนั้นเอง แล้วถ้าเจอที่ตรงมากพอ
+จะแทรกรายการชี้เป้าสั้นๆ ของ **หน้า topic** ที่ตรงกันเข้าไปในเทิร์นนั้นเลย เช่น
+
+```
+## Relevant KMS pages (auto-matched to this message)
+- `KMS: notes/auth-flow` — JWT refresh pattern we use
+```
+
+จากนั้น agent จะอ่านหน้าเหล่านั้นแล้วตอบจากมัน (พร้อมอ้างอิงว่า
+`KMS: <name>/<page>`) แทนที่จะคิดคำตอบใหม่เองหรือไปค้นเว็บซ้ำ กลไกนี้มี
+relevance เป็นตัวคุม การทักทาย งานเขียนโค้ด หรือคำถามนอกเรื่องจึงไม่ดึงอะไร
+มาเลย และหน้าประเภท provenance/audit (session digest, dream log) จะถูกข้ามไป
+เพื่อเลือกหน้า topic ที่เป็นตัวหลักแทน
+
+ผลลัพธ์คือ ถามว่า "เล่าเรื่องคอร์กี้ให้ฟังหน่อย" แล้วได้หน้าที่ *คุณ* เรียบเรียง
+ไว้เองกลับมา ไม่ต้องเติมว่า "จาก KMS" (ต้องมี BM25 search index ซึ่ง binary
+ที่ปล่อยออกมามีให้อยู่แล้ว ส่วนคนที่ `cargo install` เองต้องเปิดด้วย
+`--features kms_search_index`)
+
 ## Slash commands
 
 surface เต็ม จัดกลุ่มตาม purpose
@@ -274,11 +300,11 @@ subcommand ส่วนใหญ่รับ alias สั้น ๆ (เช่�
 created KMS 'meeting-notes' (user) → /Users/you/.config/thclaws/kms/meeting-notes
 
 ❯ /kms new --project design-decisions
-created KMS 'design-decisions' (project) → ./.thclaws/kms/design-decisions
+created KMS 'design-decisions' (project) → ./.thclaws/state/kms/design-decisions
 ```
 
 - scope ดีฟอลต์คือ **user** (ใช้ได้ในทุกโปรเจกต์)
-- ใส่ `--project` เพื่อให้ไปอยู่ใน `.thclaws/kms/` (ติดไปกับ repo)
+- ใส่ `--project` เพื่อให้ไปอยู่ใน `.thclaws/state/kms/` (ติดไปกับ repo)
 
 ### `/kms use NAME`
 
@@ -308,6 +334,12 @@ KMS 'archived-docs' detached (system prompt updated)
 | `<file.pdf>` | run `pdftotext` ก่อน (ต้องติดตั้ง `poppler-utils`) แล้วค่อย ingest |
 | `https://...` URL | HTTP fetch (timeout 30s); response body ได้ banner `<!-- fetched from <url> on <date> -->` ก่อน ingest |
 | `$` | พิเศษ — "chat session ปัจจุบัน" trigger agent turn ที่สรุป conversation เป็น wiki page (200–1500 คำ, สังเคราะห์) แล้วเรียก `KmsWrite` ชื่อ page จาก `session.title` (sanitize) ถ้ามี ไม่งั้น `session.id` (`sess-<hex>`) — ดูด้านล่าง |
+
+**Atomic notes จากเอกสาร** ในแท็บ Files ของ GUI คำสั่ง *Add to KMS as atomic
+notes* รัน writer ของ `/research` บน source ที่ archive ไว้แทนการสรุปหน้าเดียว:
+digest เอกสารทีละ window ตรวจ quote ของ claim แล้วได้หน้า topic (ทับ stub) บวก
+หนึ่ง note ต่อหนึ่งความคิด ทุกหน้าอ้างอิง `../sources/<alias>.md` ดู
+[บทที่ 4](ch04-desktop-gui-tour.md) และ [บทที่ 20](ch20-research.md)
 
 flag เสริม:
 
@@ -383,6 +415,33 @@ filed answer → /Users/you/.config/thclaws/kms/notes/pages/oauth-debugging-reca
 ```
 
 ชื่อ page คือ `<title>` ที่ sanitize เป็น stem frontmatter pre-set เป็น `category: answer, filed_from: chat` body คือข้อความ assistant ล่าสุดทั้งดุ้น ใต้ H1 ที่ใส่ title ไว้
+
+### `/kms verify [NAME] [--llm] [--fix] [--stale-days N] [--page SLUG]`
+
+ถ้า `lint` ถามว่า **โครงสร้าง** ยังดีอยู่ไหม `verify` ถามว่า **หลักฐาน** ยังอยู่ไหม ไม่ใส่ชื่อก็ได้ จะใช้ KMS ที่ผูกอยู่
+
+pass เริ่มต้นอ่านไฟล์อย่างเดียว ไม่มีค่าใช้จ่าย:
+
+| การตรวจ | จับอะไร |
+|---|---|
+| unresolved citation | `[N]` ที่ไม่ตรงกับ source ใดใน registry ของ KMS |
+| missing archive | source ที่ถูกอ้างแต่ไม่มีสำเนาใน `sources/` |
+| quote drift | claim ที่ข้อความ verbatim ของมันไม่อยู่ใน source ที่ archive ไว้แล้ว แปลว่า archive ถูกแก้หรือถูกแทนที่หลังจากสกัด claim นั้นมา |
+| link ใน URL | linker เขียนทับคำที่อยู่ในที่อยู่เว็บ เหลือ `https://[[tracxn]].com/…` ใช้ `--fix` ถอดออก และถอดเฉพาะกรณีนี้เท่านั้น |
+| `sources:` drift | frontmatter กับ body ไม่ตรงกันว่า note ยืนอยู่บน source ไหน |
+| uncited assertion | ย่อหน้าที่อ้างตัวเลขโดยไม่มี citation เลยทั้งย่อหน้า |
+| stale | note ที่ `updated:` เก่ากว่า `--stale-days` (ค่าเริ่มต้น 90) |
+
+`--llm` เพิ่มการตรวจอย่างเดียวที่ไฟล์ตอบไม่ได้ คือประโยคแต่ละประโยคตามมาจาก claim ที่มันอ้างหรือไม่ มันส่งไปแค่ note กับ **ข้อความ claim** ที่อยู่เบื้องหลัง citation ไม่ส่ง body ของ source เพราะ claim ถูกตรวจกับ source ไปแล้ว หนึ่งหน้าจึงใช้ prompt ราว 15 KB และรันครั้งละ 8 หน้า ส่วน verifier ของ v1 ถามคำถามเดียวกันด้วยการส่ง body ของทุก source กลับไปใหม่ทีละหน้า จนใช้เวลานานกว่าการค้นหาที่สร้างหน้าเหล่านั้นเสียอีก
+
+ตัว auditor เองก็ถูกตรวจด้วยมาตรฐานเดียวกับตัวสกัด ประโยคที่ถูก flag แต่ไม่ตรงกับ note แบบตัวต่อตัวจะถูกทิ้ง โมเดลที่ paraphrase input ของตัวเองจึงสร้าง finding ปลอมไม่ได้
+
+```
+❯ /kms verify research
+KMS 'research' verify — 51 page(s), 556 claim(s) re-checked against 56 archived source(s)
+
+20 finding(s)
+```
 
 ### `/kms lint NAME`
 
@@ -589,10 +648,24 @@ link ที่หักจากการ rename, `link --apply` ทอ page ใ
 `reconcile --apply` แก้ contradiction กรณี KMS สองตัวคุย topic
 เดียวกันแบบไม่ตรงกัน แล้วค่อย `drop --force` retire KMS ต้นทาง
 
+### `/kms rename OLD NEW`
+
+เปลี่ยนชื่อโฟลเดอร์ KMS ในที่เดิม (scope เดิม) ถ้า `OLD` ผูกกับโปรเจกต์อยู่
+การผูกจะตามชื่อใหม่ไปด้วย และใน GUI จะ rebuild agent ให้ system prompt
+เรียกชื่อใหม่ page, source และ wikilink ไม่ถูกแตะ — link ชี้ไปที่ slug
+ของ page ไม่ใช่ชื่อ KMS ปฏิเสธชื่อที่มีอยู่แล้วหรือมี path separator
+Alias: `mv`
+
+ใน GUI คลิกขวาที่ KMS ในรายการ **Knowledge** ของ sidebar จะได้เมนู
+**Rename…**, **Export OKF bundle…** และ **Delete…** (Delete ถามยืนยันก่อน
+แล้วรัน `/kms drop NAME --force`)
+
 ### `/kms drop NAME [--force]`
 
-destructive — ลบ directory tree ทั้ง KMS (`<scope>/.thclaws/kms/<name>/`
-หรือ `~/.config/thclaws/kms/<name>/`) Aliases: `delete`, `rm`
+ย้าย directory tree ทั้ง KMS ออกไป (`<scope>/.thclaws/state/kms/<name>/`
+หรือ `~/.config/thclaws/kms/<name>/`) — แต่ไม่ได้ทำลาย: สิ่งที่ถูกเอาออกจะ
+**ย้ายไปอยู่ `<scope>/.trash/`** เก็บไว้ 30 วัน และเอากลับมาได้ด้วย
+`/kms restore NAME` Aliases: `delete`, `rm`
 
 **default เป็น dry-run** ถ้าไม่ใส่ `--force` จะ print ว่าจะลบ
 page กี่ตัว source กี่ตัว แต่ไม่ touch ดิสก์:
@@ -616,6 +689,13 @@ section
 ไม่งั้นหายเลย แนะนำให้ pair กับ `/kms merge` ก่อน ถ้าทำ
 consolidation เพื่อให้มี copy ใน destination KMS ก่อน drop ตัว
 ต้นทาง
+
+### frontmatter ของคุณอยู่รอดการเขียนทับ
+
+`/research` เขียน note ใหม่ทุกครั้งที่ run ถัดมาเพิ่ม claim ให้ และ `write_page` แทนที่ทั้งไฟล์ มีสองข้อรับประกันที่กันไม่ให้สิ่งที่คุณดูแลไว้หายไป:
+
+- `created:` ถูกยกมาจากไฟล์บนดิสก์เสมอเมื่อผู้เขียนไม่ได้ระบุมา วันสร้างของ note จึงถูกตั้งครั้งเดียว
+- research update เก็บทุก key ที่ไม่ใช่ของตัวเองไว้ — `category`, `tags`, `aliases`, `verified` และอะไรก็ตามที่คุณเพิ่ม มันเป็นเจ้าของแค่ `title`, `type`, `kind`, `related`, `sources`, `claims`, `confidence` และ `updated` (ส่วน `status: derived` / `status: researching` จะถูกล้าง เพราะหน้านั้นถูกเขียนแล้ว)
 
 ## Schema versioning และกฎ frontmatter
 
@@ -684,7 +764,7 @@ notes-okf/
 
 ### Import — `/kms import-okf BUNDLE-DIR NAME [--project]`
 
-สร้าง KMS **ใหม่** ชื่อ `NAME` จาก bundle บนดิสก์ ค่าเริ่มต้นเป็น user scope เติม `--project` เพื่อสร้างไว้ใต้ `./.thclaws/kms/` แทน:
+สร้าง KMS **ใหม่** ชื่อ `NAME` จาก bundle บนดิสก์ ค่าเริ่มต้นเป็น user scope เติม `--project` เพื่อสร้างไว้ใต้ `./.thclaws/state/kms/` แทน:
 
 ```
 ❯ /kms import-okf ./partner-bundle partner-knowledge
@@ -809,7 +889,7 @@ Drop `<kms_root>/.index/` แล้ว rebuild จาก `pages/` บน disk Op
 
 Surface สำหรับ mutate KMS ที่ agent (และ `/dream` consolidator ด้านล่าง) ใช้ Always-on — register ใน registry ตลอด ไม่ว่ามี KMS active หรือไม่ ทำให้ `/dream` กับ side-channel agent ตัวอื่น bootstrap audit-log KMS จากศูนย์ได้ ทุกตัวยกเว้น `KmsCreate` ต้อง approval (KmsCreate idempotent + name-validated, risk เท่ากับ `SessionRename`)
 
-- `KmsWrite(kms, page, content)` — สร้างหรือเขียนทับ page รักษา YAML frontmatter ไว้, bump `updated:`, อัปเดต bullet ใน `index.md`, append `wrote | <page>` เข้า `log.md`. Auto-inject `# {title}\nDescription: {topic}\n---` block ถ้า body ไม่ขึ้นด้วย `# heading` Warn เมื่อ frontmatter ขาด `sources:`
+- `KmsWrite(kms, page, content)` — สร้างหรือเขียนทับ page รักษา YAML frontmatter ไว้, bump `updated:`, อัปเดต bullet ใน `index.md`, append `wrote | <page>` เข้า `log.md`. Auto-inject หัวเรื่อง `# {title}` ถ้า body ไม่ขึ้นด้วย `# heading` Warn เมื่อ frontmatter ขาด `sources:`
 - `KmsAppend(kms, page, content)` — ต่อท้าย page ที่มีอยู่ เร็วกว่า `KmsWrite` สำหรับการอัปเดตทีละนิด (log, journal, accumulating notes) bump `updated:` ถ้า page มี frontmatter
 - `KmsDelete(kms, page)` — ลบ page, ตัด bullet ออกจาก `index.md`, append `deleted | <page>` ใน `log.md` ใช้ตอน consolidate เพื่อปลด page ที่ซ้ำหรือล้าสมัย
 - `KmsCreate(name, scope)` — ensure ว่า KMS มีอยู่ Idempotent: return ref เดิมถ้ามีแล้ว ถ้ายังไม่มีก็ seed directory tree (pages/, sources/, index.md, log.md, SCHEMA.md, manifest.json) `/dream` Pass 5 ใช้ตัวนี้ bootstrap `dreams` KMS ก่อนเขียน summary
@@ -836,7 +916,7 @@ Surface สำหรับ mutate KMS ที่ agent (และ `/dream` consol
 
 ```
 /dream                 # consolidate 10 session ล่าสุด
-/dream --all           # consolidate ทุก session ใน .thclaws/sessions/
+/dream --all           # consolidate ทุก session ใน .thclaws/state/sessions/
 /dream auth            # ให้ bias ไปทาง topic "auth"
 /dream --all auth      # รวมกัน
 /agents                # ดู dream ที่ active + เริ่มเมื่อไหร่
@@ -877,12 +957,12 @@ dream agent รัน **5 pass:**
 
 #### การ review ผลลัพธ์
 
-dream agent รันด้วย `permission_mode: auto` — แก้และลบ page ได้โดยไม่ถาม **ขั้นตอน review คือ `git diff`** ถ้า project KMS ของคุณอยู่ใต้ git (ซึ่งควรจะอยู่ — `.thclaws/kms/` ก็แค่ markdown):
+dream agent รันด้วย `permission_mode: auto` — แก้และลบ page ได้โดยไม่ถาม **ขั้นตอน review คือ `git diff`** ถ้า project KMS ของคุณอยู่ใต้ git (ซึ่งควรจะอยู่ — `.thclaws/state/kms/` ก็แค่ markdown):
 
 ```bash
-git diff .thclaws/kms/                        # ดูว่าเปลี่ยนอะไร
-git checkout -- .thclaws/kms/                 # ทิ้งงานของ dream
-git add .thclaws/kms/ && git commit -m "..."  # รับงาน
+git diff .thclaws/state/kms/                        # ดูว่าเปลี่ยนอะไร
+git checkout -- .thclaws/state/kms/                 # ทิ้งงานของ dream
+git add .thclaws/state/kms/ && git commit -m "..."  # รับงาน
 ```
 
 หน้า `dream-YYYY-MM-DD.md` คือคำอธิบายของ agent เองว่าทำอะไรไปบ้าง — อ่านอันนี้ก่อน แล้วค่อย spot-check diff ที่สำคัญ ถ้า summary บอกว่า "no new insights" และเขียน stub page นั่นคือ no-op outcome ที่ valid เช่นกัน
@@ -937,6 +1017,40 @@ tool whitelist เหมือน `kms-linker` — `KmsRead, KmsSearch, KmsWrite
 
 `/kms reconcile` ค่าเริ่มต้น dry-run; `--apply` ลงมือ arg ตำแหน่งที่สอง narrow pass ลงเฉพาะ topic หรือ entity
 
+### `/kms maintain NAME [--apply]`
+
+**คำสั่งร่มเดียวสำหรับงานดูแลทั้งหมด** แทนที่จะรัน `lint`, `wrap-up --fix`
+และ `reconcile` แยกกัน `/kms maintain` จะส่ง subagent **`kms-maintain`**
+ที่มีมาให้ ไปรันทั้งหมดเป็น pipeline ชุดเดียว บวกอีกขั้นที่ตัวอื่นทำไม่ได้
+(กระทบยอด provenance กับ session ที่ยังมีอยู่จริง) ค่าเริ่มต้นเป็น dry-run
+ใส่ `--apply` เพื่อลงมือจริง ใช้ได้เฉพาะ GUI ชื่อพ้อง: `tidy`
+
+ห้าขั้น เรียงจากงานกลไกที่ถูกที่สุดไปหางานที่ต้องใช้วิจารณญาณมากที่สุด:
+
+1. **แก้โครงสร้าง** — ลิงก์ระหว่าง page ที่เสีย, page ที่หายไปจาก index,
+   frontmatter ที่จำเป็นแต่ขาด (งานของ `lint` + `kms-linker`)
+2. **กระทบยอดแหล่งที่มา** — glob ดู `.thclaws/state/sessions/` ที่มีอยู่จริง
+   แล้วถ้า page ไหนมี `sources:` ชี้ไปยัง `sess-…` ที่คุณลบ session ทิ้งไปแล้ว
+   จะตัดเฉพาะ id ที่ตายออก **ไม่เคยลบ page** — ความรู้ที่สร้างจาก session
+   มีอายุยืนกว่าตัว session เอง ตัดแค่ตัวชี้ที่ห้อยอยู่ (นี่คือเวอร์ชันเต็ม vault
+   ของงานที่ `/dream` ทำแบบค่อยเป็นค่อยไป)
+3. **รีเฟรชของเก่า** — อัปเดต page ที่ถูกติดธง `> ⚠ STALE` จาก re-ingest cascade
+4. **แก้ข้อขัดแย้ง** — รัน `reconcile` เต็มรูปแบบ (claim / entity / decision /
+   ความสดของแหล่ง) ทั้ง vault พร้อม rewrite ที่มี `## History` และหน้า `Conflict —`
+5. **หน้ากำพร้า** — แสดงรายการให้คุณดู ไม่แก้ไขอะไร
+
+```
+❯ /kms maintain notes
+✓ kms-maintain dispatched (id: side-9f3c, dry-run)
+
+[subagent รายงานกลับ เรียงตามลำดับขั้น]
+DRY-RUN — no changes written. Re-run with --apply to execute.
+**Structural fixed (1):** - oauth-flow: relinked to sso-config
+**Sources reconciled (2):** - corgi: dropped dead sess-… (session deleted)
+**Contradictions auto-resolved (1):** - redis-config: cites 2026 spec
+**Orphans (3, untouched):** - …
+```
+
 ## Artifacts ที่จะเห็นใน vault
 
 subagent และ slash command เขียน pattern เฉพาะลง KMS ของคุณ เมื่อเจอใน page นี่คือใครเขียนและความหมาย
@@ -957,13 +1071,46 @@ KMS เพิ่ม 3 surface สำหรับ browse-time ใน v0.8.5 — �
 
 ### KMS browser sidebar
 
-คลิกชื่อ KMS ใน sidebar ด้านซ้าย (ไม่ใช่ checkbox) จะมี panel ขนาด 260 px เลื่อนเข้ามาทางขวาแสดง page และ source archive ทั้งหมด คลิกไฟล์เปิด in-app viewer ทับ tab หลัก Tab ที่อยู่ใต้ยังถูก mount อยู่ จะ preserve state ของ xterm / chat ได้ ปิด browser, สลับ tab, หรือกด `ESC` จะกลับมาที่ tab เดิม
+คลิกชื่อ KMS ใน sidebar ด้านซ้าย (ไม่ใช่ checkbox) จะมี panel ขนาด 260 px เลื่อนเข้ามาทางขวาแสดง page และ source archive ทั้งหมด คลิกไฟล์เปิด in-app viewer ทับ tab หลัก
+
+**เปิดมาที่หน้าเริ่มต้นของ vault ให้เลย** และไฮไลต์ไว้ในรายการด้วย
+
+หน้าเริ่มต้นถูก **บันทึกตอนที่ page แรกของ KMS ถูกสร้าง** เพราะสิ่งที่ vault เริ่มต้นด้วยคือสิ่งที่มันพูดถึง เก็บไว้ใน `manifest.json` จึงอยู่รอดการ export/import OKF การ rename จะพามันไปด้วย ส่วนการลบหน้านั้นจะล้างค่าทิ้ง `/kms entry [NAME]` ดูค่าปัจจุบัน `--set <slug>` ปักหมุดหน้าอื่น `--clear` กลับไปใช้การอนุมาน
+
+ถ้าไม่มีค่าบันทึกไว้ engine จะอนุมานให้: ถ้ามี map of content (`kind: moc`) ใช้อันนั้น เพราะ `/research` เขียนหนึ่งอันต่อหนึ่ง query และเป็นหน้าที่อธิบายทั้งหัวข้อ ถ้าไม่มีก็ใช้หน้าที่มีคนลิงก์มาหามากที่สุด เพราะใน vault ที่ไม่มีใครวางแผนไว้ hub คือสิ่งที่ทุกอย่างชี้มา ถ้ายังไม่มีอีกก็ใช้หน้าที่อัปเดตล่าสุด ค่าที่บันทึกไว้แต่ชี้ไปหน้าที่ไม่มีแล้วจะถูกเมิน ไม่ใช่ทำตาม
+
+เปิดเฉพาะการแสดงรายการครั้งแรกเท่านั้น การ refresh ทีหลัง (research job เสร็จ หรือมีการ rename page) จะไม่ดึงคุณออกจากหน้าที่กำลังอ่าน Tab ที่อยู่ใต้ยังถูก mount อยู่ จะ preserve state ของ xterm / chat ได้ ปิด browser, สลับ tab, หรือกด `ESC` จะกลับมาที่ tab เดิม
 
 Viewer render Markdown ผ่าน `marked` พร้อม CSS แบบเอกสาร: heading ขีดเส้นใต้, blockquote tint accent, table มี border + zebra stripes, link 3 แบบ — external (underline solid), `[[wikilinks]]` ภายใน (dotted underline + accent pill), citation chip `[N]` (pill เล็ก rounded)
 
+**Linked from** ทุกหน้าจะปิดท้ายด้วยรายการ note ที่ชี้มาหาหน้านั้น edge นับสามรูปแบบที่ KMS ใช้ ได้แก่ `[[wikilink]]`, markdown link `[text](pages/x.md)` และ `related:` ใน frontmatter ซึ่งเป็นชุดเดียวกับที่ graph view วาดและ `/kms lint` นับ
+
+รายการนี้คำนวณใหม่ทุกครั้งที่อ่านและไม่ถูกเขียนลงไฟล์ เพราะ backlink เป็นคุณสมบัติของ graph ข้อเท็จจริงที่ว่า A ลิงก์ไป B อยู่ในไฟล์ A การเก็บสำเนาไว้ใน B แปลว่าต้องเขียนทับปลายทางทุกไฟล์ทุกครั้งที่แก้ และการเขียนทับแต่ละครั้งจะดัน `updated:` ของปลายทาง ซึ่งเป็นสัญญาณที่ `/research refresh --older-than` ใช้ตัดสินว่าอะไรเก่า
+
+เพราะเป็นค่าที่คำนวณได้ มันจึงถูกส่งไปยังทุกที่ที่ต้องใช้แทนการเก็บลงไฟล์:
+
+| ที่ไหน | มาถึงอย่างไร |
+|---|---|
+| KMS viewer | แถบ **Linked from** ใต้หน้า |
+| agent (`KmsRead`) | บรรทัด `Linked from (N): …` ปิดท้ายผลลัพธ์ |
+| `/kms html` | site ที่สร้างขึ้นเรนเดอร์ให้ทุกหน้า |
+| OKF export | เขียนเป็น section `## Linked from` จริง เพราะ bundle ออกจาก KMS ไปแล้ว ไม่มีใครข้างนอกคำนวณ edge ใหม่ได้ ตอน import จะถูกถอดออก เพราะ KMS ปลายทางคำนวณเองอยู่แล้ว |
+
+**เลือกข้อความ → คลิกขวา → Create page** ไฮไลต์วลีใน page (2–120 ตัวอักษร)
+แล้วคลิกขวา ทั้งสองตัวเลือกจะเปลี่ยนวลีนั้นใน page ที่อ่านอยู่เป็น link
+`[[slug|วลี]]` สร้าง stub note ที่ `pages/<slug>.md` ให้ link ใช้ได้ทันที
+แล้วเริ่ม `/research` เรื่องวลีนั้น (ใช้ชื่อ page เป็นบริบท) เขียนลง note นั้น
+ดูความคืบหน้าได้ใน Research sidebar:
+
+- **summary** — note เดียวจบในตัว (`--max-notes 1`, ค้นหา 2 รอบ) เหมาะกับคำที่แค่อยากให้อธิบาย
+- **atomic** — run แบบ topic-first เต็มรูปแบบ: note นั้นกลายเป็นหน้า topic ที่มี note ลูกหนึ่งหน้าต่อหนึ่งความคิด เหมือน `/research`
+
+ถ้ามี note ชื่อ slug นั้นอยู่แล้วจะแค่แทรก link วลีต้องอยู่ในเนื้อหาธรรมดา ถ้าเลือกคร่อม link หรือ citation chip เดิม
+จะไม่แทรก link และมีข้อความแจ้ง
+
 ### Graph view สไตล์ Obsidian
 
-Browser sidebar มีปุ่ม "Graph View" เหนือ list page คลิกแล้วจะแทน main pane ด้วย force-directed graph: page เป็นวงกลม, `[[wikilinks]]` เป็น edges, checkbox "Include sources" (default on) เพิ่ม source archive เป็น diamond node สีจางที่เชื่อมกับ page ที่อ้างถึง
+Browser sidebar มีปุ่ม "Graph View" เหนือ list page คลิกแล้วจะแทน main pane ด้วย force-directed graph: page เป็นวงกลม, `[[wikilinks]]` เป็น edges, checkbox "Include sources" (default off — แสดงเฉพาะ page) เพิ่ม source archive เป็น diamond node สีจางที่เชื่อมกับ page ที่อ้างถึง
 
 - ลาก empty space เพื่อ pan; mouse wheel zoom รอบ cursor
 - ลาก node ย้ายตำแหน่ง — pin กับ mouse, neighbors ตอบสนองด้วย spring forces
@@ -1017,7 +1164,7 @@ Grep ทำงานกับภาษาไทยได้ทันทีเพ
 ## Troubleshooting
 
 - **"no KMS attached to this session"** — `/kms challenge`, `/kms dump`, `/kms reconcile`, และ `/kms wrap-up --fix` ต้องมี KMS อย่างน้อยหนึ่งตัวอยู่ใน `kms_active` เพื่อให้ tool ของ KMS register error message จะระบุชื่อ KMS เป้าหมาย — รัน `/kms use <name>` ก่อนเพื่อแก้
-- **KMS ไม่ขึ้นใน sidebar** — ตรวจสอบว่าโฟลเดอร์มี `index.md` ที่ใช้ได้ (สร้างเองด้วยมือถ้าคุณปั้น KMS เอง) และอยู่ใน `~/.config/thclaws/kms/` หรือ `.thclaws/kms/`
+- **KMS ไม่ขึ้นใน sidebar** — ตรวจสอบว่าโฟลเดอร์มี `index.md` ที่ใช้ได้ (สร้างเองด้วยมือถ้าคุณปั้น KMS เอง) และอยู่ใน `~/.config/thclaws/kms/` หรือ `.thclaws/state/kms/`
 - **การเปลี่ยนแปลงไม่สะท้อนในคำตอบของ agent** — `index.md` ถูกอ่านตอนเริ่ม turn ดังนั้น turn ที่กำลังรันอยู่จะยังใช้ snapshot ที่ถ่ายไว้ก่อนหน้า ให้เริ่ม turn ใหม่เพื่ออัปเดต
 - error **"no KMS named 'X'"** จาก tool call — ชื่อเป็น case-sensitive และต้องตรงกับชื่อ directory ทุกตัวอักษร ให้ตรวจสอบด้วย `/kms list`
 - **รายการ active เก่าค้างอยู่** — `.thclaws/settings.json` คือ source of truth หาก checkbox บน sidebar ไม่ตรงกับความจริง ให้แก้ไฟล์นี้ด้วยมือ

@@ -2,6 +2,9 @@
 
 A **knowledge base** (KMS — Knowledge Management System) is a folder of markdown pages you curate, plus an `index.md` table of contents the agent reads on every turn. Inspired by Andrej Karpathy's [LLM wiki pattern](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f), thClaws ships with KMS built in — no embeddings, no vector store, just grep + read.
 
+![A knowledge base attached to the project — the sidebar's Knowledge section lists it with a checkbox, `(proj)` marking its scope](../user-manual-img/ch-09/kms-attached.png)
+
+
 Use cases:
 
 - **Personal notes** — everything you've learned about an API, a library, a client's codebase
@@ -24,7 +27,7 @@ Rule of thumb: memory is for things about *you* and *how you work*. AGENTS.md is
 Two scopes, identical internal structure:
 
 - **User** — `~/.config/thclaws/kms/<name>/` — available in every project
-- **Project** — `.thclaws/kms/<name>/` — lives with the repo, follows it into git if tracked
+- **Project** — `.thclaws/state/kms/<name>/` — lives with the repo, follows it into git if tracked
 
 When the same name exists in both scopes, the **project** version wins.
 
@@ -52,7 +55,7 @@ Every page goes through `KmsWrite`, which expects this YAML frontmatter and stam
 ```yaml
 ---
 title: Human-readable title           # falls back to the filename when missing
-topic: One-line description           # rendered as Description: …; omitted line if missing
+topic: One-line description           # what the index shows for this page; write one
 sources: ["https://…", "memory"]      # REQUIRED — provenance (URLs, session-XYZ, memory, or [] for opinion)
 category: optional grouping
 tags: [optional, free-form]
@@ -74,8 +77,6 @@ verified: 2026-05-11                  # stamped by /research; manual KmsWrite le
 ---
 
 # {title}
-Description: {topic}
----
 
 (body)
 ```
@@ -161,11 +162,11 @@ Auto-learn never touches your hand-curated KMSes (`notes`,
   Quarantining auto-ingest in its own KMS keeps your real vaults
   clean.
 - **Easy reset.** Don't like what the agent learned? `rm -rf
-  .thclaws/kms/self_learn/` and start over. Your other vaults
+  .thclaws/state/kms/self_learn/` and start over. Your other vaults
   unaffected.
-- **Reviewable separately.** `git diff .thclaws/kms/self_learn/`
+- **Reviewable separately.** `git diff .thclaws/state/kms/self_learn/`
   shows only what the agent learned from itself; `git diff
-  .thclaws/kms/notes/` shows only what you curated by hand.
+  .thclaws/state/kms/notes/` shows only what you curated by hand.
 
 ### Settings
 
@@ -288,11 +289,11 @@ Create a new KMS and seed starter files (including `manifest.json`). Aliases: `c
 created KMS 'meeting-notes' (user) → /Users/you/.config/thclaws/kms/meeting-notes
 
 ❯ /kms new --project design-decisions
-created KMS 'design-decisions' (project) → ./.thclaws/kms/design-decisions
+created KMS 'design-decisions' (project) → ./.thclaws/state/kms/design-decisions
 ```
 
 - Default scope is **user** (available in every project)
-- `--project` puts it in `.thclaws/kms/` (lives with the repo)
+- `--project` puts it in `.thclaws/state/kms/` (lives with the repo)
 
 ### `/kms use NAME`
 
@@ -327,6 +328,13 @@ Optional flags:
 
 - `as <alias>` — override the auto-derived page stem. Useful when the filename or URL produces something ugly.
 - `--force` — replace the existing page with the same alias, AND mark all pages whose frontmatter `sources:` references this alias with a `> ⚠ STALE` marker (the **re-ingest cascade**). Pages flagged STALE need refresh against the new source content; `/kms wrap-up` surfaces them.
+
+**Atomic notes from a document.** In the GUI's Files tab, *Add to KMS as
+atomic notes* runs the `/research` writer over the archived source
+instead of a one-page summary: the document is digested in windows,
+claims are quote-checked, and the result is a topic page (over the
+stub) plus one note per idea, all citing `../sources/<alias>.md`. See
+[chapter 4](ch04-desktop-gui-tour.md) and [chapter 20](ch20-research.md).
 
 ```
 ❯ /kms ingest notes ~/Downloads/oauth-spec.pdf
@@ -398,9 +406,48 @@ filed answer → /Users/you/.config/thclaws/kms/notes/pages/oauth-debugging-reca
 
 Page name is `<title>` sanitized to a stem. Frontmatter pre-set to `category: answer, filed_from: chat`. Body is the latest assistant message verbatim under an H1 with the title.
 
+### `/kms verify [NAME] [--llm] [--fix] [--stale-days N] [--page SLUG]`
+
+Where `lint` asks whether the **structure** holds, `verify` asks whether
+the **evidence** does. Name is optional — the attached KMS is used.
+
+The default pass reads files only and costs nothing:
+
+| Check | What it catches |
+|---|---|
+| unresolved citation | a `[N]` that names no source in the KMS's registry |
+| missing archive | a cited source with no copy under `sources/` |
+| quote drift | a claim whose verbatim quote is no longer in the archived source — the archive was edited or replaced since the claim was extracted |
+| links inside a URL | a linker that rewrote a word inside an address, leaving `https://[[tracxn]].com/…`. `--fix` unwraps them, and only them |
+| `sources:` drift | frontmatter and body disagreeing about which sources the note stands on |
+| uncited assertion | a paragraph asserting a number with no citation anywhere in it |
+| stale | a note whose `updated:` is older than `--stale-days` (default 90) |
+
+`--llm` adds the one check a file cannot make: does each sentence follow
+from the claims it cites? It sends the note and the **claim texts**
+behind its citations — not the source bodies, which the claims were
+already checked against — so a page costs about 15 KB of prompt and the
+pages run eight at a time. The v1 research verifier asked the same
+question by re-sending every source body, one page at a time, and took
+longer than the search that produced the pages.
+
+The auditor is held to the same standard as the extractor: a flagged
+sentence that is not in the note character for character is dropped, so
+a model that paraphrases its own input cannot invent a finding.
+
+```
+❯ /kms verify research
+KMS 'research' verify — 51 page(s), 556 claim(s) re-checked against 56 archived source(s)
+
+20 finding(s)
+
+`sources:` disagreeing with the body (9):
+  - deepseek: body cites [10], [11], [12], … but `sources:` does not list them
+```
+
 ### `/kms lint NAME`
 
-Pure-read health check. Walks `pages/` and reports six categories of issue: broken markdown links to other pages, pages with no inbound links (orphans), index entries pointing at missing files, pages on disk missing from the index, pages without YAML frontmatter, and (when `manifest.json` declares `frontmatter_required`) missing required fields per page category.
+Pure-read health check. Walks `pages/` and reports six categories of issue: broken links to other pages, pages with no inbound links (orphans), index entries pointing at missing files, pages on disk missing from the index, pages without YAML frontmatter, and (when `manifest.json` declares `frontmatter_required`) missing required fields per page category. An inbound link is anything the graph view would draw — a `[text](pages/x.md)` markdown link, a `[[wikilink]]`, or a `related:` entry — so a note wired up by `/research` or `/kms link` is not reported as an orphan.
 
 ```
 ❯ /kms lint notes
@@ -476,7 +523,7 @@ The **one-command maintenance umbrella**. Instead of running `lint`, `wrap-up --
 The five stages, run in order (cheap mechanical cleanup first, judgment-heavy work last):
 
 1. **Structural fixes** — broken page links, pages missing from the index, missing required frontmatter (the `lint` + `kms-linker` job).
-2. **Source reconciliation** — globs your live `.thclaws/sessions/`, and for any page whose `sources:` lists a `sess-…` whose session you've since **deleted**, drops just that dead id from `sources:`. **Pages are never deleted** — knowledge built from a session outlives the session; only the dangling pointer goes. (This is the full-vault version of the cleanup `/dream` does incrementally.)
+2. **Source reconciliation** — globs your live `.thclaws/state/sessions/`, and for any page whose `sources:` lists a `sess-…` whose session you've since **deleted**, drops just that dead id from `sources:`. **Pages are never deleted** — knowledge built from a session outlives the session; only the dangling pointer goes. (This is the full-vault version of the cleanup `/dream` does incrementally.)
 3. **Stale refresh** — refreshes pages flagged `> ⚠ STALE` by the re-ingest cascade.
 4. **Contradiction reconciliation** — the full `reconcile` pass (claims / entities / decisions / source-freshness) across the whole vault, with `## History` rewrites and `Conflict —` pages.
 5. **Orphans** — listed for your review, never modified.
@@ -610,9 +657,21 @@ suggested workflow now:
 
 The output suggests the natural cleanup sequence — `wrap-up --fix` patches broken links from the rename pass, `link --apply` weaves new pages into the graph, `reconcile --apply` resolves contradictions where two KMSes covered the same topic differently, then `drop --force` retires the source KMS.
 
+### `/kms rename OLD NEW`
+
+Renames the KMS folder in place (same scope). If `OLD` is attached to the
+project the attachment follows, and in the GUI the agent is rebuilt so
+the system prompt names the new KMS. Pages, sources and wikilinks are
+untouched — links point at page slugs, not at the KMS name. Refuses a
+name that already exists or contains path separators. Alias: `mv`.
+
+In the GUI, right-click a KMS in the sidebar's **Knowledge** list for
+**Rename…**, **Export OKF bundle…** and **Delete…** (Delete asks for
+confirmation, then runs `/kms drop NAME --force`).
+
 ### `/kms drop NAME [--force]`
 
-Destructive — removes the entire KMS directory tree (`<scope>/.thclaws/kms/<name>/` or `~/.config/thclaws/kms/<name>/`). Aliases: `delete`, `rm`.
+Removes the KMS directory tree (`<scope>/.thclaws/state/kms/<name>/` or `~/.config/thclaws/kms/<name>/`) — but does not destroy it: what it removes is **moved to `<scope>/.trash/`**, kept for 30 days, and brought back by `/kms restore NAME`. Aliases: `delete`, `rm`.
 
 **Dry-run is the default.** Without `--force` it prints how many pages and sources *would* be removed but doesn't touch disk:
 
@@ -628,6 +687,20 @@ deleted KMS 'archived-notes' (12 page(s), 3 source(s)) from /Users/you/.config/t
 `--force` also detaches the KMS from this session's `kms_active` list (otherwise the next system-prompt rebuild would fail trying to resolve a dangling name). The GUI sidebar refreshes immediately so the dropped KMS disappears from the Knowledge section.
 
 No undo — the directory is gone after `--force`. If the KMS is in git (project-scope, committed), recover via `git checkout`; otherwise it's gone. Pair with `/kms merge` first when consolidating to keep a copy in the destination KMS before dropping the source.
+
+### Your frontmatter survives a rewrite
+
+`/research` rewrites a note whenever a later run adds claims to it, and
+`write_page` replaces the file. Two guarantees keep that from eating
+your curation:
+
+- `created:` is carried over from the file on disk whenever the writer
+  does not supply one, so a note's creation date is set once.
+- A research update keeps every frontmatter key it does not own —
+  `category`, `tags`, `aliases`, `verified`, anything you added. It owns
+  only `title`, `type`, `kind`, `related`, `sources`, `claims`,
+  `confidence` and `updated`. (`status: derived` / `status: researching`
+  are cleared, since the page has now been written.)
 
 ## Schema versioning and frontmatter rules
 
@@ -696,7 +769,7 @@ During export the frontmatter is normalised to OKF's vocabulary — your `catego
 
 ### Import — `/kms import-okf BUNDLE-DIR NAME [--project]`
 
-Creates a **new** KMS named `NAME` from a bundle on disk. Defaults to user scope; add `--project` to create it under `./.thclaws/kms/` instead:
+Creates a **new** KMS named `NAME` from a bundle on disk. Defaults to user scope; add `--project` to create it under `./.thclaws/state/kms/` instead:
 
 ```
 ❯ /kms import-okf ./partner-bundle partner-knowledge
@@ -823,7 +896,7 @@ Drops `<kms_root>/.index/` and rebuilds from `pages/` on disk. Operator-only (no
 
 The mutation surface used by the agent (and by the `/dream` consolidator below). Always-on — registered regardless of whether any KMS is currently attached, so `/dream` and other side-channel agents can bootstrap an audit-log KMS from a zero state. Each requires approval by default except `KmsCreate` (idempotent + name-validated, same risk profile as `SessionRename`).
 
-- `KmsWrite(kms, page, content)` — create-or-replace a page. Preserves YAML frontmatter, bumps `updated:`, refreshes the `index.md` bullet, appends a `wrote | <page>` entry to `log.md`. Auto-injects the `# {title}\nDescription: {topic}\n---` block when the body doesn't lead with a `# heading`. Warns when `sources:` frontmatter is missing.
+- `KmsWrite(kms, page, content)` — create-or-replace a page. Preserves YAML frontmatter, bumps `updated:`, refreshes the `index.md` bullet, appends a `wrote | <page>` entry to `log.md`. Auto-injects a `# {title}` heading when the body doesn't lead with a `# heading`. Warns when `sources:` frontmatter is missing.
 - `KmsAppend(kms, page, content)` — extend a page in place. Faster than `KmsWrite` for incremental updates (logs, journal entries, accumulated notes). Bumps `updated:` if the page has frontmatter.
 - `KmsDelete(kms, page)` — remove a page, prune its `index.md` bullet, append `deleted | <page>` to `log.md`. Used during consolidation to retire duplicates or stale entries.
 - `KmsCreate(name, scope)` — ensure a KMS exists. Idempotent: returns the existing ref if already present, otherwise seeds the directory tree (`pages/`, `sources/`, `index.md`, `log.md`, `SCHEMA.md`, `manifest.json`). Used by `/dream`'s Pass 4 to bootstrap the dedicated `dreams` audit KMS before writing the run summary.
@@ -850,7 +923,7 @@ After a few weeks of work, your KMS accumulates duplicates: two pages on the sam
 
 ```
 /dream                 # consolidate the 10 most recent sessions
-/dream --all           # consolidate every session under .thclaws/sessions/
+/dream --all           # consolidate every session under .thclaws/state/sessions/
 /dream auth            # bias the consolidation toward "auth"
 /dream --all auth      # combine the two
 /agents                # see the active dream + when it started
@@ -891,12 +964,12 @@ The `dreams` KMS is auto-created (project-scope) on the first `/dream` invocatio
 
 #### Reviewing the changes
 
-The dream agent runs with `permission_mode: auto` — it edits and deletes pages without prompting you. **The review step is `git diff`.** If your project KMS lives under git (which it should — `.thclaws/kms/` is just markdown):
+The dream agent runs with `permission_mode: auto` — it edits and deletes pages without prompting you. **The review step is `git diff`.** If your project KMS lives under git (which it should — `.thclaws/state/kms/` is just markdown):
 
 ```bash
-git diff .thclaws/kms/                        # see what changed
-git checkout -- .thclaws/kms/                 # discard the dream's work
-git add .thclaws/kms/ && git commit -m "..."  # accept it
+git diff .thclaws/state/kms/                        # see what changed
+git checkout -- .thclaws/state/kms/                 # discard the dream's work
+git add .thclaws/state/kms/ && git commit -m "..."  # accept it
 ```
 
 The `dream-YYYY-MM-DD.md` summary page is the agent's own narration of what it did — read that first, then spot-check the diffs that matter. If the summary says "no new insights" and writes a stub page, that's a valid no-op outcome.
@@ -971,13 +1044,58 @@ KMS gained three browse-time surfaces in v0.8.5 — all in the Desktop GUI, none
 
 ### KMS browser sidebar
 
-Click the title of any KMS in the left sidebar (not the checkbox) and a 260-px panel slides in on the right edge listing every page and source archive. Clicking a file opens the in-app viewer over the main content tab. Tabs underneath stay mounted so xterm / chat state is preserved. Closing the browser, switching tabs, or hitting `ESC` returns you to the active tab.
+Click the title of any KMS in the left sidebar (not the checkbox) and a 260-px panel slides in on the right edge listing every page and source archive. Clicking a file opens the in-app viewer over the main content tab.
+
+**It opens on the vault's entry page**, and highlights it in the list.
+
+The entry page is **recorded when the KMS's first page is created** — whatever a vault starts with is what it is about — and kept in `manifest.json`, so it survives an OKF round trip. A rename carries it; deleting that page clears it. `/kms entry [NAME]` shows it, `--set <slug>` pins a different one, `--clear` goes back to inference.
+
+With nothing recorded the engine infers one: the map of content (`kind: moc`) if there is one — `/research` writes exactly one per query, and it is the page that describes the whole topic — otherwise the most linked-to page, since in a vault nobody planned, the hub is whatever everything else points at. Failing both, the most recently updated page. A recorded entry that no longer exists is ignored rather than obeyed.
+
+Only the first listing of a session opens it; a later refresh (a research job finishing, a page renamed) never moves you off what you are reading. Tabs underneath stay mounted so xterm / chat state is preserved. Closing the browser, switching tabs, or hitting `ESC` returns you to the active tab.
 
 The viewer renders Markdown via `marked`, with custom CSS for editorial-style typography: heading borders, accent-tinted blockquotes, bordered tables with zebra stripes, and three link styles — external (solid underline), internal `[[wikilinks]]` (dotted underline + accent pill), and inline citation chips `[N]` (small rounded pill).
 
+**Linked from.** Every page ends with the notes that point at it. An
+edge is any of the three forms a KMS carries — a `[[wikilink]]`, a
+`[text](pages/x.md)` markdown link, or a `related:` frontmatter entry —
+the same set the graph view draws and `/kms lint` counts.
+
+The list is computed on every read and never written into the file. A
+backlink is a property of the graph: the fact that A links to B lives in
+A, so storing a copy in B would mean rewriting every target of every
+edit, and each rewrite would bump that target's `updated:` — the signal
+`/research refresh --older-than` uses to decide what has gone stale.
+
+Because it is derived, it is delivered wherever it is needed rather than
+persisted:
+
+| Where | How it arrives |
+|---|---|
+| KMS viewer | a **Linked from** strip under the page |
+| The agent (`KmsRead`) | a `Linked from (N): …` line closing the result |
+| `/kms html` | the generated site renders it per page |
+| OKF export | materialised as a `## Linked from` section — a bundle leaves the KMS behind, and nothing outside it can recompute the edges. Import strips the section again, since the importing KMS derives its own. |
+
+**Select text → right-click → Create page.** Highlight a phrase in a page
+(2–120 characters) and right-click it. Both choices turn that phrase
+into a `[[slug|phrase]]` link in the page you are reading, create a stub
+note at `pages/<slug>.md` so the link resolves immediately, and start a
+`/research` run on the phrase (with the page title as context) that
+writes into that note — progress shows in the Research sidebar:
+
+- **summary** — one self-contained note (`--max-notes 1`, two search
+  rounds): the right pick for a term you just want explained.
+- **atomic** — the full topic-first run: the note becomes a topic page
+  with one child note per idea, like `/research`.
+
+If a note with that slug already exists, only the link is inserted. The phrase
+must occur in plain prose; a selection that crosses an existing link or
+citation chip is linked nowhere and the notice says so.
+
 ### Obsidian-style graph view
 
-The browser sidebar has a "Graph View" button above the page list. Clicking it replaces the main pane with a force-directed graph: pages are circles, `[[wikilinks]]` are edges, and an "Include sources" checkbox (default on) adds source archives as muted diamond nodes connected to the pages that cite them.
+The browser sidebar has a "Graph View" button above the page list. Clicking it replaces the main pane with a force-directed graph: pages are circles, `[[wikilinks]]` are edges, and an "Include sources" checkbox (default off — pages only) adds source archives as muted diamond nodes connected to the pages that cite them.
 
 - Drag empty space to pan; mouse wheel to zoom around the cursor.
 - Drag a node to reposition it — it pins to the mouse, neighbors react via spring forces.
@@ -1031,7 +1149,7 @@ For mixed Thai/English technical content, stick with English tech terms and Thai
 ## Troubleshooting
 
 - **"no KMS attached to this session"** — `/kms challenge`, `/kms dump`, `/kms reconcile`, and `/kms wrap-up --fix` need at least one KMS in `kms_active` so KMS tools register. The error message names the target KMS — run `/kms use <name>` first.
-- **KMS not visible in sidebar** — make sure the folder has a valid `index.md` (create one manually if you've built the KMS by hand) and that it lives in `~/.config/thclaws/kms/` or `.thclaws/kms/`.
+- **KMS not visible in sidebar** — make sure the folder has a valid `index.md` (create one manually if you've built the KMS by hand) and that it lives in `~/.config/thclaws/kms/` or `.thclaws/state/kms/`.
 - **Changes not reflected in agent responses** — the `index.md` is read on turn start; a running turn uses the snapshot taken before it began. Start a new turn.
 - **"no KMS named 'X'"** error from a tool call — the name is case-sensitive and must match the directory name exactly. Check with `/kms list`.
 - **Stale active list** — `.thclaws/settings.json` is the source of truth. Edit by hand if the sidebar checkboxes ever disagree with reality.

@@ -1,4 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+
+type WorkspaceNotice = {
+  id: string;
+  title: string;
+  detail: string;
+  command: string;
+};
 import {
   Terminal,
   MessageSquare,
@@ -12,6 +19,8 @@ import {
   Maximize2,
   Globe,
   Menu,
+  ArrowUp,
+  Home,
 } from "lucide-react";
 import { TerminalView } from "./components/TerminalView";
 import { ChatView } from "./components/ChatView";
@@ -27,6 +36,7 @@ import { useTheme } from "./hooks/useTheme";
 import { Sidebar } from "./components/Sidebar";
 import { PlanSidebar } from "./components/PlanSidebar";
 import { GoalSidebar } from "./components/GoalSidebar";
+import { PaymentsSidebar } from "./components/PaymentsSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
 import { MobilePanelDrawer } from "./components/MobilePanelDrawer";
@@ -53,7 +63,11 @@ import {
 } from "./components/ModelPickerModal";
 import { ContextWarningBanner } from "./components/ContextWarningBanner";
 import { useEditingShortcuts } from "./hooks/useEditingShortcuts";
-import { send, subscribe } from "./hooks/useIPC";
+import { send, subscribe, type IPCMessage } from "./hooks/useIPC";
+import { useBranding } from "./hooks/useBranding";
+import { DesktopUpdateBanner } from "./components/DesktopUpdateBanner";
+import { ConfinementBanner } from "./components/ConfinementBanner";
+import { TrustBanner } from "./components/TrustBanner";
 
 type Tab = "terminal" | "chat" | "files" | "team" | "ui" | "shell" | "browser";
 
@@ -177,15 +191,150 @@ function FullscreenExitChrome({
   );
 }
 
+type DirListing = {
+  path: string;
+  parent?: string | null;
+  home?: string | null;
+  sep?: string;
+  dirs?: string[];
+  error?: string;
+};
+
+/** --serve has no native folder dialog (the browser may be on another
+ *  machine), so the engine lists the host's folders and this page lets
+ *  the user walk them. The desktop window keeps its native dialog. */
+/** `~/…` for paths under home, so the part the user is choosing stays
+ *  visible when the bar truncates. */
+function shortPath(path: string, home?: string | null) {
+  return home && (path === home || path.startsWith(home + "/") || path.startsWith(home + "\\"))
+    ? "~" + path.slice(home.length)
+    : path;
+}
+
+function DirBrowser({
+  start,
+  onPick,
+  onClose,
+}: {
+  start: string;
+  onPick: (path: string) => void;
+  onClose: () => void;
+}) {
+  const [listing, setListing] = useState<DirListing | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const unsub = subscribe((msg) => {
+      if (msg.type === "dir_listing") {
+        setListing(msg as unknown as DirListing);
+        setLoading(false);
+      }
+    });
+    send({ type: "list_dirs", path: start });
+    return unsub;
+  }, [start]);
+
+  const go = (path: string | null | undefined) => {
+    if (!path) return;
+    setLoading(true);
+    send({ type: "list_dirs", path });
+  };
+  const join = (name: string) => {
+    const sep = listing?.sep ?? "/";
+    const base = listing?.path ?? "";
+    return base.endsWith(sep) ? base + name : base + sep + name;
+  };
+  const btn = {
+    background: "var(--bg-tertiary)",
+    color: "var(--text-secondary)",
+    border: "1px solid var(--border)",
+  };
+
+  return (
+    <div
+      className="fixed inset-0 flex items-center justify-center z-[60]"
+      style={{ background: "var(--modal-backdrop)" }}
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div
+        className="rounded-lg shadow-2xl max-w-lg w-full mx-4 flex flex-col"
+        style={{ background: "var(--bg-secondary)", border: "1px solid var(--border)", maxHeight: "80vh" }}
+      >
+        <div className="flex items-center gap-1.5 p-3 border-b" style={{ borderColor: "var(--border)" }}>
+          <button className="p-1.5 rounded" style={btn} title="Up" disabled={!listing?.parent} onClick={() => go(listing?.parent)}>
+            <ArrowUp size={14} />
+          </button>
+          <button className="p-1.5 rounded" style={btn} title="Home" disabled={!listing?.home} onClick={() => go(listing?.home)}>
+            <Home size={14} />
+          </button>
+          <span className="text-xs font-mono truncate flex-1" style={{ color: "var(--text-primary)", direction: "rtl", textAlign: "left" }} title={listing?.path}>
+            <bdi>
+            {shortPath(listing?.path ?? start, listing?.home)}
+            </bdi>
+          </span>
+        </div>
+        <div className="overflow-y-auto flex-1 py-1" style={{ minHeight: 200 }}>
+          {loading && !listing ? (
+            <p className="text-xs p-3" style={{ color: "var(--text-secondary)" }}>Loading…</p>
+          ) : listing?.error ? (
+            <p className="text-xs p-3" style={{ color: "var(--danger, #e06c75)" }}>{listing.error}</p>
+          ) : (listing?.dirs ?? []).length === 0 ? (
+            <p className="text-xs p-3" style={{ color: "var(--text-secondary)" }}>No sub-folders</p>
+          ) : (
+            (listing?.dirs ?? []).map((d) => (
+              <button
+                key={d}
+                className="flex items-center gap-2 w-full text-left px-3 py-1.5 text-xs hover:opacity-80"
+                style={{ color: "var(--text-primary)" }}
+                onClick={() => go(join(d))}
+                title={join(d)}
+              >
+                <Folder size={13} style={{ color: "var(--text-secondary)" }} />
+                <span className="truncate">{d}</span>
+              </button>
+            ))
+          )}
+        </div>
+        <div className="flex justify-end gap-2 p-3 border-t" style={{ borderColor: "var(--border)" }}>
+          <button className="px-3 py-1.5 rounded text-xs" style={btn} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            className="px-3 py-1.5 rounded text-xs font-medium"
+            style={{ background: "var(--accent)", color: "#fff", border: "1px solid var(--accent)" }}
+            disabled={!listing?.path || !!listing?.error}
+            onClick={() => listing?.path && onPick(listing.path)}
+          >
+            Use this folder
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function StartupModal({
   onStart,
+  force = false,
 }: {
   onStart: (cwd: string, initialTab?: Tab) => void;
+  // The user asked for the picker by pressing the folder button. `needs_modal`
+  // is the backend saying "this window has already been told which folder it
+  // is for", which is the right answer for a bot's tree mounting again — and
+  // the wrong one for someone who just asked. Without this the button looked
+  // dead: the screen swapped out and straight back in.
+  force?: boolean;
 }) {
   const [cwd, setCwd] = useState("");
+  const branding = useBranding();
+  // The page mounts one App while the bot list loads and one per bot after,
+  // so `current_cwd` can land again after the user has started typing. Once
+  // they have touched the box it is theirs.
+  const edited = useRef(false);
   const [error, setError] = useState("");
   const [showModal, setShowModal] = useState<boolean | null>(null);
   const [picking, setPicking] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [recentDirs, setRecentDirs] = useState<string[]>([]);
   // If we never hear back from the backend, flip this to show a
   // diagnostic instead of an indefinite blank screen. Known-bad
@@ -198,8 +347,15 @@ function StartupModal({
     let gotResponse = false;
     const unsub = subscribe((msg) => {
       if (msg.type === "current_cwd" && typeof msg.path === "string") {
+        // The retry loop below can put several asks in flight before the
+        // first answer lands. Only the first decides: a later one saying
+        // "no picker" would otherwise skip a picker the first one opened.
+        if (gotResponse) return;
         gotResponse = true;
-        setCwd(msg.path as string);
+        // A slow backend is not a dead one — clear the diagnostic if the
+        // answer arrives after the deadline.
+        setIpcDead(false);
+        if (!edited.current) setCwd(msg.path as string);
         if (Array.isArray(msg.recent_dirs)) {
           setRecentDirs(msg.recent_dirs as string[]);
         }
@@ -211,7 +367,7 @@ function StartupModal({
           typeof msg.initial_tab === "string"
             ? (msg.initial_tab as Tab)
             : undefined;
-        if (msg.needs_modal === false) {
+        if (msg.needs_modal === false && !force) {
           onStart(msg.path as string, initialTab);
         } else {
           setShowModal(true);
@@ -219,6 +375,7 @@ function StartupModal({
       } else if (msg.type === "directory_picked") {
         setPicking(false);
         if (typeof msg.path === "string") {
+          edited.current = true;
           setCwd(msg.path as string);
           setError("");
         }
@@ -290,7 +447,7 @@ function StartupModal({
           }}
         >
           <h2 className="text-sm font-semibold mb-3">
-            thClaws couldn't reach its backend
+            {branding.name} couldn't reach its backend
           </h2>
           <p
             className="text-xs mb-3"
@@ -342,6 +499,18 @@ function StartupModal({
       className="fixed inset-0 flex items-center justify-center z-50"
       style={{ background: "var(--modal-backdrop)" }}
     >
+      {browsing && (
+        <DirBrowser
+          start={cwd}
+          onClose={() => setBrowsing(false)}
+          onPick={(path) => {
+            setBrowsing(false);
+            edited.current = true;
+            setCwd(path);
+            setError("");
+          }}
+        />
+      )}
       <div
         className="rounded-lg shadow-2xl p-6 max-w-lg w-full mx-4"
         style={{
@@ -359,7 +528,7 @@ function StartupModal({
           </h2>
         </div>
         <p className="text-xs mb-3" style={{ color: "var(--text-secondary)" }}>
-          thClaws will operate inside this directory. All file tools are
+          {branding.name} will operate inside this directory. All file tools are
           sandboxed to it. Change it now if needed.
         </p>
         <div className="flex gap-1.5 mb-1">
@@ -374,6 +543,7 @@ function StartupModal({
             }}
             value={cwd}
             onChange={(e) => {
+              edited.current = true;
               setCwd(e.target.value);
               setError("");
             }}
@@ -389,8 +559,14 @@ function StartupModal({
               border: "1px solid var(--border)",
             }}
             onClick={() => {
-              setPicking(true);
-              send({ type: "pick_directory", start: cwd });
+              // Only the desktop window has a native dialog; --serve
+              // browses the host's folders in the page.
+              if (typeof window !== "undefined" && window.ipc) {
+                setPicking(true);
+                send({ type: "pick_directory", start: cwd });
+              } else {
+                setBrowsing(true);
+              }
             }}
             disabled={picking}
             title="Browse for directory"
@@ -458,6 +634,7 @@ function StartupModal({
 // ── Main app ─────────────────────────────────────────────────────────
 
 export default function App() {
+  const branding = useBranding();
   // Wire up Cmd+C / Cmd+X / Cmd+V / Cmd+A / Cmd+Z for every <input>
   // and <textarea> in the app. Wry doesn't forward the macOS edit-menu
   // shortcuts by default; without this the user has to right-click
@@ -498,7 +675,7 @@ export default function App() {
   // Session the worker considers current, from `sessions_list.current_id`.
   const currentSessionIdRef = useRef<string | null>(null);
   useEffect(() => {
-    const unsub = subscribe((msg: any) => {
+    const unsub = subscribe((msg: IPCMessage) => {
       if (msg?.type === "initial_state" || msg?.type === "sessions_list") {
         if (Array.isArray(msg.sessions)) setKnownSessions(msg.sessions);
         // `current_id` is "" until a session is actually current — that
@@ -528,9 +705,16 @@ export default function App() {
   // conversation on screen is ours and there is nothing to auto-resume
   // into — see the note on case 1.
   const sawOwnTurnRef = useRef(false);
+  // Deliberately derived during render: the effect below reads this on
+  // its first run, so an effect-based mirror would see `false` on the
+  // very commit the decision is made in — which is the whole question
+  // this flag answers. Left as-is rather than restructured: the
+  // auto-resume path has already cost three wrong fixes.
+  /* eslint-disable react-hooks/refs */
   if (busyState.busy && busyAtOpenRef.current === false) {
     sawOwnTurnRef.current = true;
   }
+  /* eslint-enable react-hooks/refs */
   useEffect(() => {
     if (autoLoadedRef.current) return;
     // Case 1 — agent busy. Attach ONLY to a turn that was already running
@@ -638,6 +822,25 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown, { capture: true });
   }, []);
 
+  // Declared above the ⌘⇧U effect below, which closes over these
+  // setters: reading a `const` from an effect that is declared earlier
+  // works at runtime but is a temporal-dead-zone capture on paper, and
+  // react-hooks/immutability rejects it.
+  // Default tab is chat; backend overrides via `initial_tab` on
+  // current_cwd when `guiShell.tabDefault` is set in settings.json so
+  // the workspace lands on the GUI shell instead.
+  const [activeTab, setActiveTab] = useState<Tab>("chat");
+  // Full-screen UI mode — hides tab strip, sidebar, status bar so the
+  // GUI shell fills the viewport (the cloud equivalent of running
+  // `thclaws --serve --gui-shell <id>`). Auto-enters when the backend
+  // signals an initial UI tab; toggle with ⌘⇧U / Ctrl⇧U.
+  const [fullscreen, setFullscreen] = useState(false);
+  // Set when the active GUI shell declares (via
+  // thclaws.ui.claimExitControl) that it renders its own exit control,
+  // so the host suppresses its fallback chip. Reset on leaving
+  // full-screen so a subsequent non-claiming shell gets the chip back.
+  const [exitControlClaimed, setExitControlClaimed] = useState(false);
+
   // ⌘⇧U / Ctrl⇧U — toggle full-screen UI tab. Mirrors the
   // `--serve --gui-shell <id>` experience (chrome-free, just the
   // shell) without restarting the server. Entering also forces the
@@ -698,20 +901,9 @@ export default function App() {
 
   const [started, setStarted] = useState(false);
   const [currentCwd, setCurrentCwd] = useState("");
-  // Default tab is chat; backend overrides via `initial_tab` on
-  // current_cwd when `guiShell.tabDefault` is set in settings.json so
-  // the workspace lands on the GUI shell instead.
-  const [activeTab, setActiveTab] = useState<Tab>("chat");
-  // Full-screen UI mode — hides tab strip, sidebar, status bar so the
-  // GUI shell fills the viewport (the cloud equivalent of running
-  // `thclaws --serve --gui-shell <id>`). Auto-enters when the backend
-  // signals an initial UI tab; toggle with ⌘⇧U / Ctrl⇧U.
-  const [fullscreen, setFullscreen] = useState(false);
-  // Set when the active GUI shell declares (via
-  // thclaws.ui.claimExitControl) that it renders its own exit control,
-  // so the host suppresses its fallback chip. Reset on leaving
-  // full-screen so a subsequent non-claiming shell gets the chip back.
-  const [exitControlClaimed, setExitControlClaimed] = useState(false);
+  // Set by the folder button, so the picker opens even though this window has
+  // already answered it once. Cleared as soon as it has been honoured.
+  const [askedForPicker, setAskedForPicker] = useState(false);
   // Drop the claim on leaving full-screen — the next shell (or the
   // next full-screen session) must re-declare it. The reference shell
   // re-claims in its `onFullscreen(active=true)` handler.
@@ -751,6 +943,61 @@ export default function App() {
     models: PickerModel[];
   } | null>(null);
   const closeModelPicker = useCallback(() => setModelPicker(null), []);
+
+  // A newer release exists. The backend decides that — it compares versions
+  // numerically and stays quiet inside our container images — so this only
+  // renders what it is told. Dismissed per version, so saying "later" once
+  // doesn't hide the next release too.
+  const [update, setUpdate] = useState<{ version: string; url: string } | null>(
+    null,
+  );
+  useEffect(() => {
+    const unsub = subscribe((msg) => {
+      if (msg.type !== "update_available") return;
+      const version = typeof msg.version === "string" ? msg.version : "";
+      const url = typeof msg.url === "string" ? msg.url : "";
+      if (!version || !url) return;
+      let dismissed = "";
+      try {
+        dismissed = localStorage.getItem("thclaws.update.dismissed") ?? "";
+      } catch {
+        // Private window / blocked storage: show the notice rather than
+        // swallow it.
+      }
+      if (dismissed === version) return;
+      setUpdate({ version, url });
+    });
+    return unsub;
+  }, []);
+
+  // finding 11/12: what this workspace needs before its agents can work. The
+  // backend writes both to stderr as well, which a desktop opened from its
+  // icon never shows — and both fail silently, so without this the user sees
+  // an empty panel and has nothing to act on.
+  const [notices, setNotices] = useState<WorkspaceNotice[]>([]);
+  useEffect(() => {
+    const unsub = subscribe((msg) => {
+      if (msg.type !== "workspace_notice") return;
+      const id = typeof msg.id === "string" ? msg.id : "";
+      const title = typeof msg.title === "string" ? msg.title : "";
+      const detail = typeof msg.detail === "string" ? msg.detail : "";
+      const command = typeof msg.command === "string" ? msg.command : "";
+      if (!id || !title) return;
+      let dismissed = "";
+      try {
+        dismissed = localStorage.getItem("thclaws.notice.dismissed") ?? "";
+      } catch {
+        // Blocked storage: show it rather than swallow it.
+      }
+      if (dismissed.split(",").includes(id)) return;
+      // The page mounts one App per bot, so the same notice arrives more
+      // than once.
+      setNotices((prev) =>
+        prev.some((n) => n.id === id) ? prev : [...prev, { id, title, detail, command }],
+      );
+    });
+    return unsub;
+  }, []);
 
   useEffect(() => {
     const unsub = subscribe((msg) => {
@@ -893,6 +1140,7 @@ export default function App() {
     return (
       <>
         <StartupModal
+          force={askedForPicker}
           onStart={(cwd, initialTab) => {
             setCurrentCwd(cwd);
             if (initialTab) {
@@ -903,6 +1151,7 @@ export default function App() {
               // Toggle off any time with ⌘⇧U / Ctrl⇧U.
               if (initialTab === "ui") setFullscreen(true);
             }
+            setAskedForPicker(false);
             setStarted(true);
           }}
         />
@@ -946,8 +1195,28 @@ export default function App() {
     // swap) could scroll this container down by the tab-bar height — the tab
     // bar then rendered above the viewport with an equal empty gap below
     // (navbar "gone"). `clip` makes the box unscrollable, so nothing can shift.
-    <div className="fixed inset-x-0 top-0 flex flex-col h-[100dvh] overflow-clip">
+    // dev-plan/59 §6.3: `left` comes from `--rail-w`, which the workspace
+    // shell sets when it renders the bot rail (0 when there is none). The
+    // root has to stay `fixed` — see above — so it cannot simply live inside
+    // the shell's flex row.
+    <div className="fixed right-0 top-0 left-[var(--rail-w,0px)] flex flex-col h-[100dvh] overflow-clip">
       <FrontendReadyBeacon />
+      {branding.banner && !fullscreen && (
+        <div
+          className="px-3 py-1 text-xs text-center truncate"
+          style={{
+            background: "var(--bg-tertiary, var(--bg-secondary))",
+            color: "var(--text-secondary)",
+            borderBottom: "1px solid var(--border)",
+          }}
+          title={branding.banner}
+        >
+          {branding.banner}
+        </div>
+      )}
+      <DesktopUpdateBanner />
+      <ConfinementBanner />
+      {!fullscreen && <TrustBanner />}
       {fullscreen && (
         <FullscreenExitChrome
           onExit={() => setFullscreen(false)}
@@ -1132,16 +1401,34 @@ export default function App() {
             only — mobile gets MobilePanelDrawer above instead (a phone
             screen is tall, not wide; a side column there just squeezes
             Chat into a sliver). `hidden sm:contents` renders each
-            child as if unwrapped on desktop, nothing on mobile. */}
+            child as if unwrapped on desktop, nothing on mobile. New
+            upstream sidebars (Payments, BackgroundAgents) ride the
+            same wrapper — Mayth's phone is a first-class surface. */}
         <div className="hidden sm:contents">
           {/* Goal-state sidebar (M6.29 Phase A). */}
           <GoalSidebar />
+          {/* dev-plan/74 Payments panel: budgets left and recent paid /
+              refused attempts. Hidden while payments are off or empty. */}
+          <PaymentsSidebar />
           {/* Todo-list sidebar. */}
           <TodoSidebar />
           {/* Plan-mode sidebar (M1). */}
           <PlanSidebar />
           {/* Research sidebar (M6.39.5). */}
-          <ResearchSidebar />
+          <ResearchSidebar
+            onOpenResult={(target) => {
+              setGraphKms(null);
+              setViewerTarget(target);
+            }}
+          />
+          {/* Background-agents sidebar. Subscribes to
+              `chat_side_channel_*` envelopes and shows currently-running
+              side-channel agents (/dream, /translator, etc.) with live
+              elapsed time. The inline chat bubble can scroll out of
+              view during long runs; this sidebar is the persistent
+              "is it still running?" answer. Renders nothing until at
+              least one agent has been spawned in this session. */}
+          <BackgroundAgentsSidebar />
         </div>
         {/* KMS browser sidebar (M6.39.9). */}
         {browsingKms && (
@@ -1182,6 +1469,7 @@ export default function App() {
             onClick={() => {
               // Kill the current PTY so a fresh one spawns in the new dir.
               send({ type: "pty_kill" });
+              setAskedForPicker(true);
               setStarted(false);
               setCurrentCwd("");
             }}
@@ -1247,6 +1535,91 @@ export default function App() {
       <AgentEditorModal />
       <MarketplaceModal />
       <ContextWarningBanner />
+      {update && (
+        <div
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-lg border px-4 py-3 text-sm shadow-lg"
+          style={{
+            background: "var(--bg-secondary)",
+            borderColor: "var(--border)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <span>
+            {branding.name} <strong>{update.version}</strong> is available
+          </span>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-xs underline"
+            // Opened through the vetted `open_external` IPC, not an <a href>:
+            // a plain link navigates the webview itself, replacing the app
+            // with a web page and stranding the user.
+            onClick={() => send({ type: "open_external", url: update.url })}
+          >
+            What's new
+          </button>
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-xs opacity-60 hover:opacity-100"
+            aria-label="Dismiss update notice"
+            onClick={() => {
+              try {
+                localStorage.setItem("thclaws.update.dismissed", update.version);
+              } catch {
+                // Storage blocked — the notice still goes away for this run,
+                // it just comes back next launch. Better than not closing.
+              }
+              setUpdate(null);
+            }}
+          >
+            Later
+          </button>
+        </div>
+      )}
+      {notices.length > 0 && (
+        <div className="fixed bottom-20 right-4 z-50 flex max-w-md flex-col gap-2">
+          {notices.map((n) => (
+            <div
+              key={n.id}
+              className="rounded-lg border px-4 py-3 text-sm shadow-lg"
+              style={{
+                background: "var(--bg-secondary)",
+                borderColor: "var(--warning, #b45309)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <div className="font-medium">{n.title}</div>
+              <div className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                {n.detail}
+              </div>
+              {n.command && (
+                <div
+                  className="mt-2 select-all rounded px-2 py-1 font-mono text-xs"
+                  style={{ background: "var(--bg-tertiary)" }}
+                >
+                  {n.command}
+                </div>
+              )}
+              <button
+                type="button"
+                className="mt-2 rounded px-2 py-1 text-xs opacity-60 hover:opacity-100"
+                onClick={() => {
+                  try {
+                    const was = localStorage.getItem("thclaws.notice.dismissed") ?? "";
+                    const next = was ? `${was},${n.id}` : n.id;
+                    localStorage.setItem("thclaws.notice.dismissed", next);
+                  } catch {
+                    // Storage blocked — it goes away for this run and comes
+                    // back next launch, which beats not closing.
+                  }
+                  setNotices((prev) => prev.filter((x) => x.id !== n.id));
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {modelPicker && (
         <ModelPickerModal
           provider={modelPicker.provider}

@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod ask;
 pub mod bash;
+pub mod doc_convert;
+pub mod doc_render;
 pub mod docx_create;
 pub mod docx_edit;
 pub mod docx_read;
@@ -21,6 +23,7 @@ pub mod edit;
 pub mod epub_create;
 pub mod fetch_images;
 pub mod filmscript;
+pub mod folder_index;
 pub mod glob;
 pub mod grep;
 pub mod gui_shell;
@@ -30,6 +33,7 @@ pub mod kms;
 pub mod ls;
 pub mod md_tables;
 pub mod memory;
+pub mod paid_fetch;
 pub mod pdf_create;
 pub mod pdf_read;
 pub mod plan;
@@ -58,22 +62,25 @@ pub mod xlsx_read;
 
 pub use ask::{set_gui_ask_sender, set_line_driven_turn, AskUserRequest, AskUserTool};
 pub use bash::BashTool;
+pub use doc_convert::DocConvertTool;
 pub use docx_create::DocxCreateTool;
 pub use docx_edit::DocxEditTool;
 pub use docx_read::DocxReadTool;
 pub use edit::EditTool;
 pub use epub_create::EpubCreateTool;
 pub use fetch_images::FetchImagesTool;
+pub use folder_index::FolderIndexTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use hal::{WebScrapeTool, YouTubeTranscriptTool};
 pub use image_gen::{ImageToImageTool, TextToImageTool};
 pub use kms::{
-    KmsAppendTool, KmsCreateTool, KmsDeleteTool, KmsReadTool, KmsSearchTool, KmsWriteSourceTool,
-    KmsWriteTool,
+    KmsAppendTool, KmsCreateTool, KmsDeleteTool, KmsEditTool, KmsReadTool, KmsSearchTool,
+    KmsWriteSourceTool, KmsWriteTool,
 };
 pub use ls::LsTool;
 pub use memory::{MemoryAppendTool, MemoryReadTool, MemoryWriteTool};
+pub use paid_fetch::PaidFetchTool;
 pub use pdf_create::PdfCreateTool;
 pub use pdf_read::PdfReadTool;
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool, SubmitPlanTool, UpdatePlanStepTool};
@@ -97,6 +104,30 @@ pub use xlsx_create::XlsxCreateTool;
 pub use xlsx_edit::XlsxEditTool;
 pub use xlsx_read::XlsxReadTool;
 
+/// What a tool reports about one call for the audit record. `targets`
+/// are workspace-relative paths; `summary` is clamped to 256 bytes and
+/// its first line by the audit layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditSummary {
+    pub targets: Vec<String>,
+    pub summary: Option<String>,
+}
+
+impl AuditSummary {
+    pub fn targets(paths: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            targets: paths.into_iter().collect(),
+            summary: None,
+        }
+    }
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            targets: Vec::new(),
+            summary: Some(s.into()),
+        }
+    }
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
@@ -117,6 +148,41 @@ pub trait Tool: Send + Sync {
     /// tools that mutate filesystem or system state.
     fn requires_approval(&self, _input: &Value) -> bool {
         false
+    }
+
+    /// Ask even when the mode would not (auto), like a tool named in
+    /// `askTools`. Write/Edit use it for the workspace's `AGENTS.md` /
+    /// `CLAUDE.md`, which every later system prompt loads.
+    fn forces_approval(&self, _input: &Value) -> bool {
+        false
+    }
+
+    /// One short line the approval prompt shows alongside the tool name, for
+    /// the case where the tool name alone does not tell the user what they
+    /// are agreeing to. `PdfRead` uses it to say that the file is about to
+    /// leave the machine (dev-plan/66) — "PdfRead: contract.pdf" reads like a
+    /// local read, which is exactly what it usually is.
+    fn approval_summary(&self, _input: &Value) -> Option<String> {
+        None
+    }
+
+    /// Audit classification (RFC 0001). Builtins are the default; MCP
+    /// and workflow tools override.
+    fn audit_kind(&self) -> crate::audit::AuditToolKind {
+        crate::audit::AuditToolKind::Builtin
+    }
+
+    /// MCP server name for `audit_kind() == Mcp`.
+    fn audit_mcp_server(&self) -> Option<&str> {
+        None
+    }
+
+    /// Payload-free description of a call for the audit record: paths a
+    /// file tool touches, the first line of a shell command. Tools decide
+    /// what is safe to write; the audit layer only clamps length. Default:
+    /// nothing.
+    fn audit_summary(&self, _input: &Value) -> Option<AuditSummary> {
+        None
     }
 
     /// Whether this tool is safe to run **concurrently** with other
@@ -208,8 +274,22 @@ pub fn activate_gate(name: &str) {
         .insert(name.to_string());
 }
 
+/// dev-plan/64 P2.5: the tools that read and maintain a knowledge base
+/// are offered once there is one. Their definitions are ~6 KB of every
+/// request, and a user who has never made a KMS was paying it for tools
+/// that could only answer "no KMS named …". The gate is "one exists", not
+/// "one is attached": `/dream`, `/kms reconcile <name>`, scheduled presets
+/// and workflows all work on a base the conversation never attached.
+/// `KmsCreate` and `KmsWrite` stay ungated — they are how the first one
+/// gets made — and the rest appear on the very next request after that.
+pub const KMS_EXISTS_GATE: &str = "kms-exists";
+
 /// Whether a named gate is currently open.
 pub fn gate_is_active(name: &str) -> bool {
+    // Not a gate anything opens: it follows the disk. See [`KMS_EXISTS_GATE`].
+    if name == KMS_EXISTS_GATE {
+        return crate::kms::any_exists();
+    }
     open_gates()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -237,6 +317,7 @@ pub fn reset_gates() {
 pub(crate) fn gateway_active() -> bool {
     std::env::var("THCLAWS_USES_GATEWAY").ok().as_deref() == Some("1")
         || crate::workdir::is_multiuser()
+        || crate::shared::policy_gateway_mode()
         || crate::config::AppConfig::load()
             .map(|c| c.gateway_proxy)
             .unwrap_or(false)
@@ -358,8 +439,13 @@ impl ToolRegistry {
         r.register(Arc::new(EpubCreateTool));
         r.register(Arc::new(PdfCreateTool));
         r.register(Arc::new(PdfReadTool));
+        r.register(Arc::new(DocConvertTool));
         r.register(Arc::new(WebFetchTool::new()));
+        if crate::payments::tool_enabled() {
+            r.register(Arc::new(PaidFetchTool::new()));
+        }
         r.register(Arc::new(FetchImagesTool::new()));
+        r.register(Arc::new(FolderIndexTool));
         r.register(Arc::new(WebSearchTool::default()));
         // HAL Public API tools (YouTubeTranscript, WebScrape) are NOT
         // registered here — they're opt-in via `hal_enabled` (Settings →
@@ -386,6 +472,45 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.get(name).cloned()
+    }
+
+    /// Apply `allowedTools` / `disallowedTools` to this registry.
+    ///
+    /// Idempotent, because it has to run TWICE on the surfaces that register
+    /// `Task` and `WorkflowRun` late: once before the Task factory snapshots
+    /// the registry — a parent forbidden `Bash` must not be able to spawn a
+    /// subagent that has it — and once after those two are added. Running it
+    /// only at the first point is what let them escape both lists entirely:
+    /// an allowlist of `["Read"]` still yielded `Read, Task, WorkflowRun`, and
+    /// naming either in `disallowedTools` was a silent no-op (issue #221).
+    ///
+    /// `keep` names tools that survive both lists — the REPL passes the
+    /// team-essential set, so `--allowed-tools Read` cannot quietly break
+    /// coordination.
+    pub fn apply_filter(
+        &mut self,
+        allowed: Option<&[String]>,
+        disallowed: Option<&[String]>,
+        keep: &std::collections::HashSet<&str>,
+    ) {
+        if let Some(allowed) = allowed {
+            let mut keepers: std::collections::HashSet<&str> =
+                allowed.iter().map(|s| s.as_str()).collect();
+            keepers.extend(keep.iter().copied());
+            let all: Vec<String> = self.names().iter().map(|s| s.to_string()).collect();
+            for name in all {
+                if !keepers.contains(name.as_str()) {
+                    self.remove(&name);
+                }
+            }
+        }
+        if let Some(disallowed) = disallowed {
+            for name in disallowed {
+                if !keep.contains(name.as_str()) {
+                    self.remove(name);
+                }
+            }
+        }
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -427,6 +552,11 @@ impl ToolRegistry {
             .get(name)
             .ok_or_else(|| Error::Tool(format!("unknown tool: {name}")))?;
         if !tool_is_available(tool.as_ref()) {
+            if tool.requires_gate() == Some(KMS_EXISTS_GATE) {
+                return Err(Error::Tool(format!(
+                    "tool '{name}' needs a knowledge base and there is none yet — make one with KmsCreate"
+                )));
+            }
             if let Some(gate) = tool.requires_gate().filter(|g| !gate_is_active(g)) {
                 return Err(Error::Tool(format!(
                     "tool '{name}' is gated behind '{gate}' — invoke the matching skill to enable it"
@@ -527,14 +657,71 @@ pub fn extract_tool_source(body: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue #221: `Task` and `WorkflowRun` register after the filter runs, so
+    /// an allowlist that does not name them still yielded them and naming them
+    /// in the denylist was a silent no-op. The filter is idempotent so the
+    /// caller can run it again once they exist.
+    #[test]
+    fn a_second_filter_pass_catches_late_registrations() {
+        use std::collections::HashSet;
+        let no_keep: HashSet<&str> = HashSet::new();
+        let allow = vec!["Read".to_string()];
+
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(crate::tools::ReadTool));
+        reg.register(Arc::new(crate::tools::LsTool));
+        // First pass — before the late tools exist.
+        reg.apply_filter(Some(&allow), None, &no_keep);
+        assert_eq!(reg.names(), vec!["Read"]);
+
+        // The late registration, as every surface does it.
+        reg.register(Arc::new(crate::tools::GrepTool));
+        assert_eq!(reg.names().len(), 2, "late tool is in the registry");
+
+        // Second pass removes it. Re-running must not disturb the survivor.
+        reg.apply_filter(Some(&allow), None, &no_keep);
+        assert_eq!(reg.names(), vec!["Read"], "an allowlist means what it says");
+
+        // And a denylist naming a late tool is honoured rather than ignored.
+        let mut reg2 = ToolRegistry::new();
+        reg2.register(Arc::new(crate::tools::ReadTool));
+        reg2.register(Arc::new(crate::tools::GrepTool));
+        reg2.apply_filter(None, Some(&["Grep".to_string()]), &no_keep);
+        assert_eq!(reg2.names(), vec!["Read"]);
+    }
+
+    /// `keep` outranks both lists — the REPL passes the team-essential set so
+    /// `--allowed-tools Read` cannot quietly break coordination.
+    #[test]
+    fn kept_tools_survive_both_lists() {
+        use std::collections::HashSet;
+        let keep: HashSet<&str> = ["Grep"].into_iter().collect();
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(crate::tools::ReadTool));
+        reg.register(Arc::new(crate::tools::GrepTool));
+
+        reg.apply_filter(Some(&["Read".to_string()]), None, &keep);
+        let mut names = reg.names();
+        names.sort();
+        assert_eq!(names, vec!["Grep", "Read"], "keep survives an allowlist");
+
+        reg.apply_filter(None, Some(&["Grep".to_string()]), &keep);
+        let mut names = reg.names();
+        names.sort();
+        assert_eq!(names, vec!["Grep", "Read"], "keep survives a denylist");
+    }
+
     use super::*;
 
     /// Process-wide lock to serialize env-var manipulation across the
     /// requires_env / tool_defs filter tests. Same pattern as
     /// `search::tests::env_lock`.
-    fn env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    // The crate-wide lock: a module-local one did not serialise against the
+    // HAL/gateway tests in config, web and shared_session, which flip the
+    // same variables (HAL_API_KEY, THCLAWS_USES_GATEWAY).
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::kms::test_env_lock()
     }
 
     /// RAII guard that restores an env var to its prior value on drop.
@@ -589,7 +776,7 @@ mod tests {
 
     #[test]
     fn tool_defs_are_sorted_and_complete() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         // HAL tools should be filtered from the default list when
         // HAL_API_KEY is unset. Force-clear so a local export doesn't
         // make the snapshot flaky.
@@ -602,6 +789,7 @@ mod tests {
             vec![
                 "AskUserQuestion",
                 "Bash",
+                "DocConvert",
                 "DocxCreate",
                 "DocxEdit",
                 "DocxRead",
@@ -666,7 +854,7 @@ mod tests {
 
     #[test]
     fn requires_env_default_empty_means_always_visible() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let _hal = EnvGuard::new("HAL_API_KEY");
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(StubTool {
@@ -679,7 +867,7 @@ mod tests {
 
     #[test]
     fn requires_env_filter_excludes_when_unset() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let _key = EnvGuard::new("FAKE_TEST_KEY_UNSET");
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(StubTool {
@@ -695,7 +883,7 @@ mod tests {
 
     #[test]
     fn requires_env_filter_includes_when_set() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let key = EnvGuard::new("FAKE_TEST_KEY_PRESENT");
         key.set("any-non-empty-value");
         let mut reg = ToolRegistry::new();
@@ -709,7 +897,7 @@ mod tests {
 
     #[test]
     fn requires_env_gateway_served_key_visible_when_gateway_active() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         // HAL_API_KEY is gateway-served: with no local key but the gateway
         // active, a tool requiring it stays visible (the gateway injects the
         // real key). Uses the env signal — THCLAWS_USES_GATEWAY short-circuits
@@ -731,7 +919,7 @@ mod tests {
 
     #[test]
     fn requires_env_treats_empty_string_as_unset() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let key = EnvGuard::new("FAKE_TEST_KEY_EMPTY");
         key.set(""); // explicit empty — should still hide the tool
         let mut reg = ToolRegistry::new();
@@ -766,7 +954,7 @@ mod tests {
 
     #[test]
     fn gated_tool_hidden_until_gate_opened() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         reset_gates();
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(GatedStub));
@@ -784,7 +972,7 @@ mod tests {
 
     #[tokio::test]
     async fn gated_tool_call_rejected_until_gate_opened() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         reset_gates();
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(GatedStub));
@@ -800,7 +988,7 @@ mod tests {
 
     #[tokio::test]
     async fn requires_env_call_path_rejects_when_unset() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let _key = EnvGuard::new("FAKE_TEST_KEY_CALL");
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(StubTool {
@@ -865,7 +1053,7 @@ mod tests {
 
     #[test]
     fn hal_tools_hidden_without_key_visible_with_key() {
-        let _g = env_lock().lock().unwrap();
+        let _g = env_lock();
         let key = EnvGuard::new("HAL_API_KEY");
         key.unset();
         // HAL tools are opt-in (no longer in with_builtins — they register

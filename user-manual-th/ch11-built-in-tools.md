@@ -4,6 +4,9 @@ thClaws มาพร้อม built-in tools ประมาณสามสิ�
 เองโดยอัตโนมัติ คุณจะเห็นการเรียกแต่ละครั้งในรูป `[tool: Name: …]`
 ตามด้วย ✓ (สำเร็จ) หรือ ✗ (error) บทนี้คือเอกสารอ้างอิง
 
+![tool call อย่างที่แท็บ Chat แสดงผล — หนึ่งแถวพับได้ต่อหนึ่งครั้ง ผลลัพธ์อยู่ใต้แถว และปิดท้ายเทิร์นด้วยบรรทัดสรุป token กับค่าใช้จ่าย](../user-manual-img/ch-04/chat-tab.png)
+
+
 ## File tools
 
 | Tool | การอนุมัติ | สรุป |
@@ -44,12 +47,12 @@ thClaws มาพร้อม built-in tools ประมาณสามสิ�
 | Tool | การอนุมัติ | สรุป |
 |---|---|---|
 | `WebFetch` | prompt | HTTP GET (จำกัด body 100 KB ต่อ section) ถ้ามี `HAL_API_KEY` → ยิงทั้ง HAL headless-browser scrape **และ** plain HTTP GET พร้อมกัน return เป็น response เดียวที่มี 2 section แยกป้าย (ดูด้านล่าง) |
-| `WebSearch` | prompt | ค้นเว็บผ่าน Tavily / Brave / SerpAPI (Google) / DuckDuckGo |
+| `WebSearch` | prompt | ค้นเว็บผ่าน Tavily / Brave / SerpAPI (Google) / You.com / Serply (Google) / DuckDuckGo |
 | `WebScrape` | prompt | HAL scrape ตรงๆ พร้อม parameter ขั้นสูง (`wait_for` CSS selector, `scroll_to_bottom`, `remove_selectors`, `output_format`) — จะปรากฏเฉพาะเมื่อมี `HAL_API_KEY` |
 | `YouTubeTranscript` | prompt | ดึง transcript ของวิดีโอ YouTube ผ่าน HAL (รองรับหลายภาษา + timestamps) — จะปรากฏเฉพาะเมื่อมี `HAL_API_KEY` |
 
-search provider จะถูกเลือกตาม `TAVILY_API_KEY` หรือ `BRAVE_SEARCH_API_KEY`
-ที่ตั้งค่าไว้ หากไม่มีจะใช้ DuckDuckGo แทน (ไม่ต้องใช้ key แต่คุณภาพด้อยกว่า)
+search provider จะถูกเลือกตาม `TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`,
+`SERPAPI_API_KEY`, `YDC_API_KEY` หรือ `SERPLY_API_KEY` ที่ตั้งค่าไว้ หากไม่มีจะใช้ DuckDuckGo แทน (ไม่ต้องใช้ key แต่คุณภาพด้อยกว่า)
 สามารถบังคับด้วย `searchEngine: "tavily"` ใน settings ได้
 
 ### พฤติกรรม combine ของ `WebFetch` (เมื่อมี `HAL_API_KEY`)
@@ -104,7 +107,8 @@ thClaws redistribute ได้ภายใต้ MIT/Apache ฟอนต์ Noto
 | Tool | การอนุมัติ | สรุป |
 |---|---|---|
 | `PdfCreate` | prompt | Markdown → PDF (printpdf + ฟอนต์ไทยฝังใน, A4/Letter/Legal) |
-| `PdfRead` | auto | สกัดข้อความผ่าน `pdftotext` (poppler-utils — `brew install poppler` / `apt install poppler-utils`) |
+| `PdfRead` | auto¹ | สกัดข้อความผ่าน `pdftotext` (poppler-utils) หรือบริการเอกสารถ้าไม่มี poppler; หน้าที่เป็นภาพสแกนจะถูก OCR (`ocr`: `auto` / `vision` / `tesseract`) |
+| `DocConvert` | prompt | แปลงไฟล์บนบริการเอกสาร: Word/Excel/PowerPoint/OpenDocument/.doc/.xls/.ppt แปลงไปมาระหว่างกัน หรือเป็น PDF; `.html` → PDF จัดหน้าสวย บันทึกไว้ข้างไฟล์ต้นฉบับ ไม่เขียนทับไฟล์เดิม |
 | `DocxCreate` | prompt | Markdown → Word (.docx) ผ่าน `docx-rs` — heading, list, code block |
 | `DocxRead` | auto | สกัดข้อความจากไฟล์ Word (XML walk แบบ pure Rust) |
 | `DocxEdit` | prompt | `find_replace` / `append_paragraph` ในไฟล์เดิม |
@@ -115,14 +119,40 @@ thClaws redistribute ได้ภายใต้ MIT/Apache ฟอนต์ Noto
 | `PptxRead` | auto | สกัดข้อความรายสไลด์ (เรียงตามตัวเลข — slide10 ไม่มาก่อน slide2) |
 | `PptxEdit` | prompt | `find_replace` ทั่วทุกสไลด์ — ออกแบบมาสำหรับเทมเพลต `{{placeholder}}` |
 
+**¹ อ่าน PDF โดยไม่ต้องติดตั้ง poppler** — `PdfRead` จะเลือกใช้ `pdftotext`
+ในเครื่องก่อนเสมอ เพราะเป็นตัวสกัดข้อความที่ดีที่สุดสำหรับภาษาไทย และไฟล์
+ไม่ต้องออกจากเครื่องคุณเลย ถ้าไม่ได้ติดตั้ง poppler ไว้ thClaws จะไม่ล้มเหลว
+แต่จะเสนอให้สกัดข้อความบนบริการเอกสารที่อยู่หลัง thClaws Gateway ของคุณ
+หรือถ้ายังไม่ได้ลงชื่อเข้าใช้ ก็ผ่านบริการสาธารณะของ thClaws — **ไม่ต้องมีบัญชี
+ไม่ต้องมี key** — และจะถามคุณก่อน โดยบอกชื่อไฟล์และปลายทางที่จะส่งไป
+ข้อความที่ได้กลับมาจะมีเครื่องหมายกำกับว่ามาจากเส้นทางไหน ในรุ่น Enterprise
+บริการเอกสารคือ gateway ขององค์กรคุณเอง จึงใช้ได้ทันทีโดยไม่ต้องถาม
+
+สามเรื่องที่ควรรู้:
+
+- ติดตั้ง poppler แล้วคำถามนี้จะหายไป
+  (`brew install poppler`, `apt install poppler-utils`,
+  `winget install oschwartz10612.Poppler` หรือ `scoop install poppler`)
+- ตั้ง `"pdfCloudFallback": false` ใน `.thclaws/settings.json` แล้วจะไม่มีการ
+  อัปโหลดอะไรทั้งสิ้น คุณจะได้วิธีติดตั้งแทน — ตั้งแบบนี้ถ้า PDF ของคุณเป็น
+  ความลับโดยค่าเริ่มต้น
+- **PDF ที่เป็นภาพสแกน** เมื่อ PDF ไม่มีชั้นข้อความ `ocr: "auto"` (ค่าเริ่มต้น)
+  จะ OCR บนบริการเอกสาร (ไทย + อังกฤษ) และส่งหน้าที่ OCR ไม่มั่นใจ (ความมั่นใจ
+  ต่ำกว่า 70) ให้โมเดลอ่านเป็นภาพ ถ้าไม่มีบริการเอกสาร — หรือบนเดสก์ท็อป
+  open-core ที่ติดตั้ง poppler ไว้ ซึ่งไม่มีอะไรออกจากเครื่องโดยไม่ถาม — จะ
+  render หน้าเป็นภาพในเครื่องด้วย `pdftoppm` ให้โมเดลอ่านเหมือนเดิม
+  `ocr: "vision"` ใช้ภาพเสมอ ส่วน `ocr: "tesseract"` คืนเฉพาะข้อความ OCR
+  บริการสาธารณะคืนให้เฉพาะข้อความเท่านั้น
+
 **การ render ภาษาไทยในแต่ละ format:**
 
 - `PdfCreate` ฝังฟอนต์ Noto Sans Thai TTF ลงในไฟล์ PDF โดยตรง — ภาษาไทย
   render เหมือนกันทุกผู้ดู ไม่ขึ้นกับฟอนต์ที่ติดตั้ง
-- `DocxCreate` / `PptxCreate` ตั้ง `<w:rFonts w:cs="Noto Sans Thai"/>`
-  / `<a:cs typeface="Noto Sans Thai"/>` ต่อ run ทำให้ Word และ PowerPoint
-  เลือกฟอนต์ไทยจากระบบของผู้ใช้ Win/Mac/Linux รุ่นใหม่ติดตั้ง Noto Sans
-  Thai มาให้แล้ว Office จะ fallback ไป Tahoma / Cordia New หากไม่พบ
+- `DocxCreate` / `PptxCreate` ตั้ง `<w:rFonts w:cs="Sarabun"/>` /
+  `<a:cs typeface="Sarabun"/>` ต่อ run โดยข้อความไทยมีขนาดเท่ากับอักษรละติน
+  Sarabun เป็นฟอนต์ฟรีของ Google Fonts บริการแปลงและพรีวิวเอกสารติดตั้งไว้แล้ว
+  ถ้าเครื่องผู้ใช้ไม่มีฟอนต์นี้ Word และ PowerPoint จะใช้ฟอนต์ไทยของระบบแทน
+  ติดตั้ง Sarabun เพื่อให้เอกสารแสดงตามที่ออกแบบไว้
 - `XlsxCreate` ใช้ Calibri (default ของ Excel) — text engine ของ Excel
   จัดการสคริปต์ไทยผ่าน OS Thai font stack โดยไม่ต้องตั้งค่าต่อเซลล์
 
@@ -153,6 +183,9 @@ thClaws redistribute ได้ภายใต้ MIT/Apache ฟอนต์ Noto
 | `TextToVideo` | prompt | prompt → วิดีโอ (async job) |
 | `ImageToVideo` | prompt | ภาพต้นทางเป็นเฟรมแรก + prompt → วิดีโอ (async job) |
 | `MediaJobStatus` | auto | poll งาน async ด้วย `job_id` → `running` / `done` (path) / `failed` |
+| `TextToSpeech` | ถาม | ข้อความ → ไฟล์เสียงพูด (Gemini TTS) เขียนลง `output/` เหมือนสื่ออื่น เสียงบรรยายยาวๆ จึงไม่ต้องวิ่งผ่านบทสนทนา |
+| `RenderSlides` | ถาม | สไลด์ Marp แบบ markdown → PDF + PNG หน้าละไฟล์ ผ่านบริการ slide-render ของ thClaws |
+| `QuizRender` | ถาม | เรนเดอร์แบบทดสอบที่สร้างขึ้นให้กลายเป็น artifact ที่เล่นได้ — เป็นตัวที่ `/quiz` เรียกใช้ |
 
 **โมเดลและ key** (เลือกด้วยอาร์กิวเมนต์ `model`):
 
@@ -161,14 +194,29 @@ thClaws redistribute ได้ภายใต้ MIT/Apache ฟอนต์ Noto
 | Google Gemini | `gemini-3.1-flash-image`, `gemini-3.1-pro-image` | `veo-3.1-fast-generate-preview`, `veo-3.1-generate-preview`, `veo-3.1-lite-generate-preview` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
 | OpenAI | `gpt-image-2` | — | `OPENAI_API_KEY` |
 | Alibaba DashScope | `qwen-image-2.0`, `qwen-image-2.0-pro` | `happyhorse-1.0-t2v` (text→video), `happyhorse-1.0-i2v` (image→video) | `DASHSCOPE_API_KEY` |
+| LTX (Lightricks) | — | `ltx-2-3-fast` (alias `ltx`), `ltx-2-3-pro` (`ltx-pro`), `ltx-2-5-fast` (`ltx-2-5`), `ltx-2-5-pro` | `LTX_API_KEY` |
 
 - **วิดีโอเป็นแบบ asynchronous** `TextToVideo` / `ImageToVideo` จะ submit
   งานแล้วคืน `job_id` ทันที — ไฟล์ยังไม่พร้อม เรียก
   `MediaJobStatus { job_id }` เพื่อ poll: `running`, `done` (พร้อม path
   `output/…mp4`) หรือ `failed` (พร้อม error ของ provider) สถานะงานถูก
-  บันทึกที่ `.thclaws/media-jobs.jsonl` การ poll จึงรอดแม้รีสตาร์ท
-- **คลิป Veo ยาว 4–8 วินาที** Veo และ HappyHorse รับ `resolution` เป็น
-  `720P` หรือ `1080P`
+  บันทึกที่ `.thclaws/state/media-jobs.jsonl` การ poll จึงรอดแม้รีสตาร์ท
+- **คลิปยาว 4–8 วินาที** `resolution` มีผลกับ LTX และ HappyHorse
+  (`720P` / `1080P` และ LTX รับ `4K` ด้วย) ส่วน Veo ไม่สนใจค่านี้ —
+  render ตามขนาดมาตรฐานของ aspect ที่เลือก
+- **LTX สร้างเสียงเองได้ รวมถึงเสียงพูดภาษาไทย** และเป็นตัวเดียวที่คุม
+  ให้ตัวละครหน้าเหมือนเดิมข้ามช็อตได้ ถ้าป้อนภาพอ้างอิงผ่าน
+  `ImageToVideo` สวิตช์เสียงมีตัวเดียวคือ `generate_audio` (ดีฟอลต์ true,
+  ใส่ false ได้คลิปเงียบ) — **ไม่มีพารามิเตอร์ voice/ภาษา/สำเนียง**
+  ทั้งหมดคุมจาก **prompt**: ใส่บทพูดในเครื่องหมายคำพูดและระบุภาษา+สำเนียง
+  (`พูดภาษาไทย สำเนียงกรุงเทพธรรมชาติ: "…"`) อีกสองปุ่มที่มีผลกับคุณภาพเสียง
+  คือ `fps` (24/25/48/50 — 48 หรือ 50 ทำให้เห็นการปิดปาก P/B/M ชัด ซึ่ง
+  24/25 จะเบลอ) และ `duration` ที่ต้องยาวพอจะพูดจบโดยไม่ต้องรีบ LTX รับ
+  4, 6, 8, 10 … 20 วินาที ค่าอื่นจะถูกปัดเข้าค่าที่ใกล้ที่สุด ส่วน
+  `ltx-2-5-*` คือรุ่นปัจจุบัน (เสียงพูดดีขึ้น ทำหลายช็อตในคลิปเดียวโดยคง
+  เสียงเดิม) ราคาราว 2 เท่าของ 2.3 LTX รับขนาดเป็นพิกเซลไม่ใช่ aspect tier ดังนั้น
+  `aspect_ratio: 9:16` จะสลับด้านของ resolution ที่เลือก (1080P →
+  1080x1920) ตั้ง `LTX_BASE_URL` เพื่อชี้ไป deployment ที่ self-host ได้
 - **`ImageToVideo`** ใช้ภาพในเครื่องเป็นเฟรมแรก ส่งแบบ inline (base64
   data URI) — ไม่มีขั้นตอน upload แยก
 
@@ -191,13 +239,27 @@ GUI shell **Media Studio** ที่มีมาให้ (บทที่ 26) �
 | Tool | การอนุมัติ | ทำอะไร |
 |---|---|---|
 | `WatchVideo` | prompt | ให้ model **ดู** วิดีโอในเครื่อง: ดึง key frame แบบรู้ฉาก (เพื่อให้มัน *เห็น* ว่าเกิดอะไรขึ้น) + transcript จาก Whisper เมื่อมี `GROQ_API_KEY` ใช้รีวิว/วิจารณ์คลิป |
-| `FilmCompile` / `FilmGenerate` / `FilmJobStatus` / `FilmJobCancel` / `FilmAssetImport` | `FilmGenerate` + `FilmAssetImport` = prompt | ชุดเครื่องมือ **Movie Maker** — เปลี่ยนบท `.film` เป็นวิดีโอ AI ที่เสร็จสมบูรณ์ ซ่อนอยู่จนกว่าจะติดตั้ง agent Movie Maker (ซึ่งเปิด gate `filmscript`) `FilmGenerate` ต้องมี `budgetUsd` — เป็นทั้งเพดานเงินและการยินยอม ดูบทที่ 29 |
+| `FilmCompile` / `FilmGenerate` / `FilmJobStatus` / `FilmJobCancel` / `FilmAssetImport` | `FilmGenerate` + `FilmAssetImport` = prompt | ชุดเครื่องมือ **Movie Maker** — เปลี่ยนบท `.film` เป็นวิดีโอ AI ที่เสร็จสมบูรณ์ ซ่อนอยู่จนกว่าจะติดตั้ง agent Movie Maker (ซึ่งเปิด gate `filmscript`) `FilmGenerate` ต้องมี `budgetUsd` — เป็นทั้งเพดานเงินและการยินยอม Movie Maker เป็น catalog agent ไม่ใช่ส่วนหนึ่งของ engine ติดตั้งด้วย `/cloud get movie-maker-2` แล้วมันมีคู่มือของตัวเองมาให้ |
 
 ## Tool อื่น ๆ
 
 - **`FetchImages`** — ดาวน์โหลดรูปจากเน็ตทุกรูปที่อ้างในไฟล์ Markdown ลง
   โฟลเดอร์ `images/` ข้าง ๆ แล้วแก้ลิงก์ให้ (ใช้โดย agent content-extractor)
   จำกัดอยู่ใน workspace ของคุณ
+- **`FolderIndex`** — สร้าง `<folder>/index.md`: ตารางหนึ่งแถวต่อหนึ่งไฟล์
+  พร้อม **title** สั้น ๆ (ว่าเป็นเรื่องอะไร) และคำอธิบาย ทั้งคู่เขียนจาก *เนื้อหา*
+  จริงของไฟล์ ไม่ใช่จากชื่อไฟล์ ทำงานแบบ
+  deterministic — เดินโฟลเดอร์ ทำ fingerprint ทุกไฟล์ (sha256) เขียน index
+  แล้วส่งให้ agent `folder-indexer` อ่านเฉพาะไฟล์ที่เนื้อหาเปลี่ยนไปจาก
+  สรุปที่ cache ไว้ ดังนั้นการ index ซ้ำโฟลเดอร์ที่ไม่มีอะไรเปลี่ยนจะไม่อ่าน
+  ไฟล์ใหม่เลย cache ของ fingerprint อยู่ข้าง index ที่
+  `<folder>/.thclaws-index.json` — ลบทิ้งถ้าอยากเริ่มใหม่หมด ซ่อนอยู่จนกว่า
+  จะใช้ agent `folder-indexer` (คลิกขวาที่โฟลเดอร์ในแท็บ Files →
+  **Index folder…** หรือ `/index`) ใส่ `report_depth: 1` ถ้าอยากให้ index
+  เหลือระดับเดียว — ลิสต์เฉพาะไฟล์ในโฟลเดอร์นี้ บวกโฟลเดอร์ย่อยแถวละบรรทัด
+  บอกว่าข้างในมีอะไร (ของที่ลึกกว่านั้นยัง scan และสรุปครบ เพราะเป็นวัตถุดิบ
+  ของบรรทัดสรุปนั้น แค่ไม่ถูกลิสต์) ในโมดัลคือตัวเลือก **This folder + one
+  row per subfolder**
 - **`EpubCreate`** — Markdown → e-book EPUB (เข้ากับชุด document tool
   Word/Excel/PowerPoint/PDF ด้านบน)
 
@@ -263,10 +325,11 @@ register เฉพาะตอนมี `/goal` รันอยู่ — ลู
 |---|---|---|
 | `KmsRead` | auto | อ่านหน้าเดียวจากฐานความรู้ที่ผูกไว้ (prepend banner `[note: …]` เมื่อ `verified:` ขาดหรือเก่ากว่า 90 วัน) |
 | `KmsSearch` | auto | Grep ทุกหน้าใน knowledge base ตัวเดียว |
-| `KmsWrite` | prompt | สร้างหรือเขียนทับหน้า; auto-inject `# {title}\nDescription: {topic}\n---` header; warn เมื่อขาด `sources:` frontmatter |
+| `KmsWrite` | prompt | สร้างหรือเขียนทับหน้า; auto-inject หัวเรื่อง `# {title}`; warn เมื่อขาด `sources:` frontmatter |
 | `KmsAppend` | prompt | ต่อท้ายหน้าที่มีอยู่ |
 | `KmsDelete` | prompt | ลบหน้า (ทางสุดท้าย; prefer KmsWrite สำหรับ merge หรือ supersede) |
 | `KmsCreate` | auto | Ensure ว่า KMS มีอยู่ (idempotent) `/dream` ใช้ bootstrap `dreams` audit KMS |
+| `KmsWriteSource` | ถาม | บันทึกหน้าเว็บที่ดึงมาลงโฟลเดอร์ `sources/` ของ KMS เป็นสำเนา **offline** — คือ input ชั้นที่ 1 ที่หน้า synthesis อ้างอิงถึง เก็บไว้เพื่อให้หลักฐานของหน้ายังอยู่แม้ URL ต้นทางจะหายไป |
 
 เครื่องมือเหล่านี้ **ลงทะเบียนเสมอ** ไม่ว่าจะมี KMS active หรือไม่ ก่อน fix นี้การลงทะเบียนถูก gate ด้วย `kms_active` ที่ไม่ว่าง ซึ่งทำให้ `/dream` และ side-channel agent ตัวอื่น bootstrap audit KMS จากศูนย์ไม่ได้ Agent จะเห็น `index.md` ของ KMS ที่ active แต่ละตัวใน system prompt และเรียกเครื่องมือเหล่านี้เพื่อดึงหน้าที่ต้องการ
 

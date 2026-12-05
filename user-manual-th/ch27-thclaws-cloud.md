@@ -8,6 +8,9 @@ hosted workspace มารันก็ได้ จากมุมของ desk
 Settings แล้วทุก catalog op (`/cloud get`, `/cloud publish`,
 `/cloud list`, …) ทำงานเป็น slash command ภายใน thClaws session
 
+![`/cloud status` — URL ของ catalog, มี token เก็บไว้หรือยัง และโฟลเดอร์นี้ผูกกับ Agent Template ตัวไหน](../user-manual-img/ch-27/cloud-status.png)
+
+
 > **ขอบเขตของบทนี้ (ฝั่ง client เท่านั้น).** การ browse catalog การ
 > publish agent ของตัวเอง การติดตั้ง agent ลง folder และบล็อก
 > `agent.{name, description, uuid}` ใน `settings.json` ส่วน runbook
@@ -15,7 +18,14 @@ Settings แล้วทุก catalog op (`/cloud get`, `/cloud publish`,
 > [`dev-plan/34`](../dev-plan/34-thclaws-cloud-control-plane.md) และ
 > source tree `thclaws-cloud/` ที่ workspace-private
 
-## โมเดล folder-คือ-agent — สรุปคร่าว ๆ
+## Agent Templates กับโมเดล folder-คือ-agent
+
+catalog เรียก agent ที่ publish แล้วว่า **Agent Template** — โฟลเดอร์ที่ใคร
+สักคนทำเสร็จแล้วแบ่งปันไว้ พร้อมจะกลายเป็น agent ใน workspace ของคุณ พอดึงมา
+มันก็ก๊อบเข้ามาเป็นของคุณ มีบทสนทนาและการตั้งค่าของตัวเอง และเทมเพลตต้นทาง
+ก็หมดความสำคัญไปตั้งแต่นาทีนั้น การเอาหลายเทมเพลตมาไว้ใน workspace เดียวกัน
+อยู่ใน [บทที่ 35](ch35-agents-in-a-workspace.md)
+
 
 ในทุกที่ที่ thClaws รันได้ **AI agent คือโฟลเดอร์** หนึ่ง โดยที่ราก
 ของโฟลเดอร์มี 3 ไฟล์หลัก:
@@ -140,6 +150,28 @@ thClaws session ใน folder นั้น แล้วใช้ slash command:
 ถ้า `manifest.json` หายหรือ invalid `publish` จะ abort พร้อม error
 ที่ชัด minimum field ที่ต้องมี: `id`, `name`, `description`, `version`
 
+## Publish หน้า HTML
+
+นอกเหนือจากเรื่อง agent แล้ว thClaws.cloud ยังโฮสต์ **ไฟล์ HTML ไฟล์เดียวที่
+สมบูรณ์ในตัว** ให้คุณที่ URL ส่วนตัวได้ด้วย:
+
+```
+❯ /publish dashboard.html
+published → https://k3m9qp2wv7xa.thclaws.app  (expires in 3 days)
+```
+
+ไฟล์ต้องยืนอยู่ได้ด้วยตัวเอง — ฝัง CSS กับ JS ไว้ในไฟล์เลย เพราะไม่มีอะไร
+ข้าง ๆ ถูกอัปโหลดขึ้นไปด้วย สิ่งที่ได้กลับมาคือ subdomain 12 ตัวอักษรที่
+*เดาไม่ถูก* มากกว่าจะเป็น *ความลับ*: ใครที่มีลิงก์ก็เปิดได้ และมันจะหยุด
+ทำงานหลังผ่านไปสามวัน
+
+ต้องมี token ของ thClaws.cloud และยอดเครดิตมากกว่าศูนย์ ด้วยเหตุผลเดียวกับ
+ทุกอย่างในบทนี้ — บัญชีคือสิ่งที่จ่ายค่าโฮสต์
+
+นี่คือปลายทางตามธรรมชาติของเซสชันแบบ "ช่วยทำ dashboard ให้หน่อย": agent เขียน
+หน้าเว็บ คุณดูผลในแท็บ Files ([บทที่ 4](ch04-desktop-gui-tour.md)) แล้ว publish
+เพื่อส่งลิงก์ให้คนอื่น
+
 ## บล็อก agent identity ใน `settings.json`
 
 บล็อก top-level `agent` ใน `./.thclaws/settings.json` เก็บ identity
@@ -198,7 +230,7 @@ catalog สาธารณะ ส่วน agent ที่เป็น `private`
 detail, `/cloud get`, fork ตอบ **404** — ไม่ใช่ 403 เพื่อให้ slug เดาไม่ได้)
 
 **เปลี่ยน visibility ยังไง** — ไปที่หน้า agent ของคุณบนเว็บ
-(`https://thclaws.cloud/a/<slug>`) จะมีปุ่ม toggle ตอนคุณเป็นเจ้าของ
+(`https://thclaws.cloud/templates/<slug>`) จะมีปุ่ม toggle ตอนคุณเป็นเจ้าของ
 (หรือ root) author สลับระหว่าง `private` กับ `unlisted` ได้อิสระ แต่
 **การเลื่อนเป็น `public` ทำได้เฉพาะ superadmin** (ไม่งั้นตอบ 403) *ยังไม่มี*
 คำสั่ง `/cloud` ฝั่ง desktop สำหรับเรื่องนี้ — เป็น web-only (เบื้องหลังเรียก
@@ -222,6 +254,65 @@ Hosted workspace รองรับทั้ง BYOK (วาง provider key เ
 → Hosted keys*) และ **thClaws.cloud gateway** (proxy แบบ pay-per-use
 ที่มี credit billing ดูด้านล่าง) ตอนสร้าง workspace มี radio
 toggle ให้เลือก
+
+### Sync folder ในเครื่องกับ hosted workspace
+
+hosted workspace ไม่ได้เป็นทางตันที่เข้าถึงได้แค่ผ่านเบราว์เซอร์ คุณจับคู่
+folder ในเครื่องกับมันแล้วย้ายไฟล์ได้สองทาง — แก้บนแล็ปท็อปแล้ว push ไปทำต่อ
+ในเบราว์เซอร์ หรือกลับทางก็ได้
+
+```
+❯ /cloud push                 # folder ในเครื่อง → hosted workspace
+❯ /cloud pull                 # hosted workspace → folder ในเครื่อง
+❯ /cloud revision             # แต่ละฝั่งอยู่ revision ไหน และมีอะไร dirty ไหม
+```
+
+`/cloud push` ครั้งแรกจาก folder ที่ยังไม่จับคู่จะทำการจับคู่ให้ หลังจากนั้น
+binding ถูกจำไว้ `push` / `pull` เปล่า ๆ จึงคุยกับ workspace เดิม ถ้าจะเจาะจง
+ตัวอื่นใช้ `--workspace <slug>`
+
+**`/cloud revision` คือคำสั่งที่ควรรันก่อน** มันอ่านอย่างเดียวล้วน ๆ และจะ
+ไม่ปลุก workspace ที่หลับอยู่ เพราะคำถามเชิงสถานะไม่ควรทำให้คุณเสียค่า resume
+pod และครึ่งที่เป็นข้อมูลในเครื่องจะพิมพ์ออกมาเสมอ แม้ออฟไลน์หรือยังไม่ล็อกอิน
+
+```
+❯ /cloud revision
+Local:     rev 12, pushed 2 hours ago, pulled 3 days ago
+Cloud:     rev 12
+Changes:   clean — no work changed since rev 12 (3 runtime state file(s) did)
+```
+
+มีสองอย่างในผลลัพธ์นี้ที่ควรเข้าใจ
+
+**revision ที่ตรงกันแปลว่าสองฝั่ง *ตกลงกันครั้งล่าสุด* ที่เลขนั้น ไม่ได้แปลว่า
+ไฟล์วันนี้เหมือนกัน** บรรทัด `Changes:` ต่างหากที่บอกว่า folder นี้ drift ไป
+จากตอนนั้นหรือยัง และมันคำนวณจากการ hash working tree ในเครื่อง จึงตอบได้
+แม้ workspace จะหลับอยู่
+
+**runtime state ถูกนับแยก** session, cache และอื่น ๆ ใน `.thclaws/state/`
+เขียนทับตัวเองอยู่แล้วแค่จากการที่ engine รัน ถ้านับเป็น "การเปลี่ยนแปลงของคุณ"
+ทุก folder จะ dirty ตลอดกาล ของพวกนี้ยังถูก push ไปด้วยในรอบถัดไป — แค่ถูก
+แยกนับ ไม่ได้ถูกซ่อน
+
+#### Flag
+
+| Flag | ผล |
+|---|---|
+| `--dry-run` | รายงานว่าอะไรจะถูกย้าย แต่ไม่ย้ายจริง |
+| `--delete` | ลบไฟล์ที่ปลายทางซึ่งหายไปจากต้นทางด้วย ถ้าไม่ใส่ sync จะเพิ่มและอัปเดตเท่านั้น |
+| `--force` | ดันผ่าน **divergence guard** — ตัวที่กันไม่ให้คุณเขียนทับสิ่งที่อีกฝั่งแก้ไปหลังจากที่สองฝั่งตกลงกันครั้งล่าสุด |
+| `--force-rebind` | ชี้ folder นี้ไปยัง workspace ตัวอื่น โดยข้ามการตรวจ binding/identity **มันกิน `--force` ไปในตัว** เพราะการจงใจชี้ folder ใหม่*คือ*การเขียนทับอยู่แล้ว |
+| `--workspace <slug>` | ทำงานกับ workspace ที่ระบุ แทนตัวที่ผูกไว้ |
+
+เริ่มด้วย `--dry-run` เสมอ ส่วน `--force` มีไว้สำหรับตอนที่คุณรู้ว่าของอีกฝั่ง
+ทิ้งได้ ถ้าไม่แน่ใจ ให้ `/cloud pull --dry-run` ดูก่อนว่าจะเสียอะไรไปบ้าง
+
+> **ใช้บน multiuser pod ไม่ได้** คำสั่งกลุ่มนี้ทำงานกับ directory tree เดียว
+> ที่อ้างอิงจาก working directory ของ process แต่ multiuser pod ใช้ process
+> เดียวร่วมกันทุก tenant — directory นั้นคือ pod root ที่เก็บ
+> `workspace-<id>/` ของทุกคน การ push จากตรงนั้นจะส่งไฟล์ของทุก tenant เข้า
+> workspace ของ tenant คนเดียว ส่วน pull จะเขียนทับของทุกคน ระบบจึงปฏิเสธ
+> ไปเลย แทนที่จะพยายามเดาใจ
 
 ## Gateway แบบ pay-per-use (ทางเลือกแทน BYOK)
 
@@ -315,6 +406,8 @@ slash-command equivalent
 | `/cloud get <slug>` | In-session slash | ติดตั้งลง cwd ของ session (abort ถ้า folder ไม่ว่าง/UUID ไม่ตรง) |
 | `/cloud publish` | In-session slash | อัปโหลด cwd ของ session |
 | `/cloud unbind` | In-session slash | ล้าง `agent.uuid` ให้ publish ครั้งต่อไปสร้าง row ใหม่ใน catalog |
+| `/cloud revision` (หรือ `rev`) | In-session slash | revision ของฝั่งเครื่องเทียบกับ cloud + folder นี้ dirty ไหม อ่านอย่างเดียว ไม่ปลุก workspace ที่หลับ |
+| `/cloud push` / `/cloud pull` | In-session slash | sync ไฟล์กับ hosted workspace `--dry-run` · `--delete` · `--force` · `--force-rebind` · `--workspace <slug>` |
 | Settings → **Agent identity** | GUI | แก้ `agent.name` / `description` ของ folder นี้ |
 | `/credit` (web) | Catalog UI | เติม credit + ดู balance + ดูราคา model |
 | `/gateway/keys` (web) | Catalog UI | mint access key `gw_v1_…` |
@@ -329,7 +422,7 @@ slash-command equivalent
   cloud gateway ในฐานะ proxy เก็บเงิน thClaws.cloud ไม่ได้ train หรือ
   serve LLM เอง
 - **ไม่ใช่ที่เก็บ session** ประวัติแชทยังคงอยู่ใน
-  `./.thclaws/sessions/` บนเครื่องที่ run agent ตัวนั้น cloud เก็บ
+  `./.thclaws/state/sessions/` บนเครื่องที่ run agent ตัวนั้น cloud เก็บ
   ไฟล์ agent ไม่ใช่ประวัติบทสนทนา
 - **ไม่จำเป็นต้องใช้** ทุกบทก่อนหน้าบทนี้ทำงานได้โดยไม่ต้องใช้
   network เลย cloud เป็นของเสริม — ติดตั้ง thClaws เขียน `AGENTS.md`

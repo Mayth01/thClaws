@@ -39,7 +39,7 @@ baseline กลางได้
 คือทางลัดสำหรับแก้ไข project instructions โดยไม่ต้องเปิด text editor
 ภายนอก
 
-![Settings menu — Global instructions / Folder instructions / Provider API keys / Appearance / Workspace](../user-manual-img/ch-08/thclaws-settings-menu.png)
+![เมนู Settings — Instructions, Settings & API keys, Connect a channel, Appearance, GUI scale และหมวด Workspace](../user-manual-img/ch-04/settings-menu.png)
 
 - **Global instructions** — แก้ไข `~/.config/thclaws/AGENTS.md` ที่เป็น
   baseline ของทุก session บนเครื่องนี้
@@ -185,3 +185,9 @@ thread ที่เจาะจง แต่ไม่ใช่ knowledge base
 
 สำหรับ context ที่ใหญ่กว่านี้ ให้ใส่ไว้ในไฟล์ปกติแทน แล้วปล่อยให้ agent
 ใช้ `Read` อ่านเอาเมื่อเกี่ยวข้องเท่านั้น
+
+ตัวเลขข้างบนเป็นแนวทาง ไม่ใช่ขีดจำกัด — ไม่มีอะไรถูกตัดทิ้ง มีเกณฑ์จริง
+อยู่ข้อเดียวคือ ไฟล์ `CLAUDE.md` หรือ `AGENTS.md` ไฟล์เดียวที่ขนาด
+**ตั้งแต่ 40 KB ขึ้นไปจะถูกเตือน** ตอนเริ่มโปรแกรม ไฟล์ยังถูกโหลดครบ
+คำเตือนมีไว้เพราะไฟล์ขนาดนั้นเลยจุดที่โมเดลจะอ่านครบทุกบรรทัดอย่างตั้งใจ
+แล้ว ควรแยกไฟล์หรือย้ายเนื้อหาส่วนใหญ่ไปไว้ในไฟล์ที่ agent อ่านตอนต้องใช้

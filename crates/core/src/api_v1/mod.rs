@@ -5,11 +5,14 @@
 //!
 //! - `GET  /v1/models`            list available model ids
 //! - `POST /v1/chat/completions`  single-turn or streaming chat (S3+S4)
+//! - `POST /v1/messages`          the same, in Anthropic Messages shape
 //!
 //! Anything any tool that speaks the OpenAI Chat Completions API can
 //! drive thClaws this way — LiteLLM, openai-python SDK, Cursor's custom
 //! provider, aider, n8n, etc. See `dev-plan/19-thclaws-openai-compat.md`
-//! for the rationale + full scope.
+//! for the rationale + full scope. `/v1/messages` is the same agent
+//! behind the Anthropic Messages wire shape, for the `anthropic` SDKs
+//! and anything pointed at a custom `ANTHROPIC_BASE_URL`.
 
 use axum::extract::{DefaultBodyLimit, FromRequestParts};
 use axum::http::{request::Parts, StatusCode};
@@ -23,7 +26,9 @@ pub mod callback;
 pub mod chat;
 pub mod deploy;
 pub mod errors;
+pub mod guard;
 pub mod info;
+pub mod messages;
 pub mod models;
 pub mod oauth_callback;
 
@@ -33,6 +38,7 @@ pub mod oauth_callback;
 /// Routes:
 /// - `GET  /v1/models`            — OpenAI-compatible model listing.
 /// - `POST /v1/chat/completions`  — OpenAI-compatible chat (sync + SSE + x_callback).
+/// - `POST /v1/messages`          — Anthropic Messages-compatible chat (sync + SSE).
 /// - `POST /agent/run`            — thClaws-native agent endpoint with
 ///   per-request `workspace_dir` for skill / MCP / plugin scoping
 ///   (see `dev-plan/25-thclaws-as-agent.md`).
@@ -51,9 +57,20 @@ pub fn router() -> Router {
         .route("/v1/deploy/manifest", post(deploy::deploy_manifest))
         .layer(DefaultBodyLimit::max(DEPLOY_BODY_LIMIT_BYTES));
 
+    loopback_router()
+        .route("/v1/restart", post(deploy::restart))
+        .merge(deploy_routes)
+}
+
+/// The routes the always-on desktop bridge serves: everything except
+/// `/v1/deploy*` and `/v1/restart`, which replace a pod's `.thclaws/` and
+/// kill the process — orchestrator verbs for a `--serve` pod, not
+/// anything a local MCP server needs from a desktop session.
+fn loopback_router() -> Router {
     Router::new()
         .route("/v1/models", get(models::list_models))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/messages", post(messages::messages))
         .route("/agent/run", post(agent::agent_run))
         // Session artifacts (job-artifacts): frozen, hash-fixed outputs of a
         // run + input placement for external orchestrators. Bearer-gated
@@ -69,12 +86,10 @@ pub fn router() -> Router {
                 .layer(DefaultBodyLimit::max(artifacts::INPUTS_BODY_LIMIT_BYTES)),
         )
         .route("/v1/agent/info", get(info::get_info))
-        .route("/v1/restart", post(deploy::restart))
         // OAuth callback is intentionally public — the provider's
         // redirect won't carry the Bearer token. State-nonce match
         // is the auth, not a header. See oauth_callback.rs.
         .route("/v1/oauth/callback", get(oauth_callback::oauth_callback))
-        .merge(deploy_routes)
 }
 
 /// Bearer-token extractor enforcing [`auth_token`] policy. Returned by
@@ -199,17 +214,73 @@ pub const LOOPBACK_PORT_ENV: &str = "THCLAWS_LOOPBACK_PORT";
 /// keeps the listener loopback-only. Docker / WSL setups where the
 /// out-of-process MCP server runs in a sibling VM need to set this to
 /// `0.0.0.0` so connections via `host.docker.internal` (the host's
-/// non-loopback IP from the container's POV) land. Caveat: opening
-/// 0.0.0.0 with `disable-auth` exposes /v1 to anyone on the LAN —
-/// only safe behind a host firewall.
+/// non-loopback IP from the container's POV) land. The bearer is still
+/// required; only the loopback Host check is dropped.
 pub const LOOPBACK_BIND_ENV: &str = "THCLAWS_LOOPBACK_BIND";
+
+/// Exported to every child process once the bridge is up, beside
+/// `THCLAWS_API_TOKEN`, so an MCP server we spawn finds both.
+pub const LOOPBACK_URL_ENV: &str = "THCLAWS_LOOPBACK_URL";
+
+/// `~/.config/<app>/loopback.json` (`{url, token}`, mode 0600): how a
+/// local client this process did NOT spawn (an HTTP MCP server started by
+/// hand, a script) learns the per-launch token.
+pub const LOOPBACK_FILE: &str = "loopback.json";
+
+/// The bearer the bridge requires: the operator's own `THCLAWS_API_TOKEN`
+/// when one is set, else a fresh random one. `disable-auth` is not honoured
+/// here — this listener is always on, so it is never allowed to be open.
+fn loopback_token(existing: Option<&str>) -> std::io::Result<String> {
+    match existing.map(str::trim) {
+        Some(t) if !t.is_empty() && t != "disable-auth" => Ok(t.to_string()),
+        _ => {
+            let mut bytes = [0u8; 32];
+            getrandom::getrandom(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+            Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        }
+    }
+}
+
+fn write_loopback_file(url: &str, token: &str) {
+    let Some(dir) = crate::profile::config_dir() else {
+        return;
+    };
+    let path = dir.join(LOOPBACK_FILE);
+    let body = serde_json::json!({ "url": url, "token": token }).to_string();
+    let res = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let _ = std::fs::remove_file(&path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        opts.open(&path)?.write_all(body.as_bytes())
+    })();
+    if let Err(e) = res {
+        eprintln!(
+            "\x1b[33m[api_v1 loopback] could not write {}: {e}\x1b[0m",
+            path.display()
+        );
+    }
+}
 
 /// Bind the always-on loopback `/v1/*` listener. Resolves the port
 /// from `$THCLAWS_LOOPBACK_PORT` or falls back to
-/// [`LOOPBACK_DEFAULT_PORT`]. Auth is forced to `disable-auth` because
-/// the listener is loopback-only — the safety boundary is the bind
-/// address, not a bearer token an out-of-process MCP server would need
-/// to discover from us anyway.
+/// [`LOOPBACK_DEFAULT_PORT`].
+///
+/// Every request needs `Authorization: Bearer <token>`, a per-launch
+/// random token (or the operator's `THCLAWS_API_TOKEN`). The token is put
+/// in this process's environment before any child is spawned, so MCP
+/// servers, agents and tools we start inherit it with
+/// [`LOOPBACK_URL_ENV`]; anything else reads [`LOOPBACK_FILE`]. A
+/// loopback Host is required and a foreign browser Origin refused, which
+/// closes DNS rebinding and cross-site requests.
+///
+/// Not started when org policy says `allow_serve: false`.
 ///
 /// Run once at startup. Logs the bound URL to stderr; returns it so the
 /// caller can stash it for in-process clients. Idempotent — a second
@@ -224,6 +295,12 @@ pub async fn spawn_loopback() -> std::io::Result<String> {
     if let Some(url) = LOOPBACK_URL.get() {
         return Ok(url.clone());
     }
+    if !crate::policy::serve_allowed() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "disabled by org policy (policies.runtime.allow_serve = false)",
+        ));
+    }
 
     let port: u16 = std::env::var(LOOPBACK_PORT_ENV)
         .ok()
@@ -233,27 +310,30 @@ pub async fn spawn_loopback() -> std::io::Result<String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let public_bind = !bind_host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(bind_host.eq_ignore_ascii_case("localhost"));
 
-    // Force disable-auth so out-of-process clients on the same host
-    // (HTTP-transport MCP servers, host scripts) don't need to learn a
-    // per-process bearer token to reach our /v1 surface. Safety is
-    // anchored to the loopback bind, not the token.
-    if std::env::var("THCLAWS_API_TOKEN")
-        .map(|v| v != "disable-auth")
-        .unwrap_or(true)
-    {
-        std::env::set_var("THCLAWS_API_TOKEN", "disable-auth");
-    }
+    let token = loopback_token(std::env::var("THCLAWS_API_TOKEN").ok().as_deref())?;
+    std::env::set_var("THCLAWS_API_TOKEN", &token);
 
     let bind = format!("{bind_host}:{port}");
     let listener = tokio::net::TcpListener::bind(&bind).await?;
+    crate::confine::register_engine_port(port);
     // Advertise via 127.0.0.1 in the URL even when bound to 0.0.0.0 —
     // in-process callers always want loopback, and the env var
     // override is purely for in-from-the-container reach.
     let url = format!("http://127.0.0.1:{port}");
     let _ = LOOPBACK_URL.set(url.clone());
+    std::env::set_var(LOOPBACK_URL_ENV, &url);
+    write_loopback_file(&url, &token);
 
-    let app = axum::Router::new().merge(router());
+    let app = if public_bind {
+        loopback_router()
+    } else {
+        loopback_router().layer(axum::middleware::from_fn(guard::v1_loopback_guard))
+    };
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             eprintln!("\x1b[33m[api_v1 loopback] serve error: {e}\x1b[0m");
@@ -261,9 +341,22 @@ pub async fn spawn_loopback() -> std::io::Result<String> {
     });
 
     eprintln!(
-        "\x1b[36m[api_v1 loopback] /v1/* available at {url} for out-of-process MCP servers\x1b[0m"
+        "\x1b[36m[api_v1 loopback] /v1/* available at {url} (bearer required: $THCLAWS_API_TOKEN in child processes, {LOOPBACK_FILE} in the config dir)\x1b[0m"
     );
     Ok(url)
+}
+
+/// The token policy, flattened for surfaces that do their own header
+/// parsing: `None` = API disabled, `Some(None)` = bypass,
+/// `Some(Some(t))` = require `t`. Keeps [`AuthMode`] private while
+/// letting `/v1/messages` accept `x-api-key` without duplicating the
+/// env-var rules.
+fn auth_token_for_messages() -> Option<Option<String>> {
+    match auth_token() {
+        AuthMode::Disabled => None,
+        AuthMode::Bypass => Some(None),
+        AuthMode::Token(t) => Some(Some(t)),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -276,6 +369,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+/// `THCLAWS_API_TOKEN` is process-wide, so the tests that set it must
+/// not run at the same time as the tests that read it. Held across each
+/// such test in this module and in `info`.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -290,10 +389,19 @@ mod tests {
     }
 
     #[test]
+    fn loopback_token_never_bypasses() {
+        assert_eq!(loopback_token(Some("op-secret")).unwrap(), "op-secret");
+        for open in [None, Some(""), Some("  "), Some("disable-auth")] {
+            let t = loopback_token(open).unwrap();
+            assert_eq!(t.len(), 64, "{open:?}");
+            assert_ne!(t, "disable-auth");
+        }
+        assert_ne!(loopback_token(None).unwrap(), loopback_token(None).unwrap());
+    }
+
+    #[test]
     fn auth_token_distinguishes_three_modes() {
-        // Order matters — env is process-wide and these tests can't run
-        // in parallel without locks. Reading + restoring around each
-        // assertion keeps the suite passable when run as a unit.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prior = std::env::var("THCLAWS_API_TOKEN").ok();
 
         std::env::remove_var("THCLAWS_API_TOKEN");

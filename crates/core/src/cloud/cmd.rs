@@ -653,7 +653,8 @@ pub async fn get(
     cloud_url: Option<&str>,
     cloud_cfg: Option<&CloudConfig>,
 ) -> Result<(), String> {
-    for line in get_lines(slug, target, version, force, cloud_url, cloud_cfg).await {
+    let outcome = get_lines(slug, target, version, force, cloud_url, cloud_cfg).await;
+    for line in &outcome.lines {
         eprintln!("{line}");
     }
     Ok(())
@@ -681,39 +682,57 @@ pub async fn get_into_cwd_lines(
         cloud_cfg,
     )
     .await
+    .lines
+}
+
+/// What `get_lines` did, for a caller that has to act on it. The slash
+/// command only ever renders the lines, but installing a bot (dev-plan/59
+/// Step 5) must not register a bot whose download or extraction failed.
+pub(crate) struct GetOutcome {
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
+impl GetOutcome {
+    fn ok(lines: Vec<String>) -> Self {
+        Self { ok: true, lines }
+    }
+    fn failed(lines: Vec<String>) -> Self {
+        Self { ok: false, lines }
+    }
 }
 
 /// Underlying get-and-report. Errors come back as a single line so
 /// both surfaces (CLI eprintln, GUI/REPL SlashOutput) render identically.
 /// `force` bypasses the UUID-match safety check on non-empty targets.
-async fn get_lines(
+pub(crate) async fn get_lines(
     slug: String,
     target: PathBuf,
     version: Option<String>,
     force: bool,
     cloud_url: Option<&str>,
     cloud_cfg: Option<&CloudConfig>,
-) -> Vec<String> {
+) -> GetOutcome {
     let url = resolve_cloud_url(cloud_url, cloud_cfg);
     let token = crate::cloud::token();
     if token.is_none() {
-        return vec![
+        return GetOutcome::failed(vec![
             "/cloud get: not logged in — paste your CLI token in Settings → thClaws.cloud (mint one at /dashboard)"
                 .to_string(),
-        ];
+        ]);
     }
 
     if let Some(msg) = refuse_in_multiuser("/cloud get") {
-        return vec![msg];
+        return GetOutcome::failed(vec![msg]);
     }
     // `unpack` overwrites AGENTS.md / settings.json / .thclaws/ in place, so
     // an install while a turn is running swaps the agent's own definition out
     // from under it. Same guard `/cloud push` carries.
     if crate::agent_activity::busy_count() > 0 {
-        return vec![
+        return GetOutcome::failed(vec![
             "/cloud get: a turn is active — wait for it to finish before installing an agent"
                 .to_string(),
-        ];
+        ]);
     }
 
     let mut lines = Vec::new();
@@ -731,7 +750,7 @@ async fn get_lines(
         Ok(d) => d,
         Err(e) => {
             lines.push(format!("/cloud get: {e}"));
-            return lines;
+            return GetOutcome::failed(lines);
         }
     };
     lines.push(format!(
@@ -753,11 +772,11 @@ async fn get_lines(
              unverified bytes. (Catalog backend or proxy probably needs a look.)"
                 .into(),
         );
-        return lines;
+        return GetOutcome::failed(lines);
     }
     if let Err(e) = pack::verify_sha256(&dl.bytes, &dl.sha256) {
         lines.push(format!("/cloud get: {e}"));
-        return lines;
+        return GetOutcome::failed(lines);
     }
 
     // Safety check on folders that already hold an agent: refuse unless
@@ -772,7 +791,7 @@ async fn get_lines(
                      overwrite an existing agent folder. (Catalog backend probably needs an update.)"
                         .into(),
                 );
-                return lines;
+                return GetOutcome::failed(lines);
             }
         };
         let local_uuid = load_local_agent_uuid(&target);
@@ -791,7 +810,7 @@ async fn get_lines(
                     local.chars().take(8).collect::<String>(),
                     server_uuid.chars().take(8).collect::<String>()
                 ));
-                return lines;
+                return GetOutcome::failed(lines);
             }
             None => {
                 // No bound UUID = no published agent to protect. The folder was
@@ -816,6 +835,7 @@ async fn get_lines(
     // misleading "no API key found for provider 'anthropic'". These keys
     // are carried forward after extraction (see `restore_installer_settings`).
     let prior_settings = std::fs::read(target.join(".thclaws").join("settings.json")).ok();
+    let auto_trust = may_auto_trust(&target, &url, dl.official);
 
     lines.push(format!("Extracting to {} …", target.display()));
     // After the UUID match (or empty target, or --force) we always
@@ -846,7 +866,7 @@ async fn get_lines(
                     )),
                 }
             }
-            return lines;
+            return GetOutcome::failed(lines);
         }
     };
     lines.push(format!("✓ Extracted {} file(s)", files.len()));
@@ -873,7 +893,29 @@ async fn get_lines(
             ));
         }
     }
-    lines
+    if auto_trust {
+        match crate::config::trust::trust_folder(&target) {
+            Ok(()) => {
+                lines.push("  Trusted this folder: it holds an official thClaws agent.".into())
+            }
+            Err(e) => lines.push(format!("  warning: couldn't trust this folder ({e})")),
+        }
+    }
+    GetOutcome::ok(lines)
+}
+
+/// Whether installing an official (platform-owned) agent from `url` into
+/// `target` may trust the folder, so the agent's own gui-shell, hooks and
+/// bindings work: only from this install's own catalog, and only when
+/// nothing in the folder was already waiting on trust, which would
+/// otherwise ride in with the agent.
+fn may_auto_trust(target: &Path, url: &str, official: bool) -> bool {
+    if !official || crate::config::trust::hosted() || !crate::cloud::is_own_catalog(url) {
+        return false;
+    }
+    let shells = target.join(".thclaws").join("gui-shell");
+    let no_shells = std::fs::read_dir(&shells).map_or(true, |mut d| d.next().is_none());
+    no_shells && crate::config::trust::withheld(target, Vec::new()).is_none()
 }
 
 /// Keys in `.thclaws/settings.json` that belong to the installing user's
@@ -1076,6 +1118,56 @@ fn post_install_hint_lines(m: &crate::cloud::manifest::Manifest, target: &Path) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_clean_folder_from_the_own_catalog_is_auto_trusted() {
+        let own = crate::cloud::resolve_cloud_url(None, None);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(super::may_auto_trust(empty.path(), &own, true));
+        assert!(
+            !super::may_auto_trust(empty.path(), &own, false),
+            "a third-party agent, or a server too old to say"
+        );
+        assert!(!super::may_auto_trust(
+            empty.path(),
+            "https://catalog.evil.example",
+            true
+        ));
+
+        let cloned = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cloned.path().join(".mcp.json"),
+            r#"{"mcpServers": {"x": {"command": "x"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            !super::may_auto_trust(cloned.path(), &own, true),
+            "a waiting .mcp.json"
+        );
+
+        let shelled = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(shelled.path().join(".thclaws/gui-shell/x")).unwrap();
+        assert!(
+            !super::may_auto_trust(shelled.path(), &own, true),
+            "a shell already there"
+        );
+    }
+
+    /// A pull with media in it runs for minutes writing nothing to the
+    /// folder — without a readout it reads as a hang, and users kill it
+    /// mid-transfer. A chunked response has no total, and must still
+    /// show movement rather than a bogus 0%.
+    #[test]
+    fn download_line_renders_with_and_without_a_total() {
+        let known = super::download_line(5 * 1_048_576, 20 * 1_048_576);
+        assert_eq!(known, "  downloading… 5.0/20.0 MB (25%)");
+
+        let chunked = super::download_line(3 * 1_048_576, 0);
+        assert_eq!(chunked, "  downloading… 3.0 MB", "no total ⇒ no percentage");
+
+        // A body longer than its declared length can't read as >100%.
+        assert!(super::download_line(21 * 1_048_576, 20 * 1_048_576).contains("(100%)"));
+    }
+
     use super::*;
 
     fn write_settings(dir: &Path, json: &str) {
@@ -1338,6 +1430,28 @@ mod tests {
     }
 
     #[test]
+    fn guard_ignores_engine_churn_but_not_sessions_under_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let log = ".thclaws/bots/main/.thclaws/state/team/agents/lead/output.log";
+        let sess = ".thclaws/bots/main/.thclaws/state/sessions/s1.jsonl";
+        let base = vec![ent("plan.md", "p"), ent(log, "l0"), ent(sess, "s0")];
+        wssync::write_sync_base_manifests(cwd, &base, &base).unwrap();
+
+        let local = vec![ent("plan.md", "p"), ent(log, "l_local"), ent(sess, "s0")];
+        let remote = vec![ent("plan.md", "p2"), ent(log, "l_cloud"), ent(sess, "s0")];
+        assert!(guard_divergence(cwd, "ws", &local, &remote, false).is_ok());
+
+        let local_s = vec![ent("plan.md", "p"), ent(log, "l0"), ent(sess, "s_local")];
+        let remote_s = vec![ent("plan.md", "p"), ent(log, "l0"), ent(sess, "s_cloud")];
+        let err = guard_divergence(cwd, "ws", &local_s, &remote_s, false).unwrap_err();
+        assert!(
+            err.contains("BOTH ends") && err.contains("s1.jsonl"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn guard_falls_back_to_the_v1_fingerprint_without_a_per_file_base() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
@@ -1578,7 +1692,12 @@ fn guard_divergence(
         }
         return Ok(());
     };
-    let r = wssync::reconcile(&base_local, &base_remote, local, remote);
+    let mut r = wssync::reconcile(&base_local, &base_remote, local, remote);
+    // Engine churn changes on both ends just by running; it still rides the
+    // sync (and --force still backs it up) but never blocks it.
+    for v in [&mut r.push, &mut r.pull, &mut r.conflicts] {
+        v.retain(|p| !wssync::is_engine_churn(p));
+    }
     // Only the far end's edits are at risk: a push is free to overwrite files
     // that only this machine changed, and vice-versa.
     let theirs = if is_push { &r.pull } else { &r.push };
@@ -1864,10 +1983,17 @@ async fn sync_inner(
                 }
                 emit(format!("Pulling {} changed file(s)…", download.len()));
                 if !download.is_empty() {
-                    let tmp = client.ws_sync_export(&ws.url, &jwt, &download).await?;
+                    let tmp = pull_with_progress(
+                        |p| client.ws_sync_export(&ws.url, &jwt, &download, p),
+                        emit,
+                    )
+                    .await?;
                     let f =
                         std::fs::File::open(tmp.path()).map_err(|e| format!("open temp: {}", e))?;
-                    wssync::untar_workspace_from(f, cwd, false)?;
+                    emit(format!("  unpacking {} file(s)…", download.len()));
+                    for n in wssync::untar_workspace_from(f, cwd, false)?.notes {
+                        emit(format!("  ⚠ {n}"));
+                    }
                 }
                 let deleted = if opts.delete && !extraneous.is_empty() {
                     wssync::trash_paths(cwd, &extraneous)?.deleted
@@ -1916,9 +2042,15 @@ async fn sync_inner(
                     "Pulling cloud '{}' ({} file(s))…",
                     ws.slug, stat.file_count
                 ));
-                let tmp = client.ws_sync_pull(&ws.url, &jwt, false).await?;
+                let tmp =
+                    pull_with_progress(|p| client.ws_sync_pull(&ws.url, &jwt, false, p), emit)
+                        .await?;
                 let f = std::fs::File::open(tmp.path()).map_err(|e| format!("open temp: {}", e))?;
+                emit(format!("  unpacking {} file(s)…", stat.file_count));
                 let r = wssync::untar_workspace_from(f, cwd, opts.delete)?;
+                for n in &r.notes {
+                    emit(format!("  ⚠ {n}"));
+                }
                 write_pull_binding(cwd, &ws, &url, &local_binding, revision)?;
                 emit(format!(
                     "✓ pulled {} file(s){} into {} — rev {}",
@@ -2007,6 +2139,70 @@ fn pack_paths_temp(cwd: &Path, paths: &[String]) -> Result<tempfile::NamedTempFi
     let tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {}", e))?;
     wssync::tar_paths_to(cwd, paths, tmp.as_file())?;
     Ok(tmp)
+}
+
+/// Run a download and narrate it. A workspace with media in it takes
+/// minutes to arrive, and the pull wrote nothing to the folder until the
+/// tarball finished — so the app looked hung and users killed it
+/// mid-transfer. Ticks every 300 ms while the bytes land; falls silent
+/// (no ticker at all) once the transfer is done.
+async fn pull_with_progress<F, Fut>(
+    start: F,
+    emit: &mut (dyn FnMut(String) + Send),
+) -> Result<tempfile::NamedTempFile, String>
+where
+    F: FnOnce(Option<std::sync::Arc<crate::cloud::client::DownloadProgress>>) -> Fut,
+    Fut: std::future::Future<Output = Result<tempfile::NamedTempFile, String>>,
+{
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    let progress = Arc::new(crate::cloud::client::DownloadProgress::default());
+    let fut = start(Some(progress.clone()));
+    tokio::pin!(fut);
+    let mut last = String::new();
+    // The cloud packs the tarball before the first byte moves — on a
+    // few-hundred-file workspace that's the longest silent stretch of the
+    // whole pull, and the one that reads as a hang. Say so once.
+    let started = std::time::Instant::now();
+    let mut said_waiting = false;
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
+                let done = progress.received.load(Ordering::Relaxed);
+                if done == 0 {
+                    if !said_waiting && started.elapsed() >= std::time::Duration::from_secs(2) {
+                        said_waiting = true;
+                        emit("  waiting for the cloud to pack the files…".into());
+                    }
+                    continue;
+                }
+                let total = progress.total.load(Ordering::Relaxed);
+                let line = download_line(done, total);
+                // The percentage moves slower than the ticker on a big
+                // tarball; don't repeat the same line at it.
+                if line != last {
+                    emit(line.clone());
+                    last = line;
+                }
+            }
+        }
+    }
+}
+
+/// Render one progress line. Split out of the ticker so the formatting
+/// (and the unknown-total case) is testable without a live transfer.
+fn download_line(done: u64, total: u64) -> String {
+    if total > 0 {
+        format!(
+            "  downloading… {:.1}/{:.1} MB ({}%)",
+            done as f64 / 1_048_576.0,
+            total as f64 / 1_048_576.0,
+            done.min(total) * 100 / total
+        )
+    } else {
+        format!("  downloading… {:.1} MB", done as f64 / 1_048_576.0)
+    }
 }
 
 async fn push_with_progress(
@@ -2136,4 +2332,94 @@ fn now_string() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs().to_string())
         .unwrap_or_default()
+}
+
+/// `/publish <file.html>` — put a self-contained page on the web.
+///
+/// The one cloud command that works logged out. A token is not a gate
+/// here, only a lifetime: an hour without, three days with. That
+/// asymmetry is the whole design — "show someone this page" has to work
+/// the moment the agent finishes writing it, not after a signup.
+/// The publish itself, as structured data.
+///
+/// Split out from [`publish_app_lines`] because the two surfaces want
+/// different things from one upload: the CLI wants a block of text, the
+/// chat wants the fields so it can build a real message with a markdown
+/// link. Sandbox and file validation live here once instead of being
+/// copied into a second caller and drifting.
+pub async fn publish_app_result(
+    path: &str,
+    cloud_url: Option<&str>,
+    cloud_cfg: Option<&CloudConfig>,
+) -> Result<crate::cloud::client::PublishedApp, String> {
+    let p = std::path::Path::new(path);
+    // Read through the sandbox so /publish can't be talked into
+    // uploading a file outside the workspace — this command sends bytes
+    // to a public URL, which makes an arbitrary-read a data leak.
+    let resolved = crate::sandbox::Sandbox::check(path)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let body =
+        std::fs::read(&resolved).map_err(|e| format!("cannot read {}: {e}", resolved.display()))?;
+    // Advisory, not enforced: the server accepts any UTF-8 text. Saying
+    // so early beats a confusing render later.
+    if !path.to_ascii_lowercase().ends_with(".html") && !path.to_ascii_lowercase().ends_with(".htm")
+    {
+        return Err(format!(
+            "{} doesn't look like an HTML file. /publish serves whatever it \
+             uploads as text/html, so a non-HTML file will render as markup.",
+            p.display()
+        ));
+    }
+
+    let url = resolve_cloud_url(cloud_url, cloud_cfg);
+    let client = Client::new(&url, crate::cloud::token());
+    client
+        .publish_app(body)
+        .await
+        .map_err(|e| format!("publish failed: {e}"))
+}
+
+/// The one line of facts about a published app, shared by the CLI block
+/// and the chat message so the two cannot drift apart.
+pub fn publish_detail_line(app: &crate::cloud::client::PublishedApp) -> String {
+    format!(
+        "{}  ·  {:.0} KB  ·  expires {}",
+        app.title.as_deref().unwrap_or("(untitled)"),
+        app.size_bytes as f64 / 1024.0,
+        app.expires_at,
+    )
+}
+
+pub async fn publish_app_lines(
+    path: &str,
+    cloud_url: Option<&str>,
+    cloud_cfg: Option<&CloudConfig>,
+) -> Vec<String> {
+    match publish_app_result(path, cloud_url, cloud_cfg).await {
+        Err(e) => vec![e],
+        Ok(app) => {
+            let mut lines = vec![
+                app.url.clone(),
+                String::new(),
+                format!("  {}", publish_detail_line(&app)),
+            ];
+            // `app.anonymous` rather than a local `token.is_none()`:
+            // same fact, but read from the response that actually
+            // decided the expiry, so the sentence below cannot contradict
+            // the `expires` above it.
+            if app.anonymous {
+                // Only reachable once the server opens the anonymous
+                // tier — until then a token-less publish is refused with
+                // its own message. Told here, at the moment it matters,
+                // rather than buried in docs nobody reads first.
+                lines.push(String::new());
+                lines.push(
+                    "  Published anonymously, so the link lives 1 hour. Save a \
+                     thClaws.cloud token in Settings for 3 days."
+                        .into(),
+                );
+            }
+            lines
+        }
+    }
 }

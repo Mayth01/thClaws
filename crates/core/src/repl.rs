@@ -327,10 +327,30 @@ pub enum SlashCommand {
         /// (NaN). Converted to `f32` at dispatch time when applying to
         /// `JobConfig`.
         score_threshold_pct: Option<u32>,
-        /// M6.39.6: cap on KMS pages emitted per research run.
+        /// M6.39.6: cap on KMS pages emitted per research run (legacy).
         max_pages: Option<u32>,
-        budget_tokens: Option<u64>,
+        /// v2 (dev-plan/58): ceiling on notes incl. the MOC.
+        max_notes: Option<u32>,
+        /// v2: novelty stop threshold as integer percent.
+        novelty_pct: Option<u32>,
+        append: bool,
+        dry_run: bool,
+        legacy: bool,
         budget_time_secs: Option<u64>,
+        /// v2: model for the per-source digest calls.
+        digest_model: Option<String>,
+        /// v2: `--lang th|en|…` for note bodies, claims and titles.
+        language: Option<String>,
+    },
+    /// `/research refresh [<kms>] <slug>…` or `--all [--older-than N]`:
+    /// re-research existing notes and merge what is new into them.
+    ResearchRefresh {
+        kms: Option<String>,
+        slugs: Vec<String>,
+        all: bool,
+        older_than_days: Option<u32>,
+        digest_model: Option<String>,
+        language: Option<String>,
     },
     /// `/research list` — show all running + recently completed jobs.
     ResearchList,
@@ -412,6 +432,10 @@ pub enum SlashCommand {
     /// is missing or whose manifest fails to parse. M6.16.1 BUG L2.
     PluginGc,
     Tasks,
+    /// `/todo` shows `.thclaws/state/todos.md`; `/todo clear` deletes it.
+    Todo {
+        clear: bool,
+    },
     Context,
     /// M6.39.4: print the active system prompt as the LLM currently
     /// sees it. Output mode selectable for compactness:
@@ -422,6 +446,12 @@ pub enum SlashCommand {
         mode: SystemPromptViewMode,
     },
     Version,
+    /// `/logs [<lines>] [panic]` — tail the engine's own log files.
+    /// `panic` reads `panic.log` instead, and is never truncated.
+    Logs {
+        panic: bool,
+        lines: usize,
+    },
     Cwd,
     Thinking(String),
     Compact,
@@ -461,9 +491,17 @@ pub enum SlashCommand {
     Sso {
         sub: SsoSubcommand,
     },
+    /// `/policy` / `/policy status` — active org policy + audit sinks
+    PolicyStatus,
     SkillInstall {
         git_url: String,
         name: Option<String>,
+        project: bool,
+    },
+    /// `/skill update [--user] <name>` — replace an installed skill with the
+    /// marketplace's current copy.
+    SkillUpdate {
+        name: String,
         project: bool,
     },
     SkillShow(String),
@@ -610,6 +648,12 @@ pub enum SlashCommand {
         name: String,
         force: bool,
     },
+    /// `/kms rename OLD NEW` — rename the KMS directory; the attachment
+    /// follows if it was attached.
+    KmsRename {
+        old: String,
+        new: String,
+    },
     /// Auto-link a KMS by inserting `[[<slug>]]` wikilinks at the first
     /// literal mention of every page's title / aliases / slug inside
     /// other pages' bodies. Dry-run by default; `--apply` writes the
@@ -638,6 +682,28 @@ pub enum SlashCommand {
     /// M6.25 BUG #3: lint a KMS for orphans / broken links / index drift /
     /// missing frontmatter. Pure-read; no mutation.
     KmsLint(String),
+    /// `/kms entry [NAME] [--set SLUG | --clear]` — show or set the
+    /// page the KMS browser opens on.
+    KmsEntry {
+        name: Option<String>,
+        set: Option<String>,
+        clear: bool,
+    },
+    /// `/kms verify [NAME] [--llm] [--stale-days N] [--page SLUG]` —
+    /// evidence check: do citations resolve, do archived sources still
+    /// carry the quotes their claims were built on, and (with `--llm`)
+    /// does each sentence follow from the claims it cites.
+    KmsVerify {
+        name: Option<String>,
+        llm: bool,
+        stale_days: Option<i64>,
+        page: Option<String>,
+        /// Repair wikilinks a linker wrote inside a URL.
+        fix: bool,
+        /// `--ground`: look in the archived source for what supports each
+        /// flagged sentence, and record it. Implies `--llm`.
+        ground: bool,
+    },
     /// dev-plan/36 Tier 3.B: drop `<kms_root>/.index/` and rebuild
     /// from `pages/` on disk. Used after a `merge_into` /
     /// `auto_link` (which mutate many pages without firing per-page
@@ -647,6 +713,14 @@ pub enum SlashCommand {
     /// self-healing case. No-op when the `kms_search_index` Cargo
     /// feature is off (the slash command prints a clear message).
     KmsReindex(String),
+    /// `/kms trash <name>` — what dev-plan/64 P3.1 has kept.
+    KmsTrash(String),
+    /// `/kms restore <name> [page]` — a page's newest kept version, or,
+    /// with no page, a dropped KMS.
+    KmsRestore {
+        name: String,
+        page: Option<String>,
+    },
     /// dev-plan/36 follow-up: operator-facing one-shot search
     /// without a model round-trip. `name` accepts `*` to fan out
     /// across every visible KMS (project + user scope per
@@ -845,6 +919,12 @@ pub enum SlashCommand {
     /// `/cloud list` → browse the catalog; `/cloud status` → show
     /// resolved URL + whether a token is stored.
     Cloud(CloudSlash),
+    /// Publish a self-contained HTML file to `<id>.thclaws.app`.
+    /// Works with or without a cloud token — the token only buys a
+    /// longer life for the link.
+    PublishApp {
+        path: String,
+    },
     Unknown(String),
 }
 
@@ -854,6 +934,8 @@ pub enum CloudSlash {
     List { mine: bool },
     /// `/cloud status` — show resolved URL + whether a token is stored.
     Status,
+    /// `/cloud doctor` — live check of sign-in: token storage, reach, account.
+    Doctor,
     /// `/cloud get <slug>` — install/update the given agent into cwd.
     /// Empty cwd → fresh extract. Non-empty cwd + matching agent UUID
     /// → safe overwrite. Non-empty cwd + mismatching/missing UUID →
@@ -1226,6 +1308,7 @@ fn parse_research_subcommand(args: &str) -> SlashCommand {
                 }
             }
         }
+        "refresh" | "update" => parse_research_refresh(rest),
         "cancel" | "stop" | "kill" => {
             if rest.trim().is_empty() {
                 SlashCommand::Unknown("usage: /research cancel <id>".into())
@@ -1248,42 +1331,176 @@ fn parse_research_subcommand(args: &str) -> SlashCommand {
     }
 }
 
+/// `/research refresh [<kms>] <slug>… | --all [--older-than N] [--worker-model ID] [--lang X]`.
+/// With one positional and no `--all` it is a slug in the attached KMS.
+fn parse_research_refresh(args: &str) -> SlashCommand {
+    let mut positional: Vec<String> = Vec::new();
+    let mut all = false;
+    let mut older_than_days: Option<u32> = None;
+    let mut digest_model: Option<String> = None;
+    let mut language: Option<String> = None;
+    let owned = kms_tokens(args);
+    let mut it = owned.iter().map(String::as_str).peekable();
+    while let Some(t) = it.next() {
+        match t {
+            "--all" => all = true,
+            "--older-than" => {
+                let v = it.next().unwrap_or("");
+                match v.trim_end_matches('d').parse::<u32>() {
+                    Ok(n) => older_than_days = Some(n),
+                    Err(_) => {
+                        return SlashCommand::Unknown(
+                            "usage: /research refresh --all [--older-than <days>]".into(),
+                        )
+                    }
+                }
+            }
+            "--digest-model" | "--worker-model" => digest_model = it.next().map(str::to_string),
+            "--lang" | "--language" => language = it.next().map(str::to_string),
+            other if other.starts_with("--") => {
+                return SlashCommand::Unknown(format!("unknown /research refresh flag: {other}"))
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+    let (kms, slugs) = if all {
+        (positional.first().cloned(), Vec::new())
+    } else {
+        match positional.len() {
+            0 => {
+                return SlashCommand::Unknown(
+                    "usage: /research refresh [<kms>] <slug>… | /research refresh [<kms>] --all [--older-than 30]"
+                        .into(),
+                )
+            }
+            1 => (None, positional),
+            _ => (Some(positional[0].clone()), positional[1..].to_vec()),
+        }
+    };
+    SlashCommand::ResearchRefresh {
+        kms,
+        slugs,
+        all,
+        older_than_days,
+        digest_model,
+        language,
+    }
+}
+
 /// Parse `/research [flags...] <query>` into a ResearchStart command.
 /// Flags eaten greedily from the head of the arg list; the remainder is
 /// the query. Unknown `--flag` tokens fall through into the query (so
-/// `/research --opinion of the user` still researches that string).
+/// `/research --opinion of the user` still researches that string) —
+/// but a KNOWN flag carrying a bad value is an error, not more query
+/// text. Pre-fix both took the fall-through path, so
+/// `/research --max-notes 30 <q>` silently researched the literal
+/// string "--max-notes 30 <q>" instead of erroring.
+/// A known flag whose value didn't parse or was out of range. Distinct
+/// from an *unknown* flag, which deliberately falls through into the
+/// query text — see `parse_research_start`.
+fn bad_flag_value(flag: &str, got: &str) -> SlashCommand {
+    SlashCommand::Unknown(format!(
+        "/research {flag}: invalid value '{got}'. \
+         Ranges: --max-notes / --max-pages 1-{max}, --novelty 0.0-1.0 \
+         (or 0-100), --min-iter / --max-iter a whole number, \
+         --budget-time a duration like 20m.",
+        max = crate::research::plan::HARD_MAX_NOTES,
+    ))
+}
+
 fn parse_research_start(args: &str) -> SlashCommand {
-    let mut tokens = args.split_whitespace().collect::<Vec<&str>>();
+    // `--kms "Age of Abundance"` and `--kms Age of Abundance` both name the
+    // KMS; splitting on whitespace researched into one called `Age`.
+    let owned = kms_tokens(args);
+    let mut tokens = owned.iter().map(String::as_str).collect::<Vec<&str>>();
     let mut kms_target: Option<String> = None;
     let mut min_iter: Option<u32> = None;
     let mut max_iter: Option<u32> = None;
     let mut score_threshold_pct: Option<u32> = None;
     let mut max_pages: Option<u32> = None;
-    let mut budget_tokens: Option<u64> = None;
     let mut budget_time_secs: Option<u64> = None;
+    let mut max_notes: Option<u32> = None;
+    let mut novelty_pct: Option<u32> = None;
+    let mut append = false;
+    let mut dry_run = false;
+    let mut legacy = false;
+    let mut digest_model: Option<String> = None;
+    let mut language: Option<String> = None;
 
     while let Some(t) = tokens.first().copied() {
+        if (t == "--lang" || t == "--language") && tokens.len() >= 2 {
+            language = Some(tokens[1].to_string());
+            tokens.drain(0..2);
+            continue;
+        }
+        if (t == "--digest-model" || t == "--worker-model") && tokens.len() >= 2 {
+            digest_model = Some(tokens[1].to_string());
+            tokens.drain(0..2);
+            continue;
+        }
         match t {
+            "--append" => {
+                append = true;
+                tokens.remove(0);
+            }
+            "--dry-run" => {
+                dry_run = true;
+                tokens.remove(0);
+            }
+            "--legacy" => {
+                legacy = true;
+                tokens.remove(0);
+            }
+            "--max-notes" if tokens.len() >= 2 => {
+                // Range is the pipeline's own ceiling, not a smaller
+                // number: `ResearchConfig` already clamps to
+                // HARD_MAX_NOTES, and a stricter gate here made the
+                // documented default (30) unreachable from the slash.
+                match tokens[1].parse::<u32>() {
+                    Ok(v) if (1..=crate::research::plan::HARD_MAX_NOTES).contains(&v) => {
+                        max_notes = Some(v);
+                        tokens.drain(0..2);
+                    }
+                    _ => return bad_flag_value("--max-notes", tokens[1]),
+                }
+            }
+            "--novelty" if tokens.len() >= 2 => {
+                let raw = tokens[1];
+                let pct = raw.parse::<f32>().ok().and_then(|f| {
+                    if (0.0..=1.0).contains(&f) {
+                        Some((f * 100.0).round() as u32)
+                    } else if (0.0..=100.0).contains(&f) {
+                        Some(f.round() as u32)
+                    } else {
+                        None
+                    }
+                });
+                match pct {
+                    Some(p) => {
+                        novelty_pct = Some(p);
+                        tokens.drain(0..2);
+                    }
+                    None => return bad_flag_value("--novelty", raw),
+                }
+            }
             "--kms" if tokens.len() >= 2 => {
                 kms_target = Some(tokens[1].to_string());
                 tokens.drain(0..2);
             }
-            "--min-iter" if tokens.len() >= 2 => {
-                if let Ok(v) = tokens[1].parse::<u32>() {
+            "--min-iter" if tokens.len() >= 2 => match tokens[1].parse::<u32>() {
+                Ok(v) => {
                     min_iter = Some(v);
                     tokens.drain(0..2);
-                } else {
-                    break;
                 }
-            }
-            "--max-iter" if tokens.len() >= 2 => {
-                if let Ok(v) = tokens[1].parse::<u32>() {
+                Err(_) => return bad_flag_value("--min-iter", tokens[1]),
+            },
+            "--max-iter" if tokens.len() >= 2 => match tokens[1].parse::<u32>() {
+                Ok(v) => {
                     max_iter = Some(v);
                     tokens.drain(0..2);
-                } else {
-                    break;
                 }
-            }
+                Err(_) => return bad_flag_value("--max-iter", tokens[1]),
+            },
             "--score-threshold" if tokens.len() >= 2 => {
                 // Accept `0.75` (decimal) or `75` (percent integer).
                 // Stored as Option<u32> percent because the variant
@@ -1300,48 +1517,39 @@ fn parse_research_start(args: &str) -> SlashCommand {
                 } else {
                     None
                 };
-                if let Some(p) = pct {
-                    score_threshold_pct = Some(p);
-                    tokens.drain(0..2);
-                } else {
-                    break;
+                match pct {
+                    Some(p) => {
+                        score_threshold_pct = Some(p);
+                        tokens.drain(0..2);
+                    }
+                    None => return bad_flag_value("--score-threshold", raw),
                 }
             }
             "--max-pages" if tokens.len() >= 2 => {
-                if let Ok(v) = tokens[1].parse::<u32>() {
-                    if v >= 1 && v <= 20 {
+                match tokens[1].parse::<u32>() {
+                    Ok(v) if (1..=crate::research::plan::HARD_MAX_NOTES).contains(&v) => {
                         max_pages = Some(v);
+                        // v2 alias: pages → notes
+                        max_notes.get_or_insert(v);
                         tokens.drain(0..2);
-                    } else {
-                        break;
                     }
-                } else {
-                    break;
+                    _ => return bad_flag_value("--max-pages", tokens[1]),
                 }
             }
-            "--budget-tokens" if tokens.len() >= 2 => {
-                if let Ok(v) = tokens[1].parse::<u64>() {
-                    budget_tokens = Some(v);
-                    tokens.drain(0..2);
-                } else {
-                    break;
-                }
-            }
-            "--budget-time" if tokens.len() >= 2 => {
-                if let Some(secs) = parse_duration_secs(tokens[1]) {
+            "--budget-time" if tokens.len() >= 2 => match parse_duration_secs(tokens[1]) {
+                Some(secs) => {
                     budget_time_secs = Some(secs);
                     tokens.drain(0..2);
-                } else {
-                    break;
                 }
-            }
+                None => return bad_flag_value("--budget-time", tokens[1]),
+            },
             _ => break,
         }
     }
     let query = tokens.join(" ").trim().to_string();
     if query.is_empty() {
         return SlashCommand::Unknown(
-            "usage: /research [--kms <name>] [--min-iter N] [--max-iter K] [--score-threshold 0.X] [--max-pages N] [--budget-time SEC] <query>"
+            "usage: /research [--kms <name>] [--lang th|en] [--min-iter N] [--max-iter K] [--max-notes N] [--novelty 0.X] [--append] [--dry-run] [--budget-time SEC] [--legacy] <query>"
                 .into(),
         );
     }
@@ -1352,8 +1560,14 @@ fn parse_research_start(args: &str) -> SlashCommand {
         max_iter,
         max_pages,
         score_threshold_pct,
-        budget_tokens,
         budget_time_secs,
+        max_notes,
+        novelty_pct,
+        append,
+        dry_run,
+        legacy,
+        digest_model,
+        language,
     }
 }
 
@@ -1692,7 +1906,14 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
         "mcp" => parse_mcp_subcommand(args),
         "tools" | "tool" => SlashCommand::Tools,
         "plugin" | "plugins" => parse_plugin_subcommand(cmd, args),
-        "tasks" | "todo" => SlashCommand::Tasks,
+        "tasks" => SlashCommand::Tasks,
+        "todo" | "todos" => match args.trim() {
+            "" | "list" => SlashCommand::Todo { clear: false },
+            "clear" => SlashCommand::Todo { clear: true },
+            other => SlashCommand::Unknown(format!(
+                "unknown /todo subcommand '{other}' — use /todo or /todo clear"
+            )),
+        },
         "context" => SlashCommand::Context,
         "system" => {
             let trimmed = args.trim();
@@ -1715,6 +1936,25 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
             SlashCommand::System { mode }
         }
         "version" | "v" => SlashCommand::Version,
+        "logs" | "log" => {
+            let mut panic = false;
+            // Enough to cover a research round without burying the answer.
+            let mut lines = 120usize;
+            for tok in args.split_whitespace() {
+                match tok {
+                    "panic" | "panics" => panic = true,
+                    n => match n.parse::<usize>() {
+                        Ok(n) => lines = n.clamp(1, 2000),
+                        Err(_) => {
+                            return Some(SlashCommand::Unknown(format!(
+                                "unknown argument '{n}' — usage: /logs [<lines>] [panic]"
+                            )))
+                        }
+                    },
+                }
+            }
+            SlashCommand::Logs { panic, lines }
+        }
         "cwd" | "pwd" => SlashCommand::Cwd,
         "thinking" => SlashCommand::Thinking(args.to_string()),
         "compact" => SlashCommand::Compact,
@@ -1733,6 +1973,12 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
                 let a = args.trim();
                 a == "--fix" || a == "fix"
             },
+        },
+        "policy" => match args.trim() {
+            "" | "status" => SlashCommand::PolicyStatus,
+            other => SlashCommand::Unknown(format!(
+                "unknown /policy subcommand: '{other}' (try /policy status)"
+            )),
         },
         "sso" => match args.trim() {
             "" | "status" => SlashCommand::Sso {
@@ -1753,6 +1999,7 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
             // Supported subcommands:
             //   /skill show <name>                                  — installed-skill detail
             //   /skill install [--user] <url-or-zip-or-name> [name] — install (URL or marketplace name)
+            //   /skill update [--user] <name>                       — replace with the marketplace's copy
             //   /skill marketplace [--refresh]                      — list marketplace
             //   /skill search <query>                               — search marketplace
             //   /skill info <name>                                  — marketplace detail
@@ -1784,6 +2031,19 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
                 } else {
                     SlashCommand::SkillInfo(after_info.to_string())
                 }
+            } else if let Some(after_update) = rest.strip_prefix("update").map(str::trim_start) {
+                let mut parts: Vec<&str> = after_update.split_whitespace().collect();
+                let project = parts.first().copied() != Some("--user");
+                if matches!(parts.first().copied(), Some("--user" | "--project")) {
+                    parts.remove(0);
+                }
+                match parts.as_slice() {
+                    [name] => SlashCommand::SkillUpdate {
+                        name: name.to_string(),
+                        project,
+                    },
+                    _ => SlashCommand::Unknown("usage: /skill update [--user] <name>".into()),
+                }
             } else if let Some(after_install) = rest.strip_prefix("install").map(str::trim_start) {
                 let mut project = true;
                 let mut parts: Vec<&str> = after_install.split_whitespace().collect();
@@ -1812,7 +2072,7 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
                 }
             } else {
                 SlashCommand::Unknown(format!(
-                    "unknown skill subcommand: '{rest}' (try: /skill install, /skill marketplace, /skill search, /skill info)"
+                    "unknown skill subcommand: '{rest}' (try: /skill install, /skill update, /skill marketplace, /skill search, /skill info)"
                 ))
             }
         }
@@ -1839,6 +2099,21 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
         "agents" => SlashCommand::AgentsList,
         "deploy" => parse_deploy_subcommand(args),
         "cloud" => parse_cloud_subcommand(args),
+        "publish" => {
+            let path = args.trim();
+            if path.is_empty() {
+                SlashCommand::Unknown(
+                    "usage: /publish <file.html> — puts a self-contained page on \
+                     the web at a private URL that expires in 3 days. Needs a \
+                     thClaws.cloud token and a credit balance above zero."
+                        .into(),
+                )
+            } else {
+                SlashCommand::PublishApp {
+                    path: path.to_string(),
+                }
+            }
+        }
         "dream" => {
             // Parse `--all` flag (order-insensitive). Anything else is
             // the focus topic. `/dream auth --all` and `/dream --all
@@ -1887,6 +2162,23 @@ pub fn parse_slash(input: &str) -> Option<SlashCommand> {
             } else {
                 SlashCommand::Agent {
                     name: "summarizer".into(),
+                    prompt: prompt.to_string(),
+                }
+            }
+        }
+        // Parse-time alias: `/index <folder>` → `/agent folder-indexer …`.
+        // The subagent drives the deterministic `FolderIndex` tool, so a
+        // re-index of an unchanged folder costs one tool call and no reads.
+        "index" => {
+            let prompt = args.trim();
+            if prompt.is_empty() {
+                SlashCommand::Unknown(
+                    "usage: /index [--language=<code>] <folder>   (alias for /agent folder-indexer …)"
+                        .into(),
+                )
+            } else {
+                SlashCommand::Agent {
+                    name: "folder-indexer".into(),
                     prompt: prompt.to_string(),
                 }
             }
@@ -1991,6 +2283,7 @@ fn parse_cloud_subcommand(args: &str) -> SlashCommand {
         }
         "publish" => SlashCommand::Cloud(CloudSlash::Publish),
         "unbind" => SlashCommand::Cloud(CloudSlash::Unbind),
+        "doctor" | "diag" | "diagnose" => SlashCommand::Cloud(CloudSlash::Doctor),
         // `rev` because this is a thing you check often and mid-flow.
         "revision" | "rev" => {
             let norm = normalize_dashes(rest);
@@ -2049,7 +2342,7 @@ fn parse_cloud_subcommand(args: &str) -> SlashCommand {
         }
         other => SlashCommand::Unknown(format!(
             "unknown cloud subcommand: '{other}' \
-             (try: /cloud status, /cloud list [--mine], /cloud get <slug>, \
+             (try: /cloud status, /cloud doctor, /cloud list [--mine], /cloud get <slug>, \
              /cloud publish, /cloud unbind, /cloud revision, \
              /cloud push|pull [<slug>] [--delete] [--dry-run] [--force-rebind] [--force])"
         )),
@@ -3017,6 +3310,186 @@ fn parse_goal_start_args(rest: &str) -> SlashCommand {
     }
 }
 
+/// Split slash-command arguments on whitespace, keeping a `"quoted"` or
+/// `'quoted'` group together as one argument.
+///
+/// A KMS name may contain spaces — the sidebar happily creates
+/// "Age of Abundance" — so a subcommand that takes two names, or a name
+/// plus flags, cannot just `split_whitespace()` and hope.
+fn split_slash_args(rest: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in rest.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if started || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Wrap a name so `split_slash_args` gives it back whole. Used where the
+/// GUI hands a user-chosen name to the slash dispatcher as text.
+pub fn quote_slash_arg(name: &str) -> String {
+    if name.contains('"') {
+        format!("'{name}'")
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
+/// A KMS whose name is spelled exactly `name`.
+///
+/// Not the same as the filesystem finding it: on a case-insensitive disk
+/// `notes my` opens the folder `Notes My`. Deciding where a name ends on
+/// that basis pulled `dump notes my idea` into a base the user never
+/// named, when a base called `notes` was sitting right there.
+fn exact_kms(name: &str) -> Option<crate::kms::KmsRef> {
+    crate::kms::resolve_exact(name).filter(|k| k.name == name)
+}
+
+/// Tokens of a `/kms` argument string, with a KMS name kept whole.
+///
+/// A name may contain spaces — the GUI creates "Age of Abundance" — and
+/// every subcommand here used to split on whitespace, so eleven of them
+/// quietly retargeted at a KMS called "Age" (`/kms dump` went further and
+/// wrote the rest of the name into the note). Two ways to keep a name
+/// whole: quote it, or just type it — a run of tokens that spells the
+/// name of a KMS that exists is merged back into one.
+fn kms_tokens(rest: &str) -> Vec<String> {
+    let toks = split_slash_args(rest);
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let mut merged = None;
+        if !toks[i].starts_with("--") {
+            // Longest run first, so "Age of Abundance 2" beats "Age of
+            // Abundance". Exact names only on the first pass; the loose
+            // match `resolve` also does is tried second, and not at all
+            // when the first word is already a base's exact name — or
+            // `dump notes my idea` would be pulled into a base called
+            // "Notes My" that the user never mentioned.
+            let runs = |loose: bool| {
+                (i + 2..=toks.len()).rev().find_map(|j| {
+                    if toks[i..j].iter().any(|t| t.starts_with("--")) {
+                        return None;
+                    }
+                    let candidate = toks[i..j].join(" ");
+                    let found = if loose {
+                        crate::kms::resolve(&candidate)
+                    } else {
+                        exact_kms(&candidate)
+                    };
+                    found.map(|k| (k.name, j))
+                })
+            };
+            merged = runs(false);
+            if merged.is_none() && exact_kms(&toks[i]).is_none() {
+                merged = runs(true);
+            }
+        }
+        match merged {
+            Some((name, j)) => {
+                out.push(name);
+                i = j;
+            }
+            None => {
+                out.push(toks[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The whole rest of the line as a KMS name, minus one pair of quotes.
+///
+/// `use`, `off`, `show`, `lint` and `reindex` take everything after the
+/// subcommand as the name, so a spaced name always worked bare — and a
+/// quoted one did not: `/kms lint "Age of Abundance"` looked for a KMS
+/// whose name began and ended with a quotation mark. Quoting has to be
+/// harmless everywhere, since it is what the other subcommands need.
+fn whole_name(rest: &str) -> String {
+    let t = rest.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return t[1..t.len() - 1].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// `(<kms name>, <rest of the line, verbatim>)` for subcommands of the
+/// shape `<kms> <free text…>`. The name is quoted, or names an existing
+/// KMS however many words that takes, or is the first word.
+fn split_kms_name(rest: &str) -> (String, &str) {
+    let rest = rest.trim_start();
+    if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some(close) = rest[1..].find(q) {
+            return (
+                rest[1..1 + close].to_string(),
+                rest[2 + close..].trim_start(),
+            );
+        }
+    }
+    // Byte offset of the end of each whitespace-separated word.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut in_word = false;
+    for (i, c) in rest.char_indices() {
+        if c.is_whitespace() {
+            if in_word {
+                ends.push(i);
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    if in_word {
+        ends.push(rest.len());
+    }
+    // Same two passes as `kms_tokens`: exact names first, the loose match
+    // only when the first word is not itself a base.
+    let run = |loose: bool| {
+        ends.iter().skip(1).rev().find_map(|&end| {
+            let candidate = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+            let found = if loose {
+                crate::kms::resolve(&candidate)
+            } else {
+                exact_kms(&candidate)
+            };
+            found.map(|k| (k.name, end))
+        })
+    };
+    let first_is_exact = ends
+        .first()
+        .is_some_and(|&end| exact_kms(&rest[..end]).is_some());
+    if let Some((name, end)) = run(false).or_else(|| if first_is_exact { None } else { run(true) })
+    {
+        return (name, rest[end..].trim_start());
+    }
+    match ends.first() {
+        Some(&end) => (rest[..end].to_string(), rest[end..].trim_start()),
+        None => (String::new(), ""),
+    }
+}
+
 fn parse_kms_subcommand(args: &str) -> SlashCommand {
     let (sub, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     let rest = rest.trim();
@@ -3030,7 +3503,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // as a no-op alias so muscle memory from the old default
             // doesn't break on upgrade.
             let mut project = true;
-            let mut parts: Vec<&str> = rest.split_whitespace().collect();
+            let toks = kms_tokens(rest);
+            let mut parts: Vec<&str> = toks.iter().map(String::as_str).collect();
             if let Some(i) = parts.iter().position(|p| *p == "--user") {
                 project = false;
                 parts.remove(i);
@@ -3051,21 +3525,21 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             if rest.is_empty() {
                 SlashCommand::Unknown("usage: /kms use <name>".into())
             } else {
-                SlashCommand::KmsUse(rest.to_string())
+                SlashCommand::KmsUse(whole_name(rest))
             }
         }
         "off" | "unuse" => {
             if rest.is_empty() {
                 SlashCommand::Unknown("usage: /kms off <name>".into())
             } else {
-                SlashCommand::KmsOff(rest.to_string())
+                SlashCommand::KmsOff(whole_name(rest))
             }
         }
         "show" | "cat" => {
             if rest.is_empty() {
                 SlashCommand::Unknown("usage: /kms show <name>".into())
             } else {
-                SlashCommand::KmsShow(rest.to_string())
+                SlashCommand::KmsShow(whole_name(rest))
             }
         }
         "ingest" | "add" => {
@@ -3074,7 +3548,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // M6.25 BUG #8: detect URL vs PDF vs text and dispatch to the
             // matching ingest variant. URL: starts with http:// or https://.
             // PDF: file extension is .pdf. Otherwise: standard text ingest.
-            let mut parts: Vec<&str> = rest.split_whitespace().collect();
+            let toks = kms_tokens(rest);
+            let mut parts: Vec<&str> = toks.iter().map(String::as_str).collect();
             let mut force = false;
             if let Some(i) = parts.iter().position(|p| *p == "--force" || *p == "-f") {
                 force = true;
@@ -3092,7 +3567,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
                     parts.drain(i..=i + 1);
                 } else {
                     return SlashCommand::Unknown(
-                        "usage: /kms ingest <kms> <file-or-url> [as <alias>] [--force]".into(),
+                        "usage: /kms ingest <kms> <file-or-dir-or-url> [as <alias>] [--force]"
+                            .into(),
                     );
                 }
             }
@@ -3133,8 +3609,70 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
                     }
                 }
                 _ => SlashCommand::Unknown(
-                    "usage: /kms ingest <kms> <file-or-url-or-$> [as <alias>] [--force]".into(),
+                    "usage: /kms ingest <kms> <file-or-dir-or-url-or-$> [as <alias>] [--force]\n\
+                     a directory ingests every supported file under it (alias derived from the path)"
+                        .into(),
                 ),
+            }
+        }
+        "entry" | "home" => {
+            let mut name: Option<String> = None;
+            let (mut set, mut clear) = (None, false);
+            let toks = kms_tokens(rest);
+            let mut it = toks.iter().map(String::as_str);
+            while let Some(tok) = it.next() {
+                match tok {
+                    "--set" => set = it.next().map(|s| s.trim_end_matches(".md").to_string()),
+                    "--clear" => clear = true,
+                    other if !other.starts_with("--") => {
+                        if name.is_none() {
+                            name = Some(other.to_string());
+                        }
+                    }
+                    other => {
+                        return SlashCommand::Unknown(format!(
+                            "unknown flag '{other}' — usage: /kms entry [<name>] [--set <slug> | --clear]"
+                        ));
+                    }
+                }
+            }
+            SlashCommand::KmsEntry { name, set, clear }
+        }
+        "verify" | "audit" => {
+            let mut name: Option<String> = None;
+            let (mut llm, mut stale_days, mut page, mut fix) = (false, None, None, false);
+            let mut ground = false;
+            let toks = kms_tokens(rest);
+            let mut it = toks.iter().map(String::as_str);
+            while let Some(tok) = it.next() {
+                match tok {
+                    "--llm" => llm = true,
+                    "--fix" => fix = true,
+                    "--ground" => {
+                        ground = true;
+                        llm = true;
+                    }
+                    "--stale-days" => stale_days = it.next().and_then(|v| v.parse::<i64>().ok()),
+                    "--page" => page = it.next().map(|s| s.trim_end_matches(".md").to_string()),
+                    other if !other.starts_with("--") => {
+                        if name.is_none() {
+                            name = Some(other.to_string());
+                        }
+                    }
+                    other => {
+                        return SlashCommand::Unknown(format!(
+                            "unknown flag '{other}' — usage: /kms verify [<name>] [--llm] [--ground] [--fix] [--stale-days N] [--page <slug>]"
+                        ));
+                    }
+                }
+            }
+            SlashCommand::KmsVerify {
+                name,
+                llm,
+                stale_days,
+                page,
+                fix,
+                ground,
             }
         }
         "lint" | "check" | "doctor" => {
@@ -3142,7 +3680,7 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             if rest.is_empty() {
                 SlashCommand::Unknown("usage: /kms lint <name>".into())
             } else {
-                SlashCommand::KmsLint(rest.to_string())
+                SlashCommand::KmsLint(whole_name(rest))
             }
         }
         "reindex" => {
@@ -3153,7 +3691,35 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             if rest.is_empty() {
                 SlashCommand::Unknown("usage: /kms reindex <name>".into())
             } else {
-                SlashCommand::KmsReindex(rest.to_string())
+                SlashCommand::KmsReindex(whole_name(rest))
+            }
+        }
+        "trash" => {
+            if rest.is_empty() {
+                SlashCommand::Unknown("usage: /kms trash <name>".into())
+            } else {
+                SlashCommand::KmsTrash(whole_name(rest))
+            }
+        }
+        "restore" | "undelete" | "undrop" => {
+            // A dropped KMS does not resolve, so its name cannot be found
+            // by asking which prefix of the line is a KMS. Quote a spaced
+            // name; an unquoted line is a name, then a page.
+            let toks = split_slash_args(rest);
+            match toks.as_slice() {
+                [] => SlashCommand::Unknown("usage: /kms restore <name> [page]".into()),
+                [name] => SlashCommand::KmsRestore {
+                    name: name.clone(),
+                    page: None,
+                },
+                _ => {
+                    let (name, page) = split_kms_name(rest);
+                    let page = page.trim();
+                    SlashCommand::KmsRestore {
+                        name,
+                        page: (!page.is_empty()).then(|| whole_name(page)),
+                    }
+                }
             }
         }
         "search" => {
@@ -3168,23 +3734,14 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             //   /kms search * token refresh
             //   /kms search notes --pattern bearer
             //   /kms search * --pattern ^TODO
-            let mut tokens = rest.split_whitespace();
-            let name = match tokens.next() {
-                Some(n) => n.to_string(),
-                None => {
-                    return SlashCommand::Unknown(
-                        "usage: /kms search <name|*> <query> | --pattern <regex>".into(),
-                    );
-                }
-            };
-            // The rest of the line is the query body. Manually
-            // re-slice to preserve internal whitespace ("token
-            // refresh" stays two words separated by one space, not
-            // re-joined arbitrarily).
-            let after_name = rest
-                .strip_prefix(&name)
-                .map(|s| s.trim_start())
-                .unwrap_or("");
+            // The name may have spaces in it; the rest of the line is the
+            // query body, kept verbatim so quotes and spacing survive.
+            let (name, after_name) = split_kms_name(rest);
+            if name.is_empty() {
+                return SlashCommand::Unknown(
+                    "usage: /kms search <name|*> <query> | --pattern <regex>".into(),
+                );
+            }
             let (is_pattern, query_body) =
                 if let Some(rest_after_flag) = after_name.strip_prefix("--pattern ") {
                     (true, rest_after_flag.trim().to_string())
@@ -3210,7 +3767,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // --fix hands the report to the kms-linker subagent.
             let mut name: Option<String> = None;
             let mut fix = false;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--fix" => fix = true,
                     other if !other.starts_with("--") => {
@@ -3237,7 +3795,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // pipeline; dry-run by default, --apply executes.
             let mut name: Option<String> = None;
             let mut apply = false;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--apply" | "--execute" => apply = true,
                     "--dry-run" | "--plan" => apply = false,
@@ -3263,8 +3822,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
         "dump" | "capture" => {
             // `/kms dump <name> <text...>` — rest of the line after the
             // KMS name is the dump body. Multi-line paste is fine.
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            match (parts.next(), parts.next()) {
+            let (kms_name, kms_text) = split_kms_name(rest);
+            match (Some(kms_name.as_str()), Some(kms_text)) {
                 (Some(name), Some(text))
                     if !name.is_empty() && !text.trim().is_empty() =>
                 {
@@ -3281,8 +3840,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
         "challenge" | "redteam" => {
             // `/kms challenge <name> <idea...>` — searches the vault for
             // counter-evidence to the user's current position. Read-only.
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            match (parts.next(), parts.next()) {
+            let (kms_name, kms_text) = split_kms_name(rest);
+            match (Some(kms_name.as_str()), Some(kms_text)) {
                 (Some(name), Some(idea))
                     if !name.is_empty() && !idea.trim().is_empty() =>
                 {
@@ -3299,7 +3858,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
         "merge" | "combine" => {
             // `/kms merge <src> <dst>` — copy <src> into <dst> with
             // rename-on-collision. Both positional, both required.
-            let mut parts = rest.split_whitespace();
+            let toks = kms_tokens(rest);
+            let mut parts = toks.iter().map(String::as_str);
             match (parts.next(), parts.next(), parts.next()) {
                 (Some(src), Some(dst), None) if !src.is_empty() && !dst.is_empty() => {
                     SlashCommand::KmsMerge {
@@ -3316,7 +3876,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             let mut name: Option<String> = None;
             let mut scope = crate::kms::KmsScope::Project;
             let mut drop = false;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--user" => scope = crate::kms::KmsScope::User,
                     "--project" => scope = crate::kms::KmsScope::Project,
@@ -3343,7 +3904,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             let mut apply = false;
             let mut min_len: usize = 4;
             let mut llm = false;
-            let mut tokens = rest.split_whitespace().peekable();
+            let toks = kms_tokens(rest);
+            let mut tokens = toks.iter().map(String::as_str).peekable();
             while let Some(tok) = tokens.next() {
                 match tok {
                     "--apply" | "--execute" => apply = true,
@@ -3384,20 +3946,36 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             }
             SlashCommand::KmsLink { name, apply, min_len, llm }
         }
+        "rename" | "mv" => {
+            // Two names, so spaces have to be quoted — there is no way to
+            // tell where one name ends otherwise. The GUI quotes both.
+            let mut it = kms_tokens(rest).into_iter();
+            match (it.next(), it.next()) {
+                (Some(o), Some(n)) if !o.is_empty() && !n.is_empty() => {
+                    SlashCommand::KmsRename { old: o, new: n }
+                }
+                _ => SlashCommand::Unknown(
+                    "usage: /kms rename <old> <new> (quote a name that has spaces)".into(),
+                ),
+            }
+        }
         "drop" | "delete" | "rm" => {
             // `/kms drop <name> [--force]` — destructive. Dry-run by
             // default; `--force` actually removes the directory tree.
-            let mut name: Option<String> = None;
+            //
+            // The name is every non-flag argument joined back together.
+            // Taking only the first token quietly retargeted the command
+            // at a KMS that does not exist — "Age of Abundance" became
+            // "Age" — so the sidebar's Delete could not remove any KMS
+            // whose name has a space in it, and reported "no KMS named
+            // 'Age'" about a name the user never typed.
+            let mut words: Vec<String> = Vec::new();
             let mut force = false;
-            for tok in rest.split_whitespace() {
-                match tok {
+            for tok in kms_tokens(rest) {
+                match tok.as_str() {
                     "--force" | "-f" => force = true,
                     "--dry-run" => force = false,
-                    other if !other.starts_with("--") => {
-                        if name.is_none() {
-                            name = Some(other.to_string());
-                        }
-                    }
+                    other if !other.starts_with("--") => words.push(tok),
                     other => {
                         return SlashCommand::Unknown(format!(
                             "unknown flag '{other}' — usage: /kms drop <name> [--force]"
@@ -3405,11 +3983,11 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
                     }
                 }
             }
-            match name {
-                Some(n) => SlashCommand::KmsDrop { name: n, force },
-                None => {
-                    SlashCommand::Unknown("usage: /kms drop <name> [--force]".into())
-                }
+            let name = words.join(" ");
+            if name.is_empty() {
+                SlashCommand::Unknown("usage: /kms drop <name> [--force]".into())
+            } else {
+                SlashCommand::KmsDrop { name, force }
             }
         }
         "reconcile" | "resolve" => {
@@ -3418,7 +3996,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             let mut name: Option<String> = None;
             let mut focus: Option<String> = None;
             let mut apply = false;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--apply" | "--execute" => apply = true,
                     "--dry-run" | "--plan" => apply = false,
@@ -3450,7 +4029,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // (defaults to `./<name>-site` resolved by the caller).
             let mut name: Option<String> = None;
             let mut output_dir: Option<String> = None;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 if tok.starts_with("--") {
                     return SlashCommand::Unknown(format!(
                         "unknown flag '{tok}' — usage: /kms html <name> [<output-dir>]"
@@ -3478,7 +4058,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // output dir (defaults to `./<name>-okf` at dispatch time).
             let mut name: Option<String> = None;
             let mut output_dir: Option<String> = None;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 if tok.starts_with("--") {
                     return SlashCommand::Unknown(format!(
                         "unknown flag '{tok}' — usage: /kms export-okf <name> [<output-dir>]"
@@ -3507,7 +4088,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             let mut bundle: Option<String> = None;
             let mut name: Option<String> = None;
             let mut scope = crate::kms::KmsScope::User;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--project" => scope = crate::kms::KmsScope::Project,
                     "--user" => scope = crate::kms::KmsScope::User,
@@ -3541,7 +4123,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // to execute. Order-insensitive so `--apply <name>` also works.
             let mut name: Option<String> = None;
             let mut apply = false;
-            for tok in rest.split_whitespace() {
+            let toks = kms_tokens(rest);
+            for tok in toks.iter().map(String::as_str) {
                 match tok {
                     "--apply" | "--execute" | "--run" => apply = true,
                     "--dry-run" | "--plan" => apply = false,
@@ -3568,8 +4151,8 @@ fn parse_kms_subcommand(args: &str) -> SlashCommand {
             // M6.25 BUG #4: file the latest assistant message as a new
             // KMS page. Syntax: /kms file-answer <kms-name> <title>
             // (everything after the kms name is the title).
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            match (parts.next(), parts.next()) {
+            let (kms_name, kms_text) = split_kms_name(rest);
+            match (Some(kms_name.as_str()), Some(kms_text)) {
                 (Some(name), Some(title)) if !name.is_empty() && !title.trim().is_empty() => {
                     SlashCommand::KmsFileAnswer {
                         name: name.to_string(),
@@ -3645,7 +4228,11 @@ fn resolve_skill_install_target(
         Some(entry) => match &entry.install_url {
             Some(url) => (
                 url.clone(),
-                Some(explicit_name.map(String::from).unwrap_or_else(|| entry.name.clone())),
+                Some(
+                    explicit_name
+                        .map(String::from)
+                        .unwrap_or_else(|| entry.name.clone()),
+                ),
                 None,
             ),
             None => (
@@ -3661,7 +4248,8 @@ fn resolve_skill_install_target(
             String::new(),
             None,
             Some(format!(
-                "no skill named '{arg}' in marketplace and not a URL — try /skill search <query> or pass a git URL"
+                "no skill named '{arg}' in marketplace and not a URL — {}",
+                crate::marketplace::not_found_hint("try /skill search <query> or pass a git URL")
             )),
         ),
     }
@@ -3712,7 +4300,8 @@ pub fn resolve_plugin_install_target(arg: &str) -> (String, Option<String>) {
         None => (
             String::new(),
             Some(format!(
-                "no plugin named '{arg}' in marketplace and not a URL — try /plugin search <query> or pass a git URL"
+                "no plugin named '{arg}' in marketplace and not a URL — {}",
+                crate::marketplace::not_found_hint("try /plugin search <query> or pass a git URL")
             )),
         ),
     }
@@ -3754,7 +4343,8 @@ pub async fn install_mcp_from_marketplace(
     let entry = mp
         .find_mcp(name)
         .ok_or_else(|| format!(
-            "no MCP named '{name}' in marketplace — try /mcp search <query>, /mcp add <name> <url> (HTTP), or /mcp add <name> <command> [args...] (stdio) for a custom server"
+            "no MCP named '{name}' in marketplace — {}",
+            crate::marketplace::not_found_hint("try /mcp search <query>, /mcp add <name> <url> (HTTP), or /mcp add <name> <command> [args...] (stdio) for a custom server")
         ))?
         .clone();
 
@@ -3848,6 +4438,35 @@ pub fn built_in_commands() -> &'static [BuiltInCommand] {
         BuiltInCommand { name: "system",   description: "Show the active system prompt",               category: "Context", usage: "[stats | grep <pattern>]" },
         BuiltInCommand { name: "memory",   description: "List memory entries",                        category: "Context", usage: "" },
         BuiltInCommand { name: "kms",      description: "List knowledge bases",                       category: "Context", usage: "" },
+        // dev-plan/64 P5.8: the subcommands, as entries a person can
+        // find by typing. `/kms` carried one line and a wall of `|`
+        // alternatives in its usage string, so every one of these was
+        // discoverable only by reading the source or the manual.
+        BuiltInCommand { name: "kms new",     description: "Create a knowledge base",                  category: "Knowledge base", usage: "[--project|--user] NAME" },
+        BuiltInCommand { name: "kms use",     description: "Attach a knowledge base to this session",  category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms off",     description: "Detach a knowledge base from this session", category: "Knowledge base", usage: "[NAME]" },
+        BuiltInCommand { name: "kms show",    description: "Print a page, or the index",               category: "Knowledge base", usage: "NAME [PAGE]" },
+        BuiltInCommand { name: "kms search",  description: "Full-text search inside a knowledge base",  category: "Knowledge base", usage: "NAME QUERY" },
+        BuiltInCommand { name: "kms ingest",  description: "Archive a file, folder or URL as a source", category: "Knowledge base", usage: "NAME PATH|URL" },
+        BuiltInCommand { name: "kms verify",  description: "Re-check claims against their sources; --llm also audits each page", category: "Knowledge base", usage: "NAME [--llm] [--ground] [--fix] [--page SLUG] [--stale-days N]" },
+        BuiltInCommand { name: "kms lint",    description: "Structural check: broken links, uncited archives, unfinished pages", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms trash",   description: "List versions kept from overwrites and deletes", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms restore", description: "Bring back a deleted page, or a dropped knowledge base", category: "Knowledge base", usage: "NAME [PAGE]" },
+        BuiltInCommand { name: "kms entry",   description: "Show or set the page a reader lands on",    category: "Knowledge base", usage: "NAME [--set SLUG|--clear]" },
+        BuiltInCommand { name: "kms link",    description: "Propose cross-links between pages",         category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms rename",  description: "Rename a knowledge base or one of its pages", category: "Knowledge base", usage: "NAME [PAGE] NEW" },
+        BuiltInCommand { name: "kms merge",   description: "Copy one knowledge base into another",      category: "Knowledge base", usage: "SRC DST" },
+        BuiltInCommand { name: "kms drop",    description: "Remove a knowledge base (kept in the trash)", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms reindex", description: "Rebuild the index and the search index",    category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms dump",    description: "Capture this session into a knowledge base", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms maintain",  description: "Agent pass: tidy, re-link and refresh what is stale", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms reconcile", description: "Agent pass: resolve pages that disagree", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms challenge", description: "Agent pass: argue against what the pages claim", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms wrap-up",   description: "Agent pass: write up what this session learned", category: "Knowledge base", usage: "NAME" },
+        BuiltInCommand { name: "kms html",      description: "Export a knowledge base as a static site", category: "Knowledge base", usage: "NAME [DIR]" },
+        BuiltInCommand { name: "kms export-okf", description: "Export as an Open Knowledge Format bundle", category: "Knowledge base", usage: "NAME [PATH]" },
+        BuiltInCommand { name: "kms import-okf", description: "Import an Open Knowledge Format bundle",  category: "Knowledge base", usage: "PATH [NAME]" },
+        BuiltInCommand { name: "kms file-answer", description: "File an answer from this session into a page", category: "Knowledge base", usage: "NAME" },
 
         // Skills, plugins, MCP
         BuiltInCommand { name: "skills",   description: "List installed skills",                      category: "Extensions", usage: "" },
@@ -3860,7 +4479,8 @@ pub fn built_in_commands() -> &'static [BuiltInCommand] {
         // Team
         BuiltInCommand { name: "subagent", description: "Run / manage named agent defs (<name> <prompt> · new · edit · cancel · list · install · marketplace · search · info)", category: "Team", usage: "<sub|name> [args]" },
         BuiltInCommand { name: "team",     description: "Show team agent status",                     category: "Team", usage: "" },
-        BuiltInCommand { name: "tasks",    description: "List current tasks/todos",                   category: "Team", usage: "" },
+        BuiltInCommand { name: "tasks",    description: "List the agent's Task-tool tasks",           category: "Team", usage: "" },
+        BuiltInCommand { name: "todo",     description: "Show the todo scratchpad (clear deletes it)", category: "Team", usage: "[clear]" },
 
         // Automation
         BuiltInCommand { name: "workflow", description: "Run multi-agent workflows",                  category: "Automation", usage: "run <goal> | exec <path> | list | inspect <id> | resume <id> | rm <id>" },
@@ -3869,13 +4489,23 @@ pub fn built_in_commands() -> &'static [BuiltInCommand] {
         BuiltInCommand { name: "schedule", description: "Manage scheduled (cron) tasks",             category: "Automation", usage: "list | show <id> | run <id> | pause|resume <id> | rm <id>" },
 
         // Research
-        BuiltInCommand { name: "research", description: "Background research → KMS",                  category: "Research", usage: "<query> | list | status <id> | show <id> | cancel <id> | wait <id>" },
+        BuiltInCommand { name: "research", description: "Research a question into a knowledge base",  category: "Research", usage: "[--kms NAME] [--lang th|en] [--max-notes N] [--novelty 0.X] [--worker-model ID] [--append] [--dry-run] [--legacy] QUERY" },
+        BuiltInCommand { name: "research refresh", description: "Re-research existing notes and add what is new", category: "Research", usage: "[KMS] SLUG… | [KMS] --all [--older-than N]" },
+        BuiltInCommand { name: "research list",    description: "Show research jobs",                   category: "Research", usage: "" },
+        BuiltInCommand { name: "research status",  description: "Where one job has got to",             category: "Research", usage: "ID" },
+        BuiltInCommand { name: "research show",    description: "Print what a finished job produced",    category: "Research", usage: "ID" },
+        BuiltInCommand { name: "research cancel",  description: "Stop a running job",                   category: "Research", usage: "ID" },
+        BuiltInCommand { name: "research wait",    description: "Block until a job finishes",           category: "Research", usage: "ID" },
+
+        // Enterprise
+        BuiltInCommand { name: "policy", description: "Active org policy + audit sinks",              category: "Enterprise", usage: "status" },
 
         // Deploy
         BuiltInCommand { name: "deploy",   description: "Ship .thclaws/ to a remote pod (dev-plan/28)", category: "Deploy", usage: "[--pod URL] [--token T] [--dry-run] [--full] [--no-restart]" },
 
         // Cloud (dev-plan/34)
         BuiltInCommand { name: "cloud",    description: "thClaws.cloud catalog — list / get / status (dev-plan/34)", category: "Cloud", usage: "list [--mine] | get <slug> | status" },
+        BuiltInCommand { name: "publish",  description: "Put a single HTML file on the web at a private URL", category: "Cloud", usage: "<file.html>" },
 
         // Learn
         BuiltInCommand { name: "quiz",     description: "Generate & play a study quiz from a URL, file, or topic", category: "Learn", usage: "<topic|url|file>" },
@@ -3883,6 +4513,7 @@ pub fn built_in_commands() -> &'static [BuiltInCommand] {
         // System
         BuiltInCommand { name: "help",     description: "Show this help",                             category: "System", usage: "" },
         BuiltInCommand { name: "version",  description: "Show version",                               category: "System", usage: "" },
+        BuiltInCommand { name: "logs",     description: "Tail the engine log; `panic` for crashes",   category: "System", usage: "[lines] [panic]" },
         BuiltInCommand { name: "cwd",      description: "Show current working directory",             category: "System", usage: "" },
         BuiltInCommand { name: "usage",    description: "Show token usage by provider and model",     category: "System", usage: "" },
         BuiltInCommand { name: "cost",     description: "Show or reset accumulated session cost",     category: "System", usage: "[reset]" },
@@ -4064,7 +4695,8 @@ pub fn render_help() -> &'static str {
                        Toggle a plugin on/off without uninstalling it.\n  \
      /plugin show <name>\n  \
                        Show full manifest details for an installed plugin.\n  \
-     /tasks            List current tasks/todos\n  \
+     /tasks            List the agent's Task-tool tasks\n  \
+     /todo [clear]     Show the todo scratchpad; clear deletes it\n  \
      /context          Show the current system prompt\n  \
      /thinking BUDGET  Set extended-thinking token budget (0 = off)\n  \
      /cwd              Show current working directory\n  \
@@ -4085,6 +4717,8 @@ pub fn render_help() -> &'static str {
      \x20                 Install a skill (or bundle) from a git repo or\n  \
      \x20                 a .zip URL into ./.thclaws/skills/ (default) or\n  \
      \x20                 ~/.config/thclaws/skills/ (--user)\n  \
+     /skill update [--user] NAME\n  \
+     \x20                 Replace an installed skill with the marketplace's copy\n  \
      /kms              List knowledge bases (* = active for this project)\n  \
      /kms new [--user] NAME\n  \
      \x20                 Create a new KMS under ./.thclaws/kms/\n  \
@@ -4154,8 +4788,16 @@ pub fn render_help() -> &'static str {
      \x20                   Clips a URL / file / pasted page into clean markdown\n  \
      \x20                   with images downloaded local. Runs isolated (keeps the\n  \
      \x20                   raw page out of your context); fan out for batch.\n  \
+     /index [--language=<code>] FOLDER\n  \
+     \x20                   Alias for /agent folder-indexer FOLDER (GUI-only).\n  \
+     \x20                   Writes FOLDER/index.md — one row per file with a\n  \
+     \x20                   description read from its content. Incremental:\n  \
+     \x20                   only files whose bytes changed are re-read\n  \
+     \x20                   (fingerprints cached in FOLDER/.thclaws-index.json).\n  \
      /cloud status        Show the configured catalog URL + whether a\n  \
      \x20                   CLI token is stored.\n  \
+     /cloud doctor        Diagnose sign-in: where the token is stored,\n  \
+     \x20                   whether the cloud answers, which account.\n  \
      /cloud list [--mine] Browse thClaws.cloud catalog (dev-plan/34).\n  \
      /cloud get <slug>    Install or update an agent into the current\n  \
      \x20                   folder. Empty folder → fresh install.\n  \
@@ -4219,6 +4861,21 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
         )));
     }
 
+    // Gateway-locked install (THCLAWS_GATEWAY_PROVIDERS set): the same rule,
+    // keyed on the providers that install's gateway actually routes — so
+    // `/model` cannot reach the Agent SDK, a local runtime or any upstream
+    // the gateway does not serve. Keyed on the per-model overlay, not just
+    // `for_kind`: an unpriced model has no overlay and would otherwise fall
+    // through to the branches below on a local key, off the gateway.
+    if crate::shared::gateway_providers_locked()
+        && crate::providers::thclaws_gateway::gateway_overlay_for_model(config, kind).is_none()
+    {
+        return Err(crate::error::Error::Config(format!(
+            "'{}' is not available on this deployment — only its gateway's models can be used",
+            config.model
+        )));
+    }
+
     // Org policy gateway (EE Phase 3): when policies.gateway.enabled and
     // this provider should route through the gateway, replace the entire
     // provider with an OpenAI-compatible client pointing at the gateway
@@ -4236,16 +4893,20 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
             // Empty string is fine — OpenAIProvider always sends some
             // Authorization, and gateways without auth ignore it.
             let auth = crate::providers::gateway::resolve_auth_header().unwrap_or_default();
-            return Ok(Arc::new(OpenAIProvider::new(auth).with_base_url(chat_url)));
+            return Ok(Arc::new(
+                OpenAIProvider::new(auth)
+                    .with_base_url(chat_url)
+                    .with_gateway_correlation(),
+            ));
         }
     }
 
     // Auth-less providers build directly.
     match kind {
         ProviderKind::AgentSdk => {
-            let bin = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
+            let bin = crate::providers::agent_sdk::claude_bin();
             // SDK MCP bridge: Claude Code's built-in tools are
-            // disabled (via --allowedTools) and thClaws's tool
+            // disabled (via --tools "") and thClaws's tool
             // registry is exposed over the in-process SDK MCP
             // channel. The model sees `mcp__thclaws__KmsWrite`,
             // `mcp__thclaws__Bash`, … instead of Claude Code's
@@ -4335,6 +4996,37 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
                 OpenAIProvider::new("local-no-auth".to_string())
                     .with_base_url(url)
                     .with_strip_model_prefix(prefix),
+            ));
+        }
+        ProviderKind::LiteLlm => {
+            // Self-hosted LiteLLM proxy — OpenAI-compatible at /v1, default
+            // port 4000. Auth is optional: only a proxy started with a
+            // `master_key` (or issuing virtual keys) checks the bearer, so a
+            // missing LITELLM_API_KEY falls back to a placeholder instead of
+            // failing the build like a cloud provider would.
+            let base = std::env::var("LITELLM_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://localhost:4000/v1".to_string());
+            let url = if base.ends_with("/chat/completions") {
+                base
+            } else {
+                format!("{}/chat/completions", base.trim_end_matches('/'))
+            };
+            let key = config
+                .api_key_from_env()
+                .unwrap_or_else(|| "local-no-auth".to_string());
+            // On an EE Pack box the gateway sits in front of LiteLLM and
+            // meters it; without this the overlay is computed and ignored.
+            let (key, url) =
+                match crate::providers::thclaws_gateway::gateway_overlay_for_model(config, kind) {
+                    Some(o) => (o.access_key, format!("{}/chat/completions", o.base_url)),
+                    None => (key, url),
+                };
+            return Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("litellm/"),
             ));
         }
         ProviderKind::ChatGptCodex => {
@@ -4445,6 +5137,41 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
                 OpenAIProvider::new(key)
                     .with_base_url(url)
                     .with_strip_model_prefix("atlascloud/"),
+            ))
+        }
+        ProviderKind::Unifically => {
+            // Unifically exposes an OpenAI-compatible API for its text models.
+            // Ids use the `unifically/<id>` routing prefix locally, stripped
+            // before the upstream request.
+            let (key, url) = compat_endpoint(
+                config,
+                kind,
+                "UNIFICALLY_BASE_URL",
+                "https://api.unifically.com/v1",
+                api_key,
+            );
+            Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("unifically/"),
+            ))
+        }
+        ProviderKind::Requesty => {
+            // Requesty is an OpenAI-compatible router. Ids use the
+            // `requesty/<id>` routing prefix locally, stripped before the
+            // upstream request so Requesty sees `openai/gpt-4o-mini` or a
+            // managed policy id such as `claude-sonnet-4-6`.
+            let (key, url) = compat_endpoint(
+                config,
+                kind,
+                "REQUESTY_BASE_URL",
+                "https://router.requesty.ai/v1",
+                api_key,
+            );
+            Ok(Arc::new(
+                OpenAIProvider::new(key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("requesty/"),
             ))
         }
         ProviderKind::MetaAi => {
@@ -4588,6 +5315,57 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
                 OpenAIProvider::new(key)
                     .with_base_url(url)
                     .with_strip_model_prefix("qc/"),
+            ))
+        }
+        ProviderKind::Sis => {
+            // Alibaba Model Studio workspace endpoint. Identical
+            // OpenAI-compatible wire to DashScope; models carry a `sis/`
+            // prefix in our catalogue, stripped before the request so
+            // the upstream sees the bare id.
+            //
+            // No default base URL, deliberately: the host embeds a
+            // workspace id (`ws-<id>.<region>.maas.aliyuncs.com`), so
+            // it is per-account. Falling back to a shared default would
+            // point one customer's traffic at another's workspace —
+            // refuse instead, the way AzureAIFoundry does for the same
+            // reason.
+            // Gateway first, when one is configured: the hosted path meters
+            // this provider like every other, and the gateway holds the key
+            // and the workspace URL so neither has to exist on the runner.
+            // Without this arm the overlay is computed and then ignored —
+            // the request goes straight to the upstream and NOTHING is
+            // metered, which is exactly the failure the three-layer rule
+            // warns about.
+            let (api_key, url) =
+                match crate::providers::thclaws_gateway::gateway_overlay_for_model(config, kind) {
+                    Some(o) => (o.access_key, format!("{}/chat/completions", o.base_url)),
+                    None => {
+                        let base = std::env::var("SIS_BASE_URL")
+                            .ok()
+                            .map(|u| u.trim().to_string())
+                            .filter(|u| !u.is_empty())
+                            .ok_or_else(|| {
+                                Error::Config(
+                                    "SIS_BASE_URL not set — a SIS endpoint is workspace-specific \
+                                 (https://ws-<id>.<region>.maas.aliyuncs.com/compatible-mode/v1). \
+                                 Add it in Settings or export the env var."
+                                        .into(),
+                                )
+                            })?;
+                        // Same shape `compat_endpoint` produces, minus its
+                        // default: accept a base or an already-complete endpoint.
+                        let url = if base.ends_with("/chat/completions") {
+                            base
+                        } else {
+                            format!("{}/chat/completions", base.trim_end_matches('/'))
+                        };
+                        (api_key, url)
+                    }
+                };
+            Ok(Arc::new(
+                OpenAIProvider::new(api_key)
+                    .with_base_url(url)
+                    .with_strip_model_prefix("sis/"),
             ))
         }
         ProviderKind::ZAi => {
@@ -4817,6 +5595,7 @@ pub fn build_provider(config: &AppConfig) -> Result<Arc<dyn Provider>> {
         | ProviderKind::LMStudio
         | ProviderKind::VLlm
         | ProviderKind::LlamaCpp
+        | ProviderKind::LiteLlm
         | ProviderKind::AgentSdk
         | ProviderKind::ChatGptCodex => {
             unreachable!("handled above")
@@ -4911,6 +5690,19 @@ pub async fn build_provider_with_fallback(
     //    user's settings.json is untouched and let the caller
     //    degrade gracefully. No silent swap to a paid provider.
     config.model = original;
+    if let Some(hint) = crate::providers::locked_sign_in_hint() {
+        let offered: Vec<&str> = crate::providers::locked_offered_providers()
+            .iter()
+            .map(|k| k.name())
+            .collect();
+        return (
+            None,
+            Some(format!(
+                "{hint} This deployment offers: {}.",
+                offered.join(", ")
+            )),
+        );
+    }
     (None, Some(
         format!(
             "no usable LLM provider for `{}` and no local fallback (Ollama / LMStudio / vLLM / llama.cpp) reachable. Set an API key via Settings → Provider API keys, run `/model <provider>/<model>` to switch, or start a local runtime (see Chapter 2).",
@@ -4937,6 +5729,63 @@ async fn ollama_is_reachable() -> bool {
 }
 
 /// Save model to project-level `.thclaws/settings.json`.
+/// Book one REPL turn's usage — the per-model tracker, the ledger, the
+/// session's cost, and the session's side calls (subagents, compaction, …)
+/// since the last footer — and return its `[tokens: …]` line. `stopped`
+/// marks a turn that ended without `Done`.
+fn book_repl_turn(
+    config: &AppConfig,
+    session: &mut Session,
+    session_cost_usd: &mut f64,
+    session_cost_for: &mut String,
+    usage: &crate::providers::Usage,
+    elapsed: std::time::Duration,
+    stopped: Option<&str>,
+) -> String {
+    let provider_name = config.detect_provider().unwrap_or("unknown");
+    let tracker = crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path());
+    tracker.record(provider_name, &config.model, usage);
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::usage::append_usage_ledger(&cwd, "main", provider_name, &config.model, usage);
+    }
+    let side = crate::usage::take_side_usage(&session.id);
+    if let Some(side) = &side {
+        side.record(&tracker);
+    }
+    if *session_cost_for != session.id {
+        *session_cost_usd = session.cost_usd();
+        *session_cost_for = session.id.clone();
+    }
+    // Cost: unknown / tier-billed models price as None — no cost suffix.
+    let turn_cost = crate::model_catalogue::EffectiveCatalogue::load()
+        .compute_cost_usd(
+            &config.model,
+            &crate::model_catalogue::TokenUsage::from_usage(usage),
+        )
+        .unwrap_or(0.0)
+        + side.as_ref().map_or(0.0, |s| s.cost_usd);
+    *session_cost_usd += turn_cost;
+    let cost_str = if *session_cost_usd > 0.0 {
+        format!(" · ${:.4} session", *session_cost_usd)
+    } else {
+        String::new()
+    };
+    let line = format!(
+        "[tokens: {}{} · {}{}{}]",
+        usage.tokens_note(),
+        side.as_ref().map(|s| s.footer_note()).unwrap_or_default(),
+        format_duration(elapsed),
+        stopped.map(|s| format!(" · {s}")).unwrap_or_default(),
+        cost_str
+    );
+    session.turn_usage.push(crate::session::TurnUsage {
+        after: session.messages.len(),
+        text: line.clone(),
+        cost_usd: turn_cost,
+    });
+    line
+}
+
 /// Format a turn duration for the `[tokens: ... · 3.2s]` line.
 /// Short durations render in ms, sub-minute in seconds with one decimal,
 /// longer runs as `1m 23s`.
@@ -5034,6 +5883,62 @@ pub async fn run_print_mode(config: AppConfig, prompt: &str, verbose: bool) -> R
     run_print_mode_with(config, prompt, verbose, true).await
 }
 
+/// Exit codes of `thclaws -p`, for harnesses that run it in batches.
+pub mod print_exit {
+    pub const OK: i32 = 0;
+    pub const ERROR: i32 = 1;
+    pub const MAX_ITERATIONS: i32 = 3;
+    pub const TOOL_LOOP: i32 = 4;
+    /// Same as GNU `timeout(1)` and `thclaws schedule run`.
+    pub const TIMEOUT: i32 = 124;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PrintOptions {
+    pub verbose: bool,
+    pub save_session: bool,
+    /// `--output-format json`: stdout is one JSON object at the end instead
+    /// of streamed text.
+    pub json: bool,
+    /// Wall-clock limit for the whole turn. On expiry the turn is dropped,
+    /// what history exists is saved, and the exit code is `TIMEOUT`.
+    pub timeout: Option<std::time::Duration>,
+    /// Sent as `temperature` / `top_p` by OpenAI-compatible providers.
+    /// Fallback: `THCLAWS_TEMPERATURE` / `THCLAWS_TOP_P`.
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    /// Sent as `seed` (vLLM, OpenAI). Fallback: `THCLAWS_SEED`.
+    pub seed: Option<u64>,
+    /// JSONL file that gets every request body sent to the model.
+    /// Fallback: `THCLAWS_REQUEST_LOG`.
+    pub request_log: Option<std::path::PathBuf>,
+}
+
+fn env_f64(name: &str) -> Result<Option<f64>> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| crate::error::Error::Config(format!("{name}={v} is not a number"))),
+        _ => Ok(None),
+    }
+}
+
+fn print_exit_code(stop_reason: Option<&str>, timed_out: bool, error: bool) -> i32 {
+    if error {
+        print_exit::ERROR
+    } else if timed_out {
+        print_exit::TIMEOUT
+    } else {
+        match stop_reason {
+            Some("max_iterations") => print_exit::MAX_ITERATIONS,
+            Some("degenerate_tool_loop") => print_exit::TOOL_LOOP,
+            _ => print_exit::OK,
+        }
+    }
+}
+
 /// dev-plan/heartbeat: `-p` upgraded to a full headless surface — Task
 /// (subagents), session persist + `--resume`, and lifecycle hooks, matching
 /// REPL/GUI capability. Pre-upgrade `-p` had none of these: prompts that
@@ -5050,9 +5955,60 @@ pub async fn run_print_mode_with(
     verbose: bool,
     save_session: bool,
 ) -> Result<()> {
+    let opts = PrintOptions {
+        verbose,
+        save_session,
+        ..Default::default()
+    };
+    match run_print_mode_opts(config, prompt, opts).await? {
+        print_exit::OK => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
+/// `-p` with harness options; returns the process exit code (see
+/// [`print_exit`]). The session is saved before any non-zero code.
+pub async fn run_print_mode_opts(
+    config: AppConfig,
+    prompt: &str,
+    opts: PrintOptions,
+) -> Result<i32> {
+    let PrintOptions {
+        verbose,
+        save_session,
+        json: json_out,
+        timeout,
+        temperature,
+        top_p,
+        seed,
+        request_log,
+    } = opts;
     // Both binaries call THIS, not the `run_print_mode` wrapper — a hook on
     // the wrapper armed nothing and `-p` shipped PII unmasked.
     config.apply_process_globals();
+    crate::providers::headless::set_sampling(crate::providers::headless::Sampling {
+        temperature: temperature.map_or_else(|| env_f64("THCLAWS_TEMPERATURE"), |t| Ok(Some(t)))?,
+        top_p: top_p.map_or_else(|| env_f64("THCLAWS_TOP_P"), |p| Ok(Some(p)))?,
+        seed: match seed {
+            Some(n) => Some(n),
+            None => match std::env::var("THCLAWS_SEED") {
+                Ok(v) if !v.trim().is_empty() => Some(v.trim().parse().map_err(|_| {
+                    crate::error::Error::Config(format!("THCLAWS_SEED={v} is not an integer"))
+                })?),
+                _ => None,
+            },
+        },
+    });
+    if let Some(path) = request_log.or_else(|| {
+        std::env::var_os("THCLAWS_REQUEST_LOG")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }) {
+        crate::providers::headless::open_request_log(&path).map_err(|e| {
+            crate::error::Error::Config(format!("request log {}: {e}", path.display()))
+        })?;
+    }
+    crate::desktop_update::spawn_cli_check();
     let cwd = std::env::current_dir()?;
 
     let mut tool_registry = ToolRegistry::with_builtins();
@@ -5085,6 +6041,7 @@ pub async fn run_print_mode_with(
     tool_registry.register(Arc::new(crate::tools::KmsWriteTool));
     tool_registry.register(Arc::new(crate::tools::KmsWriteSourceTool));
     tool_registry.register(Arc::new(crate::tools::KmsAppendTool));
+    tool_registry.register(Arc::new(crate::tools::KmsEditTool));
     tool_registry.register(Arc::new(crate::tools::KmsDeleteTool));
     // KmsCreate for /dream's `dreams` audit-log KMS bootstrap.
     tool_registry.register(Arc::new(crate::tools::KmsCreateTool));
@@ -5205,25 +6162,12 @@ pub async fn run_print_mode_with(
     // Tool filtering MUST run before the Task factory snapshots the
     // registry (same M6.33 SUB3 ordering as the REPL) — otherwise a
     // parent forbidden from Bash could spawn a subagent that has it.
-    if let Some(ref allowed) = config.allowed_tools {
-        let allowed_set: std::collections::HashSet<&str> =
-            allowed.iter().map(|s| s.as_str()).collect();
-        let all_names: Vec<String> = tool_registry
-            .names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for name in all_names {
-            if !allowed_set.contains(name.as_str()) {
-                tool_registry.remove(&name);
-            }
-        }
-    }
-    if let Some(ref disallowed) = config.disallowed_tools {
-        for name in disallowed {
-            tool_registry.remove(name);
-        }
-    }
+    let no_keep: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    tool_registry.apply_filter(
+        config.allowed_tools.as_deref(),
+        config.disallowed_tools.as_deref(),
+        &no_keep,
+    );
 
     // dev-plan/heartbeat: `-p` now registers the subagent Task tool —
     // same headless pattern as run_agent_workflow (AutoApprover sink;
@@ -5272,6 +6216,14 @@ pub async fn run_print_mode_with(
         config.model.clone(),
         Some(subagent_arc),
     )));
+    // Again, now that Task and WorkflowRun exist. The first pass has to run
+    // before the Task factory snapshots the registry; this one is what keeps
+    // those two from escaping both lists (issue #221).
+    tool_registry.apply_filter(
+        config.allowed_tools.as_deref(),
+        config.disallowed_tools.as_deref(),
+        &no_keep,
+    );
 
     // Diagnostic run header → STDERR (the scheduler captures stderr into
     // the run log; interactive `-p` shows it in the terminal). Records the
@@ -5293,6 +6245,8 @@ pub async fn run_print_mode_with(
     let agent = Agent::new(provider, tool_registry, config.model.clone(), system)
         .with_max_iterations(config.max_iterations)
         .with_max_tokens(config.max_tokens)
+        .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
         .with_permission_mode(perm_mode)
         .with_ask_tools(config.ask_tools.clone().unwrap_or_default())
         .with_hooks(hooks_arc.clone());
@@ -5339,22 +6293,47 @@ pub async fn run_print_mode_with(
     }
 
     let turn_start = std::time::Instant::now();
+    let mut final_text = String::new();
+    let mut stop_reason: Option<String> = None;
+    let mut last_usage: Option<crate::providers::Usage> = None;
+    let mut error: Option<String> = None;
+    let mut timed_out = false;
+    let mut iterations = 0usize;
+    let mut tool_calls = 0usize;
+    let deadline = tokio::time::sleep(timeout.unwrap_or(std::time::Duration::MAX / 4));
+    tokio::pin!(deadline);
     // Live reasoning is shown only on a TTY. When piped (`-p | jq`) or
     // captured by the scheduler into a run log, streaming the model's
     // thinking onto stdout buries the actual answer and corrupts
     // downstream parsers — so the captured output is just the final text.
-    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout()) && !json_out;
+    crate::gateway_turn::set_session(&session.id);
     let mut stream = Box::pin(agent.run_turn(prompt.to_string()));
     let mut last_was_thinking = false;
-    while let Some(ev) = stream.next().await {
+    loop {
+        let ev = tokio::select! {
+            ev = stream.next() => match ev {
+                Some(ev) => ev,
+                None => break,
+            },
+            _ = &mut deadline, if timeout.is_some() => {
+                timed_out = true;
+                eprintln!("\n[timeout] turn stopped after {}", format_duration(turn_start.elapsed()));
+                break;
+            }
+        };
         match ev {
+            Ok(AgentEvent::IterationStart { .. }) => iterations += 1,
             Ok(AgentEvent::Text(s)) => {
                 if last_was_thinking {
                     println!();
                     last_was_thinking = false;
                 }
-                print!("{s}");
-                let _ = std::io::stdout().flush();
+                final_text.push_str(&s);
+                if !json_out {
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                }
             }
             Ok(AgentEvent::Thinking(s)) => {
                 // Reasoning models (DeepSeek v4/r1, OpenAI o-series, NVIDIA NIM
@@ -5377,38 +6356,40 @@ pub async fn run_print_mode_with(
                     println!();
                     last_was_thinking = false;
                 }
+                tool_calls += 1;
+                // Text before a tool call was narration, not the answer.
+                final_text.clear();
                 let raw = input.to_string();
                 let preview: String = raw.chars().take(140).collect();
                 let ellipsis = if raw.chars().count() > 140 { "…" } else { "" };
                 eprintln!("[tool] {name} {preview}{ellipsis}");
             }
-            Ok(AgentEvent::Done { usage, .. }) => {
-                println!();
+            Ok(AgentEvent::Done {
+                usage,
+                stop_reason: reason,
+            }) => {
+                if !json_out {
+                    println!();
+                }
+                stop_reason = reason;
                 // Issue #69: the per-turn token line goes to stderr so
                 // piped consumers (`thclaws -p ... | jq`) get clean stdout.
                 // Emitted on --verbose OR whenever stdout isn't a TTY
                 // (piped / scheduler-captured), so a scheduled run log
                 // always ends with a token + duration footer.
                 if verbose || !stdout_is_tty {
-                    let cache_info = match (
-                        usage.cache_creation_input_tokens,
-                        usage.cache_read_input_tokens,
-                    ) {
-                        (Some(c), Some(r)) if c > 0 || r > 0 => {
-                            format!(" · cache: +{}w/{}r", c, r)
-                        }
-                        _ => String::new(),
-                    };
                     let elapsed = format_duration(turn_start.elapsed());
-                    eprintln!(
-                        "[tokens: {}in/{}out{} · {}]",
-                        usage.input_tokens, usage.output_tokens, cache_info, elapsed
-                    );
+                    let side = crate::usage::take_side_usage(&session.id)
+                        .map(|s| s.footer_note())
+                        .unwrap_or_default();
+                    eprintln!("[tokens: {}{side} · {elapsed}]", usage.tokens_note());
                 }
+                last_usage = Some(usage);
             }
             Err(e) => {
                 eprintln!("\nerror: {e}");
-                std::process::exit(1);
+                error = Some(e.to_string());
+                break;
             }
             _ => {
                 // Any other event after thinking should also start on a
@@ -5421,6 +6402,7 @@ pub async fn run_print_mode_with(
         }
     }
 
+    drop(stream);
     // dev-plan/heartbeat: persist the turn so the next `-p --resume` (or a
     // schedule with --resume-session) continues this conversation.
     if let Some(ref store) = session_store {
@@ -5434,7 +6416,44 @@ pub async fn run_print_mode_with(
             Err(e) => eprintln!("[session] save failed: {e}"),
         }
     }
-    Ok(())
+    let code = print_exit_code(stop_reason.as_deref(), timed_out, error.is_some());
+    if json_out {
+        let reason = if error.is_some() {
+            "error".to_string()
+        } else if timed_out {
+            "timeout".to_string()
+        } else {
+            stop_reason
+                .clone()
+                .unwrap_or_else(|| "end_turn".to_string())
+        };
+        let usage = last_usage.map(|u| {
+            serde_json::json!({
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+                "cache_read_input_tokens": u.cache_read_input_tokens,
+                "cache_creation_input_tokens": u.cache_creation_input_tokens,
+            })
+        });
+        let payments = crate::payments::payments_this_run();
+        let mut out = serde_json::json!({
+            "result": final_text,
+            "stop_reason": reason,
+            "exit_code": code,
+            "error": error,
+            "iterations": iterations,
+            "tool_calls": tool_calls,
+            "usage": usage,
+            "elapsed_ms": turn_start.elapsed().as_millis() as u64,
+            "model": config.model,
+            "session_id": session_store.as_ref().map(|_| session.id.clone()),
+        });
+        if !payments.is_empty() {
+            out["payments"] = serde_json::json!(payments);
+        }
+        println!("{out}");
+    }
+    Ok(code)
 }
 
 /// dev-plan/48.2: run an agent's pre-authored workflow headlessly with the
@@ -5459,6 +6478,7 @@ pub async fn run_agent_workflow(
     tool_registry.register(Arc::new(crate::tools::KmsWriteTool));
     tool_registry.register(Arc::new(crate::tools::KmsWriteSourceTool));
     tool_registry.register(Arc::new(crate::tools::KmsAppendTool));
+    tool_registry.register(Arc::new(crate::tools::KmsEditTool));
     tool_registry.register(Arc::new(crate::tools::KmsDeleteTool));
     tool_registry.register(Arc::new(crate::tools::KmsCreateTool));
     tool_registry.register(Arc::new(crate::tools::MemoryReadTool));
@@ -5672,6 +6692,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     // ensures CLI users get the configurable timeout too (default
     // 120s, override via `stream_chunk_timeout_secs` in settings.json).
     config.apply_process_globals();
+    crate::desktop_update::spawn_cli_check();
 
     let cwd = std::env::current_dir()?;
     // Keep `memory_store` around for the `/memory list/show/dump/...`
@@ -5728,6 +6749,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     tool_registry.register(Arc::new(crate::tools::KmsWriteTool));
     tool_registry.register(Arc::new(crate::tools::KmsWriteSourceTool));
     tool_registry.register(Arc::new(crate::tools::KmsAppendTool));
+    tool_registry.register(Arc::new(crate::tools::KmsEditTool));
     tool_registry.register(Arc::new(crate::tools::KmsDeleteTool));
     // KmsCreate for /dream's `dreams` audit-log KMS bootstrap.
     tool_registry.register(Arc::new(crate::tools::KmsCreateTool));
@@ -5933,38 +6955,19 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     .into_iter()
     .collect();
 
-    if let Some(ref allowed) = config.allowed_tools {
-        let mut allowed_set: std::collections::HashSet<&str> =
-            allowed.iter().map(|s| s.as_str()).collect();
-        // M6.34 TEAM4: keep team-essential tools whenever the team
-        // feature is on, not just for teammate processes. Pre-fix the
-        // lead's `--allowed-tools Read` would silently strip
-        // SendMessage/TeamStatus/CheckInbox/etc — coordination broken
-        // without a clear error. Asymmetric with the disallowed_tools
-        // handling below, which already protects team_essential
-        // unconditionally.
-        if team_enabled {
-            allowed_set.extend(&team_essential_tools);
-        }
-        let all_names: Vec<String> = tool_registry
-            .names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        for name in all_names {
-            if !allowed_set.contains(name.as_str()) {
-                tool_registry.remove(&name);
-            }
-        }
-    }
-    if let Some(ref disallowed) = config.disallowed_tools {
-        for name in disallowed {
-            // Never remove team-essential tools.
-            if !team_essential_tools.contains(name.as_str()) {
-                tool_registry.remove(name);
-            }
-        }
-    }
+    // Team-essential tools survive both lists: pre-fix, a lead's
+    // `--allowed-tools Read` silently stripped SendMessage/TeamStatus/… and
+    // coordination broke with no error.
+    let keep: std::collections::HashSet<&str> = if team_enabled {
+        team_essential_tools.clone()
+    } else {
+        team_essential_tools.clone()
+    };
+    tool_registry.apply_filter(
+        config.allowed_tools.as_deref(),
+        config.disallowed_tools.as_deref(),
+        &keep,
+    );
 
     // M6.35 HOOK1: snapshot HooksConfig early so the factory + the
     // top-level agent share one Arc. Subagent inherits via factory
@@ -6032,6 +7035,13 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
             config.model.clone(),
             Some(subagent_arc),
         )));
+        // See the print-mode note: the filter runs once before the Task
+        // factory snapshot and once here, or these two escape it (#221).
+        tool_registry.apply_filter(
+            config.allowed_tools.as_deref(),
+            config.disallowed_tools.as_deref(),
+            &keep,
+        );
     }
 
     // Task and WorkflowRun are registered AFTER the filter above — which
@@ -6092,6 +7102,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     )
     .with_max_iterations(config.max_iterations)
     .with_max_tokens(config.max_tokens)
+    .with_thinking_budget(config.thinking_budget)
+    .with_browser_fast_steps(config.browser_fast_steps)
     .with_permission_mode(perm_mode)
     .with_ask_tools(config.ask_tools.clone().unwrap_or_default())
     .with_approver(approver.clone())
@@ -6164,6 +7176,15 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
         );
     } else {
         println!("{COLOR_DIM}Type /help for commands, /quit to exit.{COLOR_RESET}");
+        // Yesterday's answer, read from a file — startup never waits on the
+        // network for this. The refresh below is for the next launch.
+        if let Some(up) = crate::update_check::cached() {
+            println!(
+                "{COLOR_DIM}A newer {} is out: {} → {}  ({}){COLOR_RESET}",
+                brand.name, v.version, up.version, up.url
+            );
+        }
+        tokio::spawn(async { crate::update_check::refresh().await });
     }
 
     // ── Team agent mode: inject rules + poll inbox ────────────────────
@@ -6454,6 +7475,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
 
                 // Run the agent turn.
                 repl_cancel.reset();
+                crate::gateway_turn::set_session(&session.id);
                 let mut stream = Box::pin(agent.run_turn(prompt));
                 loop {
                     let heartbeat_delay =
@@ -6552,9 +7574,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 &usage,
                             );
                             team_println!(
-                                "\n[tokens: {}in/{}out · {}]",
-                                usage.input_tokens,
-                                usage.output_tokens,
+                                "\n[tokens: {} · {}]",
+                                usage.tokens_note(),
                                 format_duration(turn_start.elapsed())
                             );
                         }
@@ -6760,6 +7781,9 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     // model catalogue after every AgentEvent::Done and shown alongside
     // the per-turn token counts. `/cost reset` zeroes it.
     let mut session_cost_usd: f64 = 0.0;
+    // The session `session_cost_usd` belongs to; a `/load` or `/new`
+    // restarts it from that session's recorded turn costs.
+    let mut session_cost_for = String::new();
 
     // Cardputer cost-display bridge — best-effort BLE central that
     // streams `session_cost_usd` to a `thClaws-Cost-*` peripheral and
@@ -6842,6 +7866,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                 lead_log!("{COLOR_GREEN}");
                 let _ = std::io::stdout().flush();
                 repl_cancel.reset();
+                crate::gateway_turn::set_session(&session.id);
                 let mut stream = Box::pin(agent.run_turn(team_prompt));
                 let mut last_was_thinking = false;
                 let mut active_tools: std::collections::HashMap<String, crate::tool_display::ActiveToolDisplay> =
@@ -6995,6 +8020,9 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
         // M6.39.2: announce any research jobs that finished since the
         // last prompt (Done / Cancelled / Failed). Each id announced
         // once; subsequent prompts skip already-notified jobs.
+        // A finished run may have attached its KMS on disk; pick that up so
+        // the next /research and the system prompt see it.
+        let _ = crate::config::ProjectConfig::sync_kms_active(&mut config);
         for j in crate::research::manager().list() {
             if !j.status.is_terminal() {
                 continue;
@@ -7064,6 +8092,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             );
                             // M6.34 TEAM3: scoped to this lead's team_dir.
                             crate::team::kill_my_teammates();
+                            crate::audit::shutdown();
                             println!("{COLOR_DIM}bye{COLOR_RESET}");
                             return Ok(());
                         }
@@ -7475,6 +8504,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     )
                     .with_max_iterations(config.max_iterations)
                     .with_max_tokens(config.max_tokens)
+                    .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
                     .with_permission_mode(perm_mode)
                     .with_approver(approver.clone())
                     .with_hooks(std::sync::Arc::new(config.hooks.clone()));
@@ -7504,10 +8535,23 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                 SlashCommand::Providers => {
                     use crate::providers::ProviderTier;
                     let current = config.detect_provider_kind().ok();
+                    let locked = crate::shared::gateway_providers_locked();
+                    let kinds = if locked {
+                        println!("{COLOR_BOLD}Available on this deployment (through its gateway):{COLOR_RESET}");
+                        match crate::providers::locked_sign_in_hint() {
+                            Some(hint) => {
+                                println!("{COLOR_YELLOW}{hint}{COLOR_RESET}");
+                                crate::providers::locked_offered_providers()
+                            }
+                            None => crate::providers::locked_install_providers(&config),
+                        }
+                    } else {
+                        ProviderKind::display_ordered()
+                    };
                     let mut last_tier: Option<ProviderTier> = None;
-                    for kind in ProviderKind::display_ordered() {
+                    for kind in kinds {
                         let tier = kind.tier();
-                        if Some(tier) != last_tier {
+                        if !locked && Some(tier) != last_tier {
                             let header = match tier {
                                 ProviderTier::Featured => "Featured (gateway-routable):",
                                 ProviderTier::Additional => "Additional (bring your own key):",
@@ -7570,6 +8614,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     )
                     .with_max_iterations(config.max_iterations)
                     .with_max_tokens(config.max_tokens)
+                    .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
                     .with_permission_mode(perm_mode)
                     .with_approver(approver.clone())
                     .with_hooks(std::sync::Arc::new(config.hooks.clone()));
@@ -8055,6 +9101,19 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         }
                     }
                 }
+                SlashCommand::Todo { clear } => {
+                    let root = std::env::current_dir().unwrap_or_default();
+                    if clear {
+                        crate::tools::todo::clear_todos(&root);
+                        println!("{COLOR_DIM}todos cleared{COLOR_RESET}");
+                    } else {
+                        let todos = crate::tools::todo::read_todos_from_disk(&root);
+                        println!(
+                            "{COLOR_DIM}{}{COLOR_RESET}",
+                            crate::tools::todo::render_todos(&todos)
+                        );
+                    }
+                }
                 SlashCommand::Context => {
                     let history = agent.history_snapshot();
                     let blocks: usize = history.iter().map(|m| m.content.len()).sum();
@@ -8163,6 +9222,9 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     let view = render_system_prompt_view(&system, &mode);
                     println!("{view}");
                 }
+                SlashCommand::Logs { panic, lines } => {
+                    print!("{}", crate::util::tail_log(panic, lines));
+                }
                 SlashCommand::Version => {
                     let v = crate::version::info();
                     println!("{COLOR_DIM}version:  {}{COLOR_RESET}", v.version);
@@ -8186,24 +9248,27 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     );
                 }
                 SlashCommand::Thinking(budget_str) => {
+                    use crate::providers::ThinkingLevel;
                     if budget_str.is_empty() {
-                        let current = config.thinking_budget.unwrap_or(0);
                         println!(
-                            "{COLOR_DIM}thinking budget: {current} tokens (0 = off){COLOR_RESET}"
+                            "{COLOR_DIM}thinking: {}{COLOR_RESET}",
+                            ThinkingLevel::describe(config.thinking_budget)
                         );
                     } else {
-                        match budget_str.parse::<u32>() {
-                            Ok(0) => {
-                                config.thinking_budget = None;
-                                println!("{COLOR_DIM}thinking disabled{COLOR_RESET}");
-                            }
-                            Ok(n) => {
-                                config.thinking_budget = Some(n);
-                                println!("{COLOR_DIM}thinking budget → {n} tokens{COLOR_RESET}");
-                            }
-                            Err(_) => {
+                        match ThinkingLevel::parse(&budget_str) {
+                            Some(b) => {
+                                config.thinking_budget = b;
+                                agent.thinking_budget = b;
+                                let _ =
+                                    crate::config::ProjectConfig::persist_thinking_budget(b);
                                 println!(
-                                    "{COLOR_YELLOW}usage: /thinking BUDGET (integer){COLOR_RESET}"
+                                    "{COLOR_DIM}thinking → {}{COLOR_RESET}",
+                                    ThinkingLevel::describe(b)
+                                );
+                            }
+                            None => {
+                                println!(
+                                    "{COLOR_YELLOW}usage: /thinking 0-5 | off|low|medium|high|xhigh|max | auto | <tokens>{COLOR_RESET}"
                                 );
                             }
                         }
@@ -8240,6 +9305,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     // Allow `/plugin install <name>` to resolve a
                     // marketplace slug to its install_url. If `url`
                     // already looks like a URL, this is a no-op.
+                    crate::marketplace::refresh_private().await;
                     let (effective_url, abort_msg) = resolve_plugin_install_target(&url);
                     if let Some(msg) = abort_msg {
                         println!("{COLOR_YELLOW}{msg}{COLOR_RESET}");
@@ -8625,6 +9691,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 )
                                 .with_max_iterations(config.max_iterations)
                                 .with_max_tokens(config.max_tokens)
+                                .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
                                 .with_permission_mode(perm_mode)
                                 .with_approver(approver.clone())
                                 .with_hooks(std::sync::Arc::new(config.hooks.clone()));
@@ -8711,6 +9779,8 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 )
                                 .with_max_iterations(config.max_iterations)
                                 .with_max_tokens(config.max_tokens)
+                                .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
                                 .with_permission_mode(perm_mode)
                                 .with_approver(approver.clone())
                                 .with_hooks(std::sync::Arc::new(config.hooks.clone()));
@@ -8822,6 +9892,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     }
                 }
                 SlashCommand::Cost { reset } => {
+                    if session_cost_for != session.id {
+                        session_cost_usd = session.cost_usd();
+                        session_cost_for = session.id.clone();
+                    }
                     if reset {
                         session_cost_usd = 0.0;
                         #[cfg(feature = "cost_bridge")]
@@ -9013,6 +10087,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         }
                     );
                     println!(
+                        "{COLOR_DIM}browser:    {}{COLOR_RESET}",
+                        crate::browser_cdp::doctor_summary()
+                    );
+                    println!(
                         "{COLOR_DIM}tools:      {} registered{COLOR_RESET}",
                         tool_registry.names().len()
                     );
@@ -9054,6 +10132,14 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         println!(
                             "{COLOR_DIM}permissions: {label} (auto = never prompt, ask = prompt on mutating tools, plan = read-only exploration; mutating tools blocked, linegated = approval routed to LINE chat — auto-active while LINE is paired, see chapter 21){COLOR_RESET}"
                         );
+                    } else if let Some(msg) = (match mode.as_str() {
+                        "auto" | "yolo" => Some(PermissionMode::Auto),
+                        "ask" | "default" => Some(PermissionMode::Ask),
+                        _ => None,
+                    })
+                    .and_then(crate::policy::permission_mode_refusal)
+                    {
+                        println!("{COLOR_DIM}{msg}{COLOR_RESET}");
                     } else {
                         match mode.as_str() {
                             "auto" | "yolo" => {
@@ -9130,6 +10216,9 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         ),
                     }
                 }
+                SlashCommand::PolicyStatus => {
+                    println!("{COLOR_DIM}{}{COLOR_RESET}", crate::policy::status_text());
+                }
                 SlashCommand::Sso { sub } => {
                     let active = crate::policy::active();
                     let policy = active.and_then(|a| a.policy.policies.sso.as_ref());
@@ -9191,7 +10280,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         let project_prefix = std::env::current_dir()
                             .map(|p| p.join(".thclaws/skills"))
                             .unwrap_or_default();
-                        let user_prefix = home.join(".config/thclaws/skills");
+                        let user_prefix = home.join(format!(".config/{}/skills", crate::profile::app_dir_name()));
                         let claude_prefix = home.join(".claude/skills");
 
                         let level_of = |dir: &std::path::Path| -> &str {
@@ -9238,7 +10327,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     let project_prefix = std::env::current_dir()
                         .map(|p| p.join(".thclaws/skills"))
                         .unwrap_or_default();
-                    let user_prefix = home.join(".config/thclaws/skills");
+                    let user_prefix = home.join(format!(".config/{}/skills", crate::profile::app_dir_name()));
                     let skill_level = |dir: &std::path::Path| -> &str {
                         if dir.starts_with(&project_prefix) {
                             "project"
@@ -9284,6 +10373,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     // or a `<repo>#<branch>:<subpath>` extension, install
                     // directly. Otherwise treat it as a marketplace name
                     // and look up the install_url from the catalogue.
+                    crate::marketplace::refresh_private().await;
                     let (effective_url, effective_name, abort_msg) =
                         resolve_skill_install_target(&git_url, name.as_deref());
                     if let Some(msg) = abort_msg {
@@ -9328,6 +10418,42 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             }
                             Err(e) => {
                                 println!("{COLOR_YELLOW}skill install failed: {e}{COLOR_RESET}");
+                            }
+                        }
+                    }
+                }
+                SlashCommand::SkillUpdate { name, project } => {
+                    crate::marketplace::refresh_private().await;
+                    let (url, _, abort_msg) = resolve_skill_install_target(&name, None);
+                    if let Some(msg) = abort_msg {
+                        println!("{COLOR_YELLOW}{msg}{COLOR_RESET}");
+                    } else {
+                        match crate::skills::update_from_url(&url, &name, project).await {
+                            Ok(report) => {
+                                for line in report {
+                                    println!("{COLOR_DIM}  {line}{COLOR_RESET}");
+                                }
+                                let refreshed = crate::skills::SkillStore::discover();
+                                skill_names = refreshed.skills.keys().cloned().collect();
+                                if let Some(handle) = &skill_store_handle {
+                                    if let Ok(mut store) = handle.lock() {
+                                        *store = refreshed;
+                                    }
+                                }
+                                refresh_repl_system_prompt(
+                                    &mut agent,
+                                    &mut system,
+                                    &factory_snapshot,
+                                    &tool_registry,
+                                    &config,
+                                    &cwd,
+                                    &skill_store_handle,
+                                    &mcp_clients,
+                                    &system_addendum,
+                                );
+                            }
+                            Err(e) => {
+                                println!("{COLOR_YELLOW}skill update failed: {e}{COLOR_RESET}");
                             }
                         }
                     }
@@ -9578,6 +10704,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     }
                 }
                 SlashCommand::SubagentInstall { arg, name, project } => {
+                    crate::marketplace::refresh_private().await;
                     let (effective_url, abort_msg) =
                         crate::agent_defs::resolve_subagent_install_target(&arg);
                     if let Some(msg) = abort_msg {
@@ -9929,6 +11056,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     }
                 }
                 SlashCommand::KmsUse(name) => {
+                    // Settle on the base's real name before anything is compared or
+                    // saved: `resolve` also finds a base by slug, and recording the
+                    // spelling that found it would attach one base under two names.
+                    let name = crate::kms::resolve(&name).map(|k| k.name).unwrap_or(name);
                     if crate::kms::resolve(&name).is_none() {
                         println!(
                             "{COLOR_YELLOW}no KMS named '{name}' (try /kms list or /kms new {name}){COLOR_RESET}"
@@ -9963,6 +11094,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     }
                 }
                 SlashCommand::KmsOff(name) => {
+                    // Settle on the base's real name before anything is compared or
+                    // saved: `resolve` also finds a base by slug, and recording the
+                    // spelling that found it would attach one base under two names.
+                    let name = crate::kms::resolve(&name).map(|k| k.name).unwrap_or(name);
                     let before = config.kms_active.len();
                     config.kms_active.retain(|n| n != &name);
                     if config.kms_active.len() == before {
@@ -10021,6 +11156,25 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             .unwrap_or_else(|_| std::path::PathBuf::from("."))
                             .join(&source)
                     };
+                    // A directory ingests every supported file under it.
+                    if source.is_dir() {
+                        match crate::kms::ingest_dir(&k, &source, force) {
+                            Ok(r) => {
+                                println!(
+                                    "{COLOR_GREEN}ingested {} → {}{COLOR_RESET}",
+                                    source.display(),
+                                    r.summary()
+                                );
+                                for (path, why) in r.skipped.iter().take(10) {
+                                    println!("{COLOR_DIM}  skipped {path}: {why}{COLOR_RESET}");
+                                }
+                            }
+                            Err(e) => println!(
+                                "{COLOR_YELLOW}directory ingest failed: {e}{COLOR_RESET}"
+                            ),
+                        }
+                        continue;
+                    }
                     match crate::kms::ingest(&k, &source, alias.as_deref(), force) {
                         Ok(r) => {
                             let verb = if r.overwrote { "replaced" } else { "ingested" };
@@ -10035,9 +11189,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 String::new()
                             };
                             println!(
-                                "{COLOR_DIM}{verb} → {} — {}{images}{cascade}{COLOR_RESET}",
+                                "{COLOR_DIM}{verb} → {} — {}{images}{cascade}{}{COLOR_RESET}",
                                 r.target.display(),
                                 r.summary,
+                                r.notes(),
                             );
                         }
                         Err(e) => {
@@ -10094,7 +11249,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             .unwrap_or_else(|_| std::path::PathBuf::from("."))
                             .join(&source)
                     };
-                    match crate::kms::ingest_pdf(&k, &source, alias.as_deref(), force).await {
+                    match crate::kms::ingest_pdf(&k, &source, alias.as_deref(), force, None).await {
                         Ok(r) => println!(
                             "{COLOR_DIM}ingested {} → {} — {}{COLOR_RESET}",
                             source.display(),
@@ -10180,31 +11335,97 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         println!("{COLOR_YELLOW}no KMS named '{name}'{COLOR_RESET}");
                         continue;
                     };
-                    #[cfg(feature = "kms_search_index")]
-                    {
-                        println!("{COLOR_DIM}/kms reindex {name} — rebuilding…{COLOR_RESET}");
-                        match crate::kms_search_index::full_rebuild(&k.root) {
-                            Ok(n) => println!(
-                                "{COLOR_GREEN}/kms reindex {name} — indexed {n} page(s){COLOR_RESET}"
-                            ),
-                            Err(e) => println!(
-                                "{COLOR_YELLOW}/kms reindex {name} failed: {e}{COLOR_RESET}"
-                            ),
+                    println!("{COLOR_DIM}/kms reindex {name} — rebuilding…{COLOR_RESET}");
+                    match crate::kms::reindex(&k) {
+                        Ok(r) => println!(
+                            "{COLOR_GREEN}/kms reindex {name} — {}{COLOR_RESET}",
+                            r.summary()
+                        ),
+                        Err(e) => {
+                            println!("{COLOR_YELLOW}/kms reindex {name} failed: {e}{COLOR_RESET}")
                         }
                     }
-                    #[cfg(not(feature = "kms_search_index"))]
-                    {
-                        let _ = k;
-                        println!(
-                            "{COLOR_YELLOW}/kms reindex requires the kms_search_index \
-                             feature; this binary was built without it. The released \
-                             thClaws binaries include it — `cargo install thclaws-core \
-                             --features kms_search_index` or use the official \
-                             release.{COLOR_RESET}"
-                        );
+                }
+                SlashCommand::KmsTrash(name) => match crate::kms_trash::apply_list(&name) {
+                    Ok(msg) => println!("{COLOR_DIM}{msg}{COLOR_RESET}"),
+                    Err(e) => println!("{COLOR_YELLOW}/kms trash: {e}{COLOR_RESET}"),
+                },
+                SlashCommand::KmsRestore { name, page } => {
+                    match crate::kms_trash::apply_restore(&name, page.as_deref()) {
+                        Ok(msg) => println!("{COLOR_GREEN}{msg}{COLOR_RESET}"),
+                        Err(e) => println!("{COLOR_YELLOW}/kms restore: {e}{COLOR_RESET}"),
                     }
                 }
                 // M6.25 BUG #3: lint (CLI).
+                SlashCommand::KmsEntry { name, set, clear } => {
+                    let Some(kname) = name.or_else(|| config.kms_active.last().cloned()) else {
+                        println!(
+                            "{COLOR_YELLOW}/kms entry: no KMS attached — run `/kms use <name>` or pass a name.{COLOR_RESET}"
+                        );
+                        continue;
+                    };
+                    match crate::kms::apply_entry(&kname, set.as_deref(), clear) {
+                        Ok(msg) => println!("{COLOR_DIM}{msg}{COLOR_RESET}"),
+                        Err(e) => println!("{COLOR_YELLOW}/kms entry: {e}{COLOR_RESET}"),
+                    }
+                }
+                SlashCommand::KmsVerify {
+                    name,
+                    llm,
+                    stale_days,
+                    page,
+                    fix,
+                    ground,
+                } => {
+                    let Some(kname) = name.or_else(|| config.kms_active.last().cloned()) else {
+                        println!(
+                            "{COLOR_YELLOW}/kms verify: no KMS attached — run `/kms use <name>` or pass a name.{COLOR_RESET}"
+                        );
+                        continue;
+                    };
+                    let opts = crate::kms_verify::VerifyOptions {
+                        stale_days: stale_days
+                            .unwrap_or(crate::kms_verify::DEFAULT_STALE_DAYS),
+                        page,
+                        llm,
+                        fix,
+                        ground,
+                    };
+                    // Same reason as `/kms link --llm`: the CLI's boot
+                    // provider moved into the Agent, so re-derive one.
+                    let verify_provider: Option<Arc<dyn Provider>> = if llm {
+                        match build_provider(&config) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                println!(
+                                    "{COLOR_YELLOW}/kms verify --llm: provider unavailable: {e}{COLOR_RESET}"
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if llm {
+                        println!(
+                            "{COLOR_DIM}/kms verify {kname} --llm: auditing with `{}`…{COLOR_RESET}",
+                            config.model
+                        );
+                    }
+                    match crate::kms_verify::run(
+                        &kname,
+                        &opts,
+                        verify_provider,
+                        &config.model,
+                        std::time::Duration::from_secs(180),
+                        &crate::cancel::CancelToken::new(),
+                    )
+                    .await
+                    {
+                        Ok(msg) => println!("{msg}"),
+                        Err(e) => println!("{COLOR_YELLOW}/kms verify failed: {e}{COLOR_RESET}"),
+                    }
+                }
                 SlashCommand::KmsLint(name) => {
                     let Some(k) = crate::kms::resolve(&name) else {
                         println!("{COLOR_YELLOW}no KMS named '{name}'{COLOR_RESET}");
@@ -10368,6 +11589,20 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         }
                     }
                 }
+                SlashCommand::KmsRename { old, new } => match crate::kms::rename(&old, &new) {
+                    Ok(r) => {
+                        for n in config.kms_active.iter_mut() {
+                            if *n == old {
+                                *n = new.clone();
+                            }
+                        }
+                        println!(
+                            "{COLOR_DIM}renamed KMS '{old}' → '{new}' ({}){COLOR_RESET}",
+                            r.root.display()
+                        );
+                    }
+                    Err(e) => println!("{COLOR_YELLOW}/kms rename failed: {e}{COLOR_RESET}"),
+                },
                 SlashCommand::KmsDrop { name, force } => {
                     let Some(k) = crate::kms::resolve(&name) else {
                         println!("{COLOR_YELLOW}no KMS named '{name}'{COLOR_RESET}");
@@ -10388,10 +11623,11 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         match crate::kms::remove(&name) {
                             Ok(report) => {
                                 println!(
-                                    "{COLOR_DIM}deleted KMS '{name}' ({} page(s), {} source(s)) from {}.{COLOR_RESET}",
+                                    "{COLOR_DIM}dropped KMS '{name}' ({} page(s), {} source(s)). It is kept for {} days — `/kms restore {}` brings it back.{COLOR_RESET}",
                                     report.pages_removed,
                                     report.sources_removed,
-                                    report.root.display()
+                                    crate::kms_trash::KEEP_DAYS,
+                                    quote_slash_arg(&name)
                                 );
                                 // Detach if it was attached to this session.
                                 if let Some(pos) =
@@ -10729,26 +11965,48 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     max_iter,
                     score_threshold_pct,
                     max_pages,
-                    budget_tokens: _,
                     budget_time_secs,
+                    max_notes,
+                    novelty_pct,
+                    append,
+                    dry_run,
+                    legacy,
+                    digest_model,
+                    language,
                 } => {
-                    let mut cfg = crate::research::JobConfig::default();
-                    cfg.kms_target = kms_target;
-                    if let Some(v) = min_iter {
-                        cfg.min_iter = v;
-                    }
-                    if let Some(v) = max_iter {
-                        cfg.max_iter = v;
-                    }
-                    if let Some(pct) = score_threshold_pct {
-                        cfg.score_threshold = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                    }
-                    if let Some(v) = max_pages {
-                        cfg.max_pages = v;
-                    }
-                    if let Some(secs) = budget_time_secs {
-                        cfg.time_budget = std::time::Duration::from_secs(secs);
-                    }
+                    let cfg = crate::research::JobConfig::from_flags(crate::research::StartFlags {
+                        kms_target,
+                        min_iter,
+                        max_iter,
+                        score_threshold_pct,
+                        max_pages,
+                        budget_time_secs,
+                        max_notes,
+                        novelty_pct,
+                        append,
+                        dry_run,
+                        legacy,
+                        digest_model,
+                        // Disk is what the sidebar checkbox writes; memory is what `/kms use`
+                        // updates. Prefer disk so a checkbox tick counts, fall back to memory.
+                        language,
+                        attached_kms: crate::config::ProjectConfig::load()
+                            .and_then(|c| c.kms.map(|k| k.active))
+                            .unwrap_or_else(|| config.kms_active.clone()),
+                    });
+                    let target_desc = match &cfg.kms_target {
+                        Some(k) => format!("into KMS '{k}'"),
+                        None => "into a new KMS named from the query (attach one or pass --kms to build on an existing graph)".to_string(),
+                    };
+                    let target_desc = format!(
+                        "{target_desc} · worker model: {}",
+                        cfg.digest_model.as_deref().unwrap_or("(your current model)")
+                    );
+                    let digest_provider = cfg.digest_model.as_ref().and_then(|dm| {
+                        let mut c2 = config.clone();
+                        c2.model = dm.clone();
+                        build_provider(&c2).ok()
+                    });
                     let provider = match build_provider(&config) {
                         Ok(p) => p,
                         Err(e) => {
@@ -10757,10 +12015,10 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         }
                     };
                     let model = config.model.clone();
-                    match crate::research::start(query.clone(), cfg, provider, model).await {
+                    match crate::research::start(query.clone(), cfg, provider, model, digest_provider).await {
                         Ok(id) => {
                             println!(
-                                "{COLOR_DIM}[research started: id={id}] {COLOR_RESET}query: {query}\n  \
+                                "{COLOR_DIM}[research started: id={id}] {COLOR_RESET}query: {query}\n  {target_desc}\n  \
                                  check progress: /research status {id}\n  \
                                  stream result:  /research show {id}\n  \
                                  block till done: /research wait {id}\n  \
@@ -10770,6 +12028,65 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                         Err(e) => println!("{COLOR_YELLOW}/research start failed: {e}{COLOR_RESET}"),
                     }
                 }
+                SlashCommand::ResearchRefresh {
+                    kms,
+                    slugs,
+                    all,
+                    older_than_days,
+                    digest_model,
+                    language,
+                } => {
+                    let attached: Vec<String> = crate::config::ProjectConfig::load()
+                        .and_then(|c| c.kms.map(|k| k.active))
+                        .unwrap_or_else(|| config.kms_active.clone());
+                    let Some(kms) = kms.or_else(|| attached.last().cloned()) else {
+                        println!("{COLOR_YELLOW}/research refresh: no KMS given and none attached — /research refresh <kms> <slug>{COLOR_RESET}");
+                        continue;
+                    };
+                    let cfg = crate::research::JobConfig::from_flags(crate::research::StartFlags {
+                        kms_target: Some(kms.clone()),
+                        digest_model,
+                        language,
+                        ..Default::default()
+                    });
+                    let digest_provider = cfg.digest_model.as_ref().and_then(|dm| {
+                        let mut c2 = config.clone();
+                        c2.model = dm.clone();
+                        build_provider(&c2).ok()
+                    });
+                    let provider = match build_provider(&config) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            println!("{COLOR_YELLOW}/research refresh: provider unavailable: {e}{COLOR_RESET}");
+                            continue;
+                        }
+                    };
+                    let _ = all;
+                    match crate::research::start_refresh(
+                        kms.clone(),
+                        slugs,
+                        older_than_days.unwrap_or(30),
+                        cfg,
+                        provider,
+                        config.model.clone(),
+                        digest_provider,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(ids) => {
+                            println!(
+                                "{COLOR_DIM}[research refresh queued: {} note(s) in KMS '{kms}']{COLOR_RESET}",
+                                ids.len()
+                            );
+                            for (id, slug) in ids {
+                                println!("  {id}  → {slug}");
+                            }
+                            println!("{COLOR_DIM}  runs one after another; /research list to follow{COLOR_RESET}");
+                        }
+                        Err(e) => println!("{COLOR_YELLOW}/research refresh failed: {e}{COLOR_RESET}"),
+                    }
+                }
                 SlashCommand::ResearchList => {
                     let jobs = crate::research::manager().list();
                     if jobs.is_empty() {
@@ -10777,10 +12094,11 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     } else {
                         for j in jobs {
                             println!(
-                                "{}  {} {}  iter={}/{}  src={}  score={}  query={}",
+                                "{}  {} {}  ⏱{}  iter={}/{}  src={}  score={}  query={}",
                                 j.id,
                                 j.status.as_str(),
                                 j.phase,
+                                j.elapsed_str(),
                                 j.iterations_done,
                                 j.kms_target.as_deref().unwrap_or("(auto)"),
                                 j.source_count,
@@ -10805,9 +12123,12 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                                 let parts: Vec<&str> = path.splitn(2, '/').collect();
                                 if parts.len() == 2 {
                                     if let Some(kref) = crate::kms::resolve(parts[0]) {
-                                        let page_path = kref
-                                            .pages_dir()
-                                            .join(parts[1]);
+                                        // v2 `--dry-run` reports `runs/<file>` (KMS root).
+                                        let page_path = if parts[1].starts_with("runs/") {
+                                            kref.root.join(parts[1])
+                                        } else {
+                                            kref.pages_dir().join(parts[1])
+                                        };
                                         match std::fs::read_to_string(&page_path) {
                                             Ok(body) => println!("{body}"),
                                             Err(e) => println!(
@@ -11348,6 +12669,19 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     };
                     let _ = crate::deploy_client::run(args).await;
                 }
+                SlashCommand::PublishApp { path } => {
+                    let cloud_cfg = crate::config::ProjectConfig::load()
+                        .and_then(|c| c.cloud.clone());
+                    for line in crate::cloud::cmd::publish_app_lines(
+                        &path,
+                        None,
+                        cloud_cfg.as_ref(),
+                    )
+                    .await
+                    {
+                        println!("{COLOR_DIM}{line}{COLOR_RESET}");
+                    }
+                }
                 SlashCommand::Cloud(sub) => {
                     let cloud_cfg = crate::config::ProjectConfig::load()
                         .and_then(|c| c.cloud.clone());
@@ -11406,6 +12740,12 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             )
                             .await
                             {
+                                println!("{line}");
+                            }
+                        }
+                        CloudSlash::Doctor => {
+                            let url = crate::cloud::resolve_cloud_url(None, cloud_cfg.as_ref());
+                            for line in crate::cloud::browser_login::doctor_lines(&url).await {
                                 println!("{line}");
                             }
                         }
@@ -12063,6 +13403,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
         let _ = std::io::stdout().flush();
         let turn_start = std::time::Instant::now();
         repl_cancel.reset();
+        crate::gateway_turn::set_session(&session.id);
         let mut stream = Box::pin(agent.run_turn(line.to_string()));
         let mut _cancelled = false;
         let mut last_was_thinking = false;
@@ -12088,6 +13429,20 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     println!("{COLOR_RESET}\n{COLOR_YELLOW}[cancelled by Ctrl-C]{COLOR_RESET}");
                     repl_cancel.cancel();
                     drop(stream);
+                    // The calls finished before the stop were billed.
+                    let partial = agent.partial_turn_usage();
+                    if partial.prompt_tokens() > 0 || partial.output_tokens > 0 {
+                        let line = book_repl_turn(
+                            &config,
+                            &mut session,
+                            &mut session_cost_usd,
+                            &mut session_cost_for,
+                            &partial,
+                            turn_start.elapsed(),
+                            Some("stopped"),
+                        );
+                        println!("{COLOR_DIM}{line}{COLOR_RESET}");
+                    }
                     break;
                 }
                 Some(msgs) = inbox_rx.recv(), if team_enabled => {
@@ -12337,70 +13692,24 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             lead_log!("\n{COLOR_YELLOW}[hit max_iterations]{COLOR_RESET}\n");
                         }
                     }
-                    // Show token usage + elapsed turn duration.
-                    let cache_info = match (
-                        usage.cache_creation_input_tokens,
-                        usage.cache_read_input_tokens,
-                    ) {
-                        (Some(c), Some(r)) if c > 0 || r > 0 => {
-                            format!(" · cache: +{}w/{}r", c, r)
-                        }
-                        _ => String::new(),
-                    };
-                    let elapsed = format_duration(turn_start.elapsed());
-                    // Cost: convert provider Usage → catalogue TokenUsage
-                    // (different field names, same numbers), then look up
-                    // the active model's pricing. Unknown / tier-billed
-                    // models return None — we just skip the cost suffix.
-                    let token_usage = crate::model_catalogue::TokenUsage {
-                        prompt_tokens: usage.input_tokens,
-                        completion_tokens: usage.output_tokens,
-                        cached_input_tokens: usage.cache_read_input_tokens.unwrap_or(0),
-                        cache_creation_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
-                        reasoning_tokens: usage.reasoning_output_tokens.unwrap_or(0),
-                    };
-                    let catalogue = crate::model_catalogue::EffectiveCatalogue::load();
-                    if let Some(c) = catalogue.compute_cost_usd(&config.model, &token_usage) {
-                        session_cost_usd += c;
-                    }
+                    // Show token usage + elapsed turn duration, and book it.
+                    let line = book_repl_turn(
+                        &config,
+                        &mut session,
+                        &mut session_cost_usd,
+                        &mut session_cost_for,
+                        &usage,
+                        turn_start.elapsed(),
+                        None,
+                    );
                     // Push the running total to the Cardputer display.
                     // Send fails silently when no device is paired —
                     // we don't want a missing buddy to disrupt the REPL.
                     #[cfg(feature = "cost_bridge")]
                     let _ = cost_bridge.tx_cost.send(session_cost_usd);
-                    let cost_str = if session_cost_usd > 0.0 {
-                        format!(" · ${:.4} session", session_cost_usd)
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "\n{COLOR_DIM}[tokens: {}in/{}out{} · {}{}]{COLOR_RESET}",
-                        usage.input_tokens, usage.output_tokens, cache_info, elapsed, cost_str
-                    );
-                    lead_log!(
-                        "\n{COLOR_DIM}[tokens: {}in/{}out{} · {}{}]{COLOR_RESET}\n",
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        cache_info,
-                        elapsed,
-                        cost_str
-                    );
+                    println!("\n{COLOR_DIM}{line}{COLOR_RESET}");
+                    lead_log!("\n{COLOR_DIM}{line}{COLOR_RESET}\n");
                     let _ = std::io::stdout().flush();
-
-                    // Record usage to .thclaws/usage/.
-                    let provider_name = config.detect_provider().unwrap_or("unknown");
-                    let usage_tracker =
-                        crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path());
-                    usage_tracker.record(provider_name, &config.model, &usage);
-                    if let Ok(cwd) = std::env::current_dir() {
-                        crate::usage::append_usage_ledger(
-                            &cwd,
-                            "main",
-                            provider_name,
-                            &config.model,
-                            &usage,
-                        );
-                    }
 
                     // Auto-save the session after each completed turn.
                     if let Some(store) = &session_store {
@@ -12413,6 +13722,20 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                 Err(e) => {
                     println!("{COLOR_RESET}\n{COLOR_YELLOW}error: {e}{COLOR_RESET}");
                     lead_log!("{COLOR_RESET}\n{COLOR_YELLOW}error: {e}{COLOR_RESET}\n");
+                    drop(stream);
+                    let partial = agent.partial_turn_usage();
+                    if partial.prompt_tokens() > 0 || partial.output_tokens > 0 {
+                        let line = book_repl_turn(
+                            &config,
+                            &mut session,
+                            &mut session_cost_usd,
+                            &mut session_cost_for,
+                            &partial,
+                            turn_start.elapsed(),
+                            Some("failed"),
+                        );
+                        println!("{COLOR_DIM}{line}{COLOR_RESET}");
+                    }
                     break;
                 }
             }
@@ -12451,6 +13774,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
     // Kill any teammate processes spawned by this session.
     // M6.34 TEAM3: scoped to this lead's team_dir.
     crate::team::kill_my_teammates();
+    crate::audit::shutdown();
     println!("{COLOR_DIM}bye{COLOR_RESET}");
     Ok(())
 }
@@ -12459,11 +13783,231 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// `--allowed-tools ''` parses to `Some([""])` (app.rs splits the
-    /// empty string), which must mean "nothing survives" — the case
-    /// `scripts/changelog-stub.sh` relies on to get a tool-free
-    /// one-shot generation.
     #[test]
+    fn print_exit_codes() {
+        use super::print_exit as x;
+        assert_eq!(print_exit_code(None, false, false), x::OK);
+        assert_eq!(print_exit_code(Some("end_turn"), false, false), x::OK);
+        assert_eq!(
+            print_exit_code(Some("max_iterations"), false, false),
+            x::MAX_ITERATIONS
+        );
+        assert_eq!(
+            print_exit_code(Some("degenerate_tool_loop"), false, false),
+            x::TOOL_LOOP
+        );
+        assert_eq!(
+            print_exit_code(Some("max_iterations"), true, false),
+            x::TIMEOUT
+        );
+        assert_eq!(print_exit_code(None, true, true), x::ERROR);
+    }
+
+    /// A KMS name may contain spaces — the sidebar creates them — and
+    /// `/kms drop` took only the first token, so deleting "Age of
+    /// Abundance" from the sidebar tried to delete a KMS called "Age"
+    /// and reported that it did not exist. The name is whatever is left
+    /// once the flags are removed, quoted or not.
+    #[test]
+    fn kms_drop_keeps_a_name_that_has_spaces() {
+        for line in [
+            "drop Age of Abundance --force",
+            "drop \"Age of Abundance\" --force",
+            "drop --force 'Age of Abundance'",
+        ] {
+            let SlashCommand::KmsDrop { name, force } = parse_kms_subcommand(line) else {
+                panic!("not a drop command: {line}");
+            };
+            assert_eq!(name, "Age of Abundance", "from: {line}");
+            assert!(force, "from: {line}");
+        }
+
+        // A plain name and the dry-run default still behave.
+        let SlashCommand::KmsDrop { name, force } = parse_kms_subcommand("drop notes") else {
+            panic!("not a drop command");
+        };
+        assert_eq!(name, "notes");
+        assert!(!force);
+
+        assert!(matches!(
+            parse_kms_subcommand("drop --force"),
+            SlashCommand::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_kms_subcommand("drop notes --nope"),
+            SlashCommand::Unknown(_)
+        ));
+    }
+
+    /// Every `/kms` subcommand that takes a KMS name must take one with
+    /// spaces in it. They all split on whitespace, so "Age of Abundance"
+    /// became "Age" — silently, for eleven of them, and `/kms dump` wrote
+    /// the rest of the name into the note it filed in the wrong place.
+    #[test]
+    fn every_kms_subcommand_keeps_a_spaced_name_whole() {
+        let _h = crate::research::test_helpers::scoped_home();
+        crate::kms::create("Age of Abundance", crate::kms::KmsScope::Project).unwrap();
+        let name = "Age of Abundance";
+
+        // Typed bare: the run of words that names an existing KMS is the name.
+        match parse_kms_subcommand("dump Age of Abundance note to self") {
+            SlashCommand::KmsDump { name: n, text } => {
+                assert_eq!(n, name);
+                assert_eq!(text, "note to self");
+            }
+            other => panic!("dump: {other:?}"),
+        }
+        match parse_kms_subcommand("search Age of Abundance ค่าครองชีพ \"exact phrase\"")
+        {
+            SlashCommand::KmsSearch {
+                name: n,
+                query,
+                is_pattern,
+            } => {
+                assert_eq!(n, name);
+                assert_eq!(query, "ค่าครองชีพ \"exact phrase\"", "query kept verbatim");
+                assert!(!is_pattern);
+            }
+            other => panic!("search: {other:?}"),
+        }
+        match parse_kms_subcommand("file-answer Age of Abundance My Title") {
+            SlashCommand::KmsFileAnswer { name: n, title } => {
+                assert_eq!(n, name);
+                assert_eq!(title, "My Title");
+            }
+            other => panic!("file-answer: {other:?}"),
+        }
+        // Quoted works whether or not the KMS exists yet.
+        match parse_kms_subcommand("dump \"Not Yet Made\" some text") {
+            SlashCommand::KmsDump { name: n, text } => {
+                assert_eq!(n, "Not Yet Made");
+                assert_eq!(text, "some text");
+            }
+            other => panic!("quoted dump: {other:?}"),
+        }
+        // Name + flags.
+        for line in [
+            "verify Age of Abundance --fix",
+            "wrap-up Age of Abundance",
+            "maintain Age of Abundance --apply",
+            "link Age of Abundance --apply",
+            "entry Age of Abundance",
+            "consolidate Age of Abundance",
+        ] {
+            let rendered = format!("{:?}", parse_kms_subcommand(line));
+            assert!(
+                rendered.contains("Age of Abundance"),
+                "`{line}` lost the name: {rendered}"
+            );
+            assert!(!rendered.contains("Unknown"), "`{line}`: {rendered}");
+        }
+        // The subcommands that take the whole line as the name must accept
+        // it quoted as well as bare — quoting is what the others need, so it
+        // cannot be the thing that breaks these.
+        for sub in ["use", "off", "show", "lint", "reindex"] {
+            for line in [
+                format!("{sub} Age of Abundance"),
+                format!("{sub} \"Age of Abundance\""),
+                format!("{sub} 'Age of Abundance'"),
+            ] {
+                let rendered = format!("{:?}", parse_kms_subcommand(&line));
+                assert!(
+                    rendered.contains("(\"Age of Abundance\")"),
+                    "`{line}` → {rendered}"
+                );
+            }
+        }
+        // A bare lower-case name is found loosely and comes back canonical.
+        match parse_kms_subcommand("dump age of abundance remember this") {
+            SlashCommand::KmsDump { name: n, text } => {
+                assert_eq!(n, name);
+                assert_eq!(text, "remember this");
+            }
+            other => panic!("loose dump: {other:?}"),
+        }
+        // …but never at the expense of a base the first word names exactly:
+        // "notes my" must not be pulled into a base called "Notes My".
+        crate::kms::create("notes", crate::kms::KmsScope::Project).unwrap();
+        crate::kms::create("Notes My", crate::kms::KmsScope::Project).unwrap();
+        match parse_kms_subcommand("dump notes my idea") {
+            SlashCommand::KmsDump { name: n, text } => {
+                assert_eq!((n.as_str(), text.as_str()), ("notes", "my idea"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A one-word name is untouched.
+        match parse_kms_subcommand("dump notes hello world") {
+            SlashCommand::KmsDump { name: n, text } => {
+                assert_eq!((n.as_str(), text.as_str()), ("notes", "hello world"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Two names cannot be told apart without quotes, so the GUI quotes
+    /// them — and the parser has to honour that rather than splitting on
+    /// every space.
+    #[test]
+    fn kms_rename_round_trips_quoted_names() {
+        let line = format!(
+            "rename {} {}",
+            quote_slash_arg("Age of Abundance"),
+            quote_slash_arg("ยุคใหม่ ของความรู้")
+        );
+        let SlashCommand::KmsRename { old, new } = parse_kms_subcommand(&line) else {
+            panic!("not a rename command: {line}");
+        };
+        assert_eq!(old, "Age of Abundance");
+        assert_eq!(new, "ยุคใหม่ ของความรู้");
+
+        // A name carrying a double quote falls back to single quoting.
+        let line = format!("rename {} b", quote_slash_arg("say \"hi\""));
+        let SlashCommand::KmsRename { old, new } = parse_kms_subcommand(&line) else {
+            panic!("not a rename command: {line}");
+        };
+        assert_eq!(old, "say \"hi\"");
+        assert_eq!(new, "b");
+    }
+
+    #[test]
+    fn parse_kms_verify_reads_every_flag() {
+        let SlashCommand::KmsVerify {
+            name,
+            llm,
+            stale_days,
+            page,
+            fix,
+            ground,
+        } = parse_kms_subcommand("verify notes --llm --fix --stale-days 30 --page deepseek.md")
+        else {
+            panic!("not a verify command");
+        };
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(llm && fix);
+        assert_eq!(stale_days, Some(30));
+        assert_eq!(page.as_deref(), Some("deepseek"), "the .md is dropped");
+
+        // Bare form: the name falls back to the attached KMS, flags off.
+        assert!(!ground);
+        // `--ground` needs the auditor, so it turns it on.
+        assert!(matches!(
+            parse_kms_subcommand("verify notes --ground"),
+            SlashCommand::KmsVerify {
+                llm: true,
+                ground: true,
+                ..
+            }
+        ));
+        let SlashCommand::KmsVerify { name, llm, fix, .. } = parse_kms_subcommand("verify") else {
+            panic!("not a verify command");
+        };
+        assert!(name.is_none() && !llm && !fix);
+        assert!(matches!(
+            parse_kms_subcommand("verify --nope"),
+            SlashCommand::Unknown(_)
+        ));
+    }
+
     /// The agent/* SDK bridge is a SECOND registry, built fresh in
     /// `build_provider`. The operator's lists were only ever applied to
     /// the agent's own registry, so a run restricted to `Read` still
@@ -12492,6 +14036,10 @@ mod tests {
         assert!(kept.iter().any(|n| *n == "Read"), "unrelated tools survive");
     }
 
+    /// `--allowed-tools ''` parses to `Some([""])` (app.rs splits the
+    /// empty string), which must mean "nothing survives" — the case
+    /// `scripts/changelog-stub.sh` relies on to get a tool-free
+    /// one-shot generation.
     #[test]
     fn tool_filters_govern_task_and_workflow_run() {
         let empty_allow = vec![String::new()];
@@ -13126,8 +14674,14 @@ mod tests {
                 max_iter: None,
                 score_threshold_pct: None,
                 max_pages: None,
-                budget_tokens: None,
                 budget_time_secs: None,
+                max_notes: None,
+                novelty_pct: None,
+                append: false,
+                dry_run: false,
+                legacy: false,
+                digest_model: None,
+                language: None,
             })
         );
 
@@ -13141,8 +14695,14 @@ mod tests {
                 max_iter: None,
                 score_threshold_pct: None,
                 max_pages: None,
-                budget_tokens: None,
                 budget_time_secs: None,
+                max_notes: None,
+                novelty_pct: None,
+                append: false,
+                dry_run: false,
+                legacy: false,
+                digest_model: None,
+                language: None,
             })
         );
 
@@ -13158,8 +14718,14 @@ mod tests {
                 max_iter: Some(10),
                 score_threshold_pct: Some(85),
                 max_pages: None,
-                budget_tokens: None,
                 budget_time_secs: None,
+                max_notes: None,
+                novelty_pct: None,
+                append: false,
+                dry_run: false,
+                legacy: false,
+                digest_model: None,
+                language: None,
             })
         );
 
@@ -13173,8 +14739,14 @@ mod tests {
                 max_iter: None,
                 score_threshold_pct: Some(75),
                 max_pages: None,
-                budget_tokens: None,
                 budget_time_secs: None,
+                max_notes: None,
+                novelty_pct: None,
+                append: false,
+                dry_run: false,
+                legacy: false,
+                digest_model: None,
+                language: None,
             })
         );
 
@@ -13188,10 +14760,71 @@ mod tests {
                 max_iter: None,
                 score_threshold_pct: None,
                 max_pages: None,
-                budget_tokens: None,
                 budget_time_secs: Some(300),
+                max_notes: None,
+                novelty_pct: None,
+                append: false,
+                dry_run: false,
+                legacy: false,
+                digest_model: None,
+                language: None,
             })
         );
+
+        // An UNKNOWN flag still falls through into the query — that is
+        // deliberate, so `/research --opinion of the user` researches
+        // the phrase rather than erroring.
+        match parse_slash("/research --opinion of the user") {
+            Some(SlashCommand::ResearchStart { query, .. }) => {
+                assert_eq!(query, "--opinion of the user");
+            }
+            other => panic!("unknown flag should fall through, got {other:?}"),
+        }
+
+        // A KNOWN flag with a bad value must NOT take that path. Pre-fix
+        // it did: parsing stopped and the flag text was prepended to the
+        // query, so `--max-notes 30` silently researched the string
+        // "--max-notes 30 thai labour law" instead of setting 30 notes.
+        for bad in [
+            "/research --max-notes 0 thai labour law",
+            "/research --max-notes abc thai labour law",
+            "/research --novelty 500 thai labour law",
+            "/research --novelty abc thai labour law",
+            "/research --max-iter abc thai labour law",
+            "/research --budget-time nope thai labour law",
+        ] {
+            match parse_slash(bad) {
+                Some(SlashCommand::Unknown(msg)) => {
+                    assert!(
+                        msg.contains("invalid value"),
+                        "{bad}: expected a usage error, got {msg}"
+                    );
+                }
+                other => panic!("{bad}: expected Unknown, got {other:?}"),
+            }
+        }
+
+        // --novelty takes EITHER a 0.0-1.0 fraction or a 0-100 percent,
+        // so `5` is a valid 5% and must not be mistaken for out-of-range.
+        for (arg, want) in [("0.35", 35u32), ("5", 5), ("100", 100), ("1", 100)] {
+            match parse_slash(&format!("/research --novelty {arg} q")) {
+                Some(SlashCommand::ResearchStart { novelty_pct, .. }) => {
+                    assert_eq!(novelty_pct, Some(want), "--novelty {arg}");
+                }
+                other => panic!("--novelty {arg} rejected: {other:?}"),
+            }
+        }
+
+        // The documented default (30) and the pipeline ceiling (50) must
+        // both be reachable — the old 1..=20 gate made neither settable.
+        for n in [1u32, 30, crate::research::plan::HARD_MAX_NOTES] {
+            match parse_slash(&format!("/research --max-notes {n} q")) {
+                Some(SlashCommand::ResearchStart { max_notes, .. }) => {
+                    assert_eq!(max_notes, Some(n), "--max-notes {n} should be accepted");
+                }
+                other => panic!("--max-notes {n} rejected: {other:?}"),
+            }
+        }
 
         // status / show / cancel / wait
         assert_eq!(
@@ -13234,6 +14867,29 @@ mod tests {
             parse_slash("/research --kms foo"),
             Some(SlashCommand::Unknown(_))
         ));
+        // refresh: one positional = slug in the attached KMS; two = kms + slug
+        assert_eq!(
+            parse_slash("/research refresh overtime-pay"),
+            Some(SlashCommand::ResearchRefresh {
+                kms: None,
+                slugs: vec!["overtime-pay".into()],
+                all: false,
+                older_than_days: None,
+                digest_model: None,
+                language: None,
+            })
+        );
+        assert_eq!(
+            parse_slash("/research refresh labour --all --older-than 14d --lang en"),
+            Some(SlashCommand::ResearchRefresh {
+                kms: Some("labour".into()),
+                slugs: vec![],
+                all: true,
+                older_than_days: Some(14),
+                digest_model: None,
+                language: Some("en".into()),
+            })
+        );
 
         // Unicode query (Thai) preserved
         if let Some(SlashCommand::ResearchStart { query, .. }) =
@@ -13430,7 +15086,18 @@ mod tests {
     #[test]
     fn parse_slash_new_commands() {
         assert_eq!(parse_slash("/tasks"), Some(SlashCommand::Tasks));
-        assert_eq!(parse_slash("/todo"), Some(SlashCommand::Tasks));
+        assert_eq!(
+            parse_slash("/todo"),
+            Some(SlashCommand::Todo { clear: false })
+        );
+        assert_eq!(
+            parse_slash("/todo clear"),
+            Some(SlashCommand::Todo { clear: true })
+        );
+        assert!(matches!(
+            parse_slash("/todo nuke"),
+            Some(SlashCommand::Unknown(_))
+        ));
         assert_eq!(parse_slash("/context"), Some(SlashCommand::Context));
         assert_eq!(parse_slash("/version"), Some(SlashCommand::Version));
         assert_eq!(parse_slash("/v"), Some(SlashCommand::Version));
@@ -13507,6 +15174,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_skill_update() {
+        assert_eq!(
+            parse_slash("/skill update thai-text-image"),
+            Some(SlashCommand::SkillUpdate {
+                name: "thai-text-image".into(),
+                project: true,
+            })
+        );
+        assert_eq!(
+            parse_slash("/skill update --user thai-text-image"),
+            Some(SlashCommand::SkillUpdate {
+                name: "thai-text-image".into(),
+                project: false,
+            })
+        );
+        assert!(matches!(
+            parse_slash("/skill update"),
+            Some(SlashCommand::Unknown(_))
+        ));
+    }
+
+    #[test]
     fn parse_slash_mcp_marketplace() {
         assert_eq!(
             parse_slash("/mcp marketplace"),
@@ -13579,6 +15268,67 @@ mod tests {
         assert!(!looks_like_url("skill-creator"));
         assert!(!looks_like_url("frontend-design"));
         assert!(!looks_like_url("webapp-testing"));
+    }
+
+    /// dev-plan/64 P5.8: the slash popup offers these by name, so
+    /// every one of them has to be a subcommand the parser actually
+    /// has. A catalogue entry for a subcommand that does not exist is
+    /// a menu item that fails when it is picked.
+    ///
+    /// Each is tried at more than one arity, because they do not share
+    /// one — `list` takes nothing, `show` takes an id, `restore` takes
+    /// a base and maybe a page — and the claim being tested is only
+    /// that the *word* is recognised, not that any particular usage is.
+    #[test]
+    fn every_catalogued_subcommand_parses() {
+        let subs: Vec<&str> = built_in_commands()
+            .iter()
+            .map(|c| c.name)
+            .filter(|n| n.contains(' '))
+            .collect();
+        assert!(
+            subs.len() > 20,
+            "the catalogue lost its subcommands: {subs:?}"
+        );
+        for name in subs {
+            let (head, sub) = name.split_once(' ').expect("filtered on a space");
+            let arities = [
+                sub.to_string(),
+                format!("{sub} nb"),
+                format!("{sub} nb page"),
+            ];
+            match head {
+                "kms" => {
+                    let recognised = arities.iter().any(|a| {
+                        !matches!(
+                            parse_kms_subcommand(a),
+                            SlashCommand::Unknown(ref m) if m.starts_with("unknown kms subcommand")
+                        )
+                    });
+                    assert!(
+                        recognised,
+                        "/{name} is in the popup but the parser has no `{sub}`"
+                    );
+                }
+                "research" => {
+                    // An unrecognised research subcommand falls through
+                    // into the query, so `Unknown` is not the tell —
+                    // `ResearchStart` is. A popup entry that quietly
+                    // researches the word "refresh" is the bug here.
+                    let recognised = arities.iter().any(|a| {
+                        !matches!(
+                            parse_research_subcommand(a),
+                            SlashCommand::ResearchStart { .. }
+                        )
+                    });
+                    assert!(
+                        recognised,
+                        "/{name} is in the popup but falls through into a query at every arity"
+                    );
+                }
+                other => panic!("catalogue has an unexpected multi-word head: {other}"),
+            }
+        }
     }
 
     #[test]
@@ -14649,6 +16399,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_slash_index_routes_to_folder_indexer() {
+        assert_eq!(
+            parse_slash("/index --language=th articles"),
+            Some(SlashCommand::Agent {
+                name: "folder-indexer".into(),
+                prompt: "--language=th articles".into(),
+            }),
+        );
+        match parse_slash("/index") {
+            Some(SlashCommand::Unknown(msg)) => {
+                assert!(msg.contains("usage: /index"), "got: {msg}")
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn parse_slash_translate_bare_errors() {
         match parse_slash("/translate") {
             Some(SlashCommand::Unknown(msg)) => {
@@ -14983,6 +16750,40 @@ mod tests {
     /// `std::env::var(name).is_ok()` returns true for empty values. Still
     /// load-bearing: `provider_has_credentials` gates that switch.
     /// Trace: https://github.com/thClaws/thClaws (screenshot in Thai)
+    #[test]
+    fn a_locked_install_refuses_an_unpriced_model_on_a_local_key() {
+        let _guard = crate::kms::test_env_lock();
+        let vars = [
+            "THCLAWS_GATEWAY_PROVIDERS",
+            "THCLAWS_GATEWAY_API_KEY",
+            "DASHSCOPE_API_KEY",
+        ];
+        let saved: Vec<_> = vars.iter().map(|v| std::env::var(v).ok()).collect();
+        std::env::set_var("THCLAWS_GATEWAY_PROVIDERS", "dashscope");
+        std::env::set_var("THCLAWS_GATEWAY_API_KEY", "gw_test");
+        std::env::set_var("DASHSCOPE_API_KEY", "sk-local");
+
+        let mut cfg = AppConfig::default();
+        cfg.gateway_use_for = vec!["dashscope".into()];
+        cfg.model = "dashscope/ccai-pro".into();
+        let unpriced = build_provider(&cfg).map(|_| ());
+        cfg.model = "dashscope/deepseek-v3.2".into();
+        let priced = build_provider(&cfg).map(|_| ());
+
+        for (v, old) in vars.iter().zip(saved) {
+            match old {
+                Some(x) => std::env::set_var(v, x),
+                None => std::env::remove_var(v),
+            }
+        }
+        let err = unpriced.expect_err("unpriced model must not build on a locked install");
+        assert!(
+            format!("{err}").contains("not available on this deployment"),
+            "{err}"
+        );
+        priced.expect("a priced model routes through the gateway");
+    }
+
     #[test]
     fn empty_env_var_treated_as_unset() {
         let _guard = crate::kms::test_env_lock();

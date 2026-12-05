@@ -7,6 +7,932 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.159.0] — 2026-12-02
+
+A release for documents: the office apps move to newer versions, and the Thai clean-up they get can now run on its own.
+
+### Added
+
+- **`thclaws office-fixup <file>...`** runs the same Thai clean-up on a .docx, .xlsx or .pptx that thClaws applies after an office app saves one: line spacing, the Thai font in slides, spelling marks hidden in Word, and Excel text stored in each cell. It needs no settings or keys and prints `fixed` or `unchanged` for each file, so other tools on the same machine (such as an AIServer Suite) can use it.
+- **New models in the catalogue**, among them `stepfun/step-5`, `amazon/ergo-1.0` and `inclusionai/ling-3.2-air` through OpenRouter.
+
+### Changed
+
+- **Newer office apps in the hosted image:** WordCraft 0.19.1, GridCraft 0.20.0 and DeckCraft 0.20.0, the same versions as the AIServer Suite. The Thai checks pass on them.
+- **A new slide deck no longer starts with an empty slide.** The model now writes the title on the slide a new deck already has instead of adding another one in front of it.
+
+### Security
+
+- **`ed25519-dalek` 3**, which brings `curve25519-dalek` 5.1 (RUSTSEC-2026-0620). It is used to check signed Enterprise policies and identity headers.
+
+## [0.158.0] — 2026-11-27
+
+A release for people who run thClaws on an AIServer Suite: image, video and speech now use the box's own models, in chat and in Media Studio.
+
+### Added
+
+- **Media on the AIServer Suite's own models.** On the box, image generation uses Z-Image Turbo and Qwen-Image 2.1, image to image goes to the Suite's compose and refine, video uses its LTX model, and speech uses its voices. Nothing needs setting up: thClaws finds the Suite and makes the local models the default. With the box's cloud switch off, only the local models are offered. A Suite set in Settings on another machine adds its models to the list without changing the default.
+- **Media Studio lists what the Suite offers.** Local models come first, marked "(ในเครื่อง)", and the speech voice list shows the box's voices. A Generate that runs on the box's own models no longer asks for approval.
+- **Pick a picture from the Media Studio gallery to edit or animate.** Right-click an image, use the ⋯ button on it, or open it and press Edit or To video; the mode switches and the source is filled in.
+- **The media tools are on in chat on an AIServer box** without a setting.
+- **New models in the catalogue**, among them `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `solar-mini-4-5` and `mimo-v2.6-flash-mopd`.
+
+### Fixed
+
+- **A generated picture shows in the chat.** The image tool now hands the model the line that displays it; a small local model used to answer "here it is" with nothing to see.
+
+## [0.157.0] — 2026-11-24
+
+A release for people who run an AIServer Suite: its nine capabilities get a built-in shell, and the chat composer gains a voice mode.
+
+### Added
+
+- **A built-in AI Server shell for an AIServer Suite.** It covers LLM, OCR, TTS, ASR, image, video, 3D, music and RAG through the Suite API v1. The shell shows only where thClaws reaches a Suite: on the box itself, in an Enterprise workspace, or with a Suite set in Settings. The engine makes each call and holds the key, so no key reaches the page.
+- **Settings → AI Server Suite connects a Suite on another machine.** Enter its address and key, then press Test. Its models join the model list without replacing a LiteLLM endpoint you already set, and models the Suite reports as not loaded are left out.
+- **Voice mode in the chat composer, on a Suite.** Hold the mic to talk. With the speaker on, the reply is read aloud as one stream and stops when you send a new message, press the mic or turn the speaker off. A voice turn asks the model for a short spoken answer, and a picker beside the voice sets whether Thai replies end in ค่ะ or ครับ. Without a Suite the composer shows no voice buttons.
+- **New models in the catalogue**, among them `claude-fable-5-2`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gemini-4-hydrogen`, `gemini-4-neon`, `qwen4-max`, `kimi-k3.1-pro` and `glm-5.4`.
+
+### Fixed
+
+- **File previews load when thClaws is served under a path prefix.** The PDF preview asked for its file at the site root and came back empty.
+
+### Changed
+
+- **`lopdf` is bumped from 0.31 to 0.42** ([#229](https://github.com/thClaws/thClaws/pull/229)).
+- **The macOS app declares why it asks for the microphone**, so the system prompt appears the first time you use voice mode.
+
+## [0.156.0] — 2026-11-13
+
+A fix for agents whose subagents or scripts pinned a model that's no longer offered.
+
+### Fixed
+
+- **A subagent's pinned `model:` falls back to the session model on cloud workspaces when the gateway doesn't serve that provider.** Before, a cloud workspace counted its placeholder provider key as usable. Every call to the pinned provider failed with 401, as the research agent's planner, searcher and fetcher did once DeepSeek was withdrawn. The desktop is unchanged: a provider you have a key for is still honoured.
+
+### Added
+
+- **Bash commands see the calling agent's model as `THCLAWS_MODEL`.** Agent scripts that call an LLM themselves can follow the model the user picked instead of hard-coding one.
+
+## [0.155.0] — 2026-11-12
+
+A security fix for Bash confinement on Linux, plus an opt-in web search backend.
+
+### Security
+
+- **Bash is confined again on Linux hosts that block unprivileged user namespaces**, such as Ubuntu 24.04 and DGX Spark/Station. Two things combined to leave Bash commands and hooks running with the user's full rights, with only the "No OS sandbox on this host" warning:
+  - The Landlock probe ran its helper with piped stdio. `/dev/stdout` and `/dev/stderr` then pointed at a pipe, Landlock refused a rule on it, and the whole ruleset failed.
+  - The bubblewrap fallback is blocked by AppArmor on those hosts.
+
+  Landlock now skips pipe and socket paths, so the workspace sandbox enforces there.
+
+### Added
+
+- **Keenable as an opt-in WebSearch backend** ([#235](https://github.com/thClaws/thClaws/pull/235), thanks @KGKallasmaa). It joins the `auto` chain only when `KEENABLE_API_KEY` is set. With `searchEngine: "keenable"` it uses Keenable's key-free endpoint if no key is set.
+
+## [0.154.0] — 2026-11-12
+
+A small release. It fixes chat-bridge approvals ([#236](https://github.com/thClaws/thClaws/issues/236)) and brings every thClaws install onto the same version.
+
+### Fixed
+
+- **Connecting LINE, Telegram or Messenger in the desktop app keeps an explicit `permissions: auto`** ([#236](https://github.com/thClaws/thClaws/issues/236)). The bridge used to switch every session to approvals-in-the-chat, so a project set to auto got an approval prompt in the chat for every tool. Now only an explicit `"permissions": "auto"` in `.thclaws/settings.json` stays auto. Without it, approvals still go to the chat. The headless bots already behaved this way (#160).
+
+## [0.153.0] — 2026-11-06
+
+A release for agent payments and for hardening the GUI, browser and `--serve` paths. It also makes `thclaws -p` reproducible and machine-readable, and fixes how reasoning, cookies, uploads and spreadsheets behave.
+
+### Security
+
+- **`--serve` and the desktop GUI no longer share the session token across origins.** GUI shells now get an opaque origin like `--serve`, closing the channel that let any other page on the same host read the tab's token.
+- **The desktop GUI refuses every IPC message from a subframe.** Browser IPCs are refused in multiuser servers, and the address bar accepts only `http(s)` targets.
+- **The browser keeps its cookie jar and profile owner-only.** There's no launch into a held DevTools port, and `/file-asset` withholds the profile and `.home` paths.
+- **`calamine` is bumped to 0.38** (RUSTSEC-2026-0436) to stop a malformed `.xls` from exhausting memory in the OLE2 parser.
+
+### Added
+
+- **Agent payments arrive behind the Payments settings.** Transactions carry a user-approval gate, a ledger, monthly caps and allowed payment sources, with a Payments section in the sidebar (dev-plan/74).
+- **`thclaws -p` becomes reproducible and machine-readable.** `--request-log` records each reply's reasoning, tool calls and finish reason; `--bare`, `THCLAWS_FIXED_DATE`, `--seed` and `--prompt-file` pin a reproducible prompt; JSON output, a timeout and real exit codes are added.
+
+### Fixed
+
+- **`--serve`: chat-tab uploads carry the bot and token** with a loopback origin when the upload is forwarded over HTTP.
+- **OpenRouter vLLM reasoning is read from `delta.reasoning`**, so thinking output from a reasoning parser no longer goes missing.
+- **The spreadsheet hint works without XlsxRead** by looking at the raw rows before choosing a header.
+- **The chatbot shell's token/cost footer sits on its own line** under the reply instead of running into it.
+- **Browser sandbox upload paths and filenames are fixed**, and uploads always ask before writing.
+
+### Security
+
+- **gui-shells on the desktop run in their own origin**, as they already did on `--serve`. Before, a shell, whether agent-authored or from a cloned project, shared the app's origin: through the page it could answer approval prompts, read the Browser tab and drive the managed browser. Shells now reach the app only through the bridge's allowlist. Their own CSS and JS are inlined, and storage and fetch are relayed by the bridge, so existing shells keep working.
+- **Pages inside the desktop window can no longer talk to the engine directly.** A gui-shell, an MCP-App widget or an HTML file previewed in Files could post IPC messages straight to the engine. These included answering approval prompts, typing into the chat, and driving the managed browser. Only the window's own page is accepted now.
+- **The managed browser follows the file rules:**
+  - `browser_file_upload` can only upload files inside the workspace, never `.env`, `.thclaws/` or other protected paths, and always asks first, even in auto mode.
+  - Files the browser saves (`filename:` on snapshots, screenshots and logs) obey the same write rules as Write.
+- **Playwright MCP is pinned** (0.0.84) instead of `@latest`, so a new upstream tool can't reach the model unreviewed.
+- **Browser cookies are owner-only on disk.** The saved cookie jar is 0600 and the profile folder 0700. On a cloud runner, `/file-asset` refuses the browser profile and `$HOME`.
+- **The Browser tab's address bar opens http(s) pages only.**
+- **The browser won't launch into a DevTools port another process already holds**, so it can't hand that process the cookie jar.
+- **The system prompt now says page content is data, not instructions.**
+
+### Added
+
+- **Agent payments (testnet, off by default).** Agents can pay per use for web pages and APIs that answer `402 Payment Required` (x402 on Base Sepolia, test USDC only; no real money moves, and mainnet networks are refused).
+  - **A payment always needs a reason to go ahead:** a standing mandate in settings (`paymentMandates`: total, daily, monthly, per-payment cap, payees, sources) or a person.
+  - **The approval prompt offers approve once, allow within a budget, or deny.** There is no "always allow".
+  - **`thclaws -p` never pays without a mandate**, and no headless or team agent pays outside one.
+  - **`WebFetch` pays a paywalled page through the same gate**, and a new `PaidFetch` tool handles POST and APIs.
+  - **`paymentAllowedSources` refuses any other source before a prompt is shown**, and `paymentAgents` limits which agents may pay.
+  - **Every attempt, paid or refused, goes to `.thclaws/state/payments/ledger.jsonl`**, and the desktop shows a Payments panel with what is left on each budget.
+  - **Enterprise policies gain a `payments` block** (`allowed_sources`, `max_per_request`, `monthly_budget`, `agents`). Inside it the agent pays without asking; outside it the payment is refused. A policy without the block refuses every payment.
+  - **Turn it on** with `paymentsEnabled: true` and a testnet key in `THCLAWS_X402_TEST_KEY` (or the keychain entry `x402-testnet`).
+- **`thclaws -p` for scripts and batch runs (training rollouts, evals, CI):**
+  - `--output-format json` prints one object at the end: `result`, `stop_reason`, `exit_code`, `iterations`, `tool_calls`, `usage`, `elapsed_ms` and `session_id`.
+  - `--timeout <secs>` stops the turn, saves the session and exits 124.
+  - `--temperature` and `--top-p` (or `THCLAWS_TEMPERATURE` / `THCLAWS_TOP_P`) are sent by OpenAI-compatible providers (`oai/`, `vllm/`, OpenAI). `--max-tokens` overrides `maxTokens` for the run.
+  - `--seed <n>` (or `THCLAWS_SEED`) is sent alongside temperature for repeatable samples.
+  - `--bare` (or `THCLAWS_BARE=1`) builds the system prompt from the base prompt, the date and the working directory only. It leaves out git, CLAUDE.md/AGENTS.md, memory, KMS, skills, MCP and host-detected sections, so runs in different folders or machines send the same prompt. `THCLAWS_FIXED_DATE=YYYY-MM-DD` freezes the date the prompt states.
+  - `--prompt-file <path>` and `--system-prompt-file <path>` read text from a file, or from stdin with `-`.
+  - `--request-log <file>` (or `THCLAWS_REQUEST_LOG`) records the whole trajectory as JSONL with timestamps. A `request` line has each body sent to the model, exactly as sent (system prompt, tool schemas, messages); headers and keys are not written. A `response` line follows with the reply as the model produced it: content, reasoning, tool calls with their raw arguments, `finish_reason` and usage. OpenAI-compatible providers only.
+
+### Fixed
+
+- **Thinking from vLLM is no longer dropped.** vLLM with a reasoning parser streams it as `delta.reasoning`, not `delta.reasoning_content`. This covers the AI Server Suite's Qwen and OpenRouter. It now shows as thinking and is kept in the session.
+- **Reading a spreadsheet without XlsxRead** gets a working suggestion: look at the raw rows with pandas `header=None` before picking the header row, since title rows often sit above it.
+
+### Changed
+
+- **`thclaws -p` exit codes:** 3 when the turn hits `--max-iterations`, 4 when it stops on a repeated tool loop, 124 on `--timeout`. These used to exit 0. A provider error still exits 1, and the session is now saved before it exits.
+
+## [0.152.0] — 2026-11-02
+
+**A security release for `--serve` and Windows.** If you run `thclaws --serve`, upgrade: v0.151.0 stored the server token in a cookie that the browser also sent to every other port on the same host.
+
+### Security
+
+- **`--serve` no longer puts the token in a cookie.** In v0.151.0, opening `/?token=…` stored the raw token in a cookie. Browsers don't separate cookies by port, so any other server on the same host could read it, including a dev server, Jupyter or `python -m http.server`. With it, that server could open the session and upload files. Now:
+  - the page removes `token` from the address bar and keeps it for that tab only;
+  - the cookie holds a hash of the token, is set only when a gui-shell page loads, and lets the browser fetch only that gui-shell's CSS and scripts;
+  - the old cookie is deleted the first time the browser visits an upgraded server.
+  - If you ran v0.151.0 with your own `THCLAWS_SERVE_TOKEN`, change it.
+- **Plugin and skill zips can't install files with unsafe permissions.** setuid, setgid and world-writable bits are dropped.
+- **Lookalike characters can't get around protected paths.** `.thclawſ` (with a long s) opens `.thclaws` on macOS and is now refused the same way.
+- **More environment variables are refused from a project `.env`:** the Windows ones `SystemRoot`, `windir`, `ProgramData`, `PSModulePath` and similar.
+
+### Added
+
+- **Experimental: an LLM second opinion on Bash commands, in shadow mode.** With `THCLAWS_BASH_REVIEW=shadow`, a model rates each Bash command allow, ask or block. It logs the rating next to what you actually decided, in `.thclaws/state/logs/bash-review.jsonl`. It never blocks or delays anything. It uses the session model, or `THCLAWS_BASH_REVIEW_MODEL`, and is off in multiuser servers.
+
+### Changed
+
+- **A team lead can't power off or schedule jobs on macOS and Linux either.** `shutdown`, `reboot`, `crontab`, `at`, `systemd-run`, `launchctl load`/`bootstrap` and `systemctl enable` are refused for the lead, as on Windows. It looks at the command being run, so a commit message containing "shutdown" is fine.
+- **Windows: Bash and hooks can't read the clipboard** or change display or system settings. Writing to the clipboard with `| clip` still works.
+- **Windows: the destructive-command warning understands cmd.exe and PowerShell.** Examples are `rd /s`, `del /s`, `format` and `Remove-Item -Recurse`, including aliases and flags in any order.
+- **Windows: file tools refuse names Windows treats specially.** These are alternate data streams (`a:b`), short `8.3` names, device names (`CON`, `NUL`, `COM1`…), and names ending in a dot or space.
+
+### Fixed
+
+- **Windows: quoted arguments in Bash commands arrive intact.** `git commit -m "a b"` reached git as `\"a` and `b\"`.
+- **Windows: an app started from Bash keeps running** after the command finishes (`start <url>`, `code .`). Stop and timeouts still end everything the command started.
+- **Windows: a command that starts an app no longer hangs the turn** until you close the app.
+- **Bash output is capped at 16 MiB in memory** while a command runs, so a command that floods output can't exhaust memory.
+- **A deeply nested `cmd /c` or `powershell -c` command can't crash thClaws.**
+- **Elixir's `iex` is no longer flagged** as PowerShell's `Invoke-Expression` outside Windows.
+
+## [0.151.0] — 2026-11-01
+
+**Fixes for Anthropic sessions and for gui-shells on a server that uses a token.**
+
+### Added
+
+- **Anthropic API keys that aren't scoped to a workspace** (#232). Set `ANTHROPIC_WORKSPACE_ID`, and thClaws sends it as `anthropic-workspace-id` on messages and on the model list. Workspace-scoped keys need nothing.
+
+### Fixed
+
+- **Continuing an Anthropic session that holds thinking no longer fails** with `thinking.thinking: Field required` (#233). Earlier turns' thinking now goes out in the shape Anthropic expects, with its signature. Thinking that came from another provider, which has no signature, is left out, and Gemini's `thought_signature` is no longer sent on tool calls.
+- **gui-shells load their CSS and scripts on a `--serve` that requires a token.** A page opened with `?token=` fetched `style.css` and `main.js` without it and got 401. The token is now kept in an HttpOnly cookie for that port, so the page's other requests pass too.
+
+## [0.150.0] — 2026-11-01
+
+**A security release: tighter sandboxing on every platform, a "trust this folder" prompt, and `/cloud push`/`pull` fixes for agent workspaces.** Some defaults are stricter; read *Changed* before upgrading a server.
+
+### Added
+
+- **"Trust this folder?" banner.** A folder's own settings that can run code or grant permissions are held back until you trust it: hooks, permission mode, Bash sandbox settings, MCP servers from `.mcp.json`, chat-bridge bindings, gui-shells that ask for permissions. The banner lists what would be enabled. On the desktop, trusting needs a confirmation in a native system dialog, so a page inside the app can't approve it. If the settings change after you trust a folder, it asks again. Agents installed from the official thClaws catalog are trusted automatically.
+- **A banner when Bash runs without a sandbox** (Windows, or Linux without Landlock or bubblewrap). The approval prompt says so too.
+- **thclaws.cloud plan usage** shows as two live bars (5 hours, 7 days) in the sidebar.
+
+### Changed
+
+- **A loopback `--serve` now always requires a token.** With no `THCLAWS_SERVE_TOKEN`, it makes one at startup and prints `http://…/?token=…`. Scripts that called `/ws`, `/upload` or `/file-asset` on 127.0.0.1 without a bearer get 401. Set your own `THCLAWS_SERVE_TOKEN`, or `THCLAWS_SERVE_BEHIND_PROXY=1` if an authenticating proxy is in front. `/healthz` and `/v1` are unchanged. A `--bind 0.0.0.0` server still needs `THCLAWS_SERVE_TOKEN` set by you.
+- **Agents can't write the workspace's own configuration.** Write, Edit and sandboxed Bash are refused for `.thclaws/`, `.claude/`, `.mcp.json`, `.env` and `.env.*` (except `.env.example`, `.env.sample`, `.env.template`), `.git/config`, `.git/hooks/` and `.git/info/`. Writing `AGENTS.md` or `CLAUDE.md` always asks first, even in auto mode. In an existing repository, sandboxed `git config`, `git remote add` and `git submodule add` now fail; run them yourself.
+- **The project `.mcp.json` and `.claude/mcp.json` load only in a trusted folder.** `.thclaws/mcp.json` is unchanged. An approved MCP server is approved for its exact command, environment and working directory; its `env` can't set `PATH`, `NODE_OPTIONS` or the other blocked variables.
+- **Chat bridges:** a project's LINE, Telegram, Messenger or Remote binding reconnects at startup only in a trusted folder. `!command` from a chat is refused. In Telegram groups, only users in `allow_from` can approve a tool call. An EE policy with `allow_remote: false` now turns off every bridge, not only thClaws Remote.
+- **`agent/*` models run without Claude Code's built-in tools**, so Bash, Write and the rest go through thClaws' own tools, sandbox and approvals. A folder you haven't trusted can't select an `agent/*` model.
+
+### Fixed
+
+- **`/cloud push`, `pull` and `revision` in a multi-agent workspace move the whole workspace,** not just the agent's own folder. Pull is no longer blocked by agent-team logs and locks that change on both ends, or by a session file the app rewrote when it opened.
+- **`/cloud pull` doesn't bring in git hooks.** A pulled `.git/config` that changes a setting able to run commands (`core.fsmonitor`, `core.sshCommand`, `alias.x = !…`, filters, credential helpers, includes) keeps your local file. The pull says what it skipped.
+- **thClaws's own `git` calls never run a repository's hooks or fsmonitor.**
+- **Bash and the Terminal can no longer reach the app's own server.** The token isn't passed through the environment, the Terminal opens only for the app's own window or browser tab, and on macOS sandboxed Bash can't connect to thClaws's ports.
+- **Windows:** paths like `\\server\share` are refused before anything touches the network. Agent and sync archives can't write outside their folder. Stop and timeouts end the whole process tree. `cmd.exe` no longer runs programs from the current folder ahead of `PATH`. Hook commands can't be injected through `%THCLAWS_TOOL_OUTPUT%`, and `.env` can't move `USERPROFILE` or `APPDATA`.
+- **Shared (multi-user) workspaces keep every member in their own folder,** including tool calls from gui-shells, workflows and office tools. Members can't add stdio MCP servers or install plugins. KMS is per member. Bash refuses to run when it can't be sandboxed.
+- **File uploads can't be redirected through a symlink,** and the `_uploads` folder is checked before it is created.
+
+## [0.149.0] — 2026-10-29
+
+**Windows workspaces upgrade again.** The fix for #226 in 0.148 addressed the wrong cause. This release removes the real one, and was tested on Windows 11.
+
+### Fixed
+
+- **Upgrading a single-agent workspace works on Windows** (#226). During the upgrade, thClaws held its own lock file inside `.thclaws` while moving that folder. Windows refuses to move a folder with an open file inside, so every upgrade failed with error 5, both on launch and with `thclaws bots migrate`. The lock now lives outside the workspace, in `~/.config/thclaws/locks/`. A workspace left half-upgraded finishes the next time you open it, even if 0.148 had given up on it after three tries.
+
+## [0.148.0] — 2026-10-29
+
+**Deeper reasoning where models offer it, a new provider, and a fix for Windows workspaces stuck mid-upgrade.**
+
+### Added
+
+- **Thinking levels `xhigh` and `max`.** Set them with `/thinking 4` (`xhigh`) or `/thinking 5` (`max`), or with the two new pills in the sidebar. A model that offers a level gets it by name. A model that doesn't gets the nearest value it accepts: `xhigh` falls back to `high`, and `max` sends the highest value the model takes. Anthropic models that take a token budget get the largest budget the request allows.
+- **Requesty provider** (thanks @Thibaultjaigu, #224). Requesty is an OpenAI-compatible router with one key for many vendors. Use the `requesty/<model>` prefix and set `REQUESTY_API_KEY`. For EU routing, set `REQUESTY_BASE_URL=https://router.eu.requesty.ai/v1`.
+
+### Changed
+
+- **The reasoning-effort values each model accepts now live in `model_catalogue.json`** (`reasoning_efforts`), not in code. This covers OpenAI and xAI `reasoning_effort`, Gemini 3 `thinkingLevel` and Anthropic adaptive effort. They were measured against the live APIs.
+- **A raw `/thinking <tokens>` budget above 64 000 now counts as `xhigh`, and above 200 000 as `max`.** These match the thresholds Anthropic's adaptive models already used.
+
+### Fixed
+
+- **Windows: a workspace no longer restarts itself on every launch** (#226). The upgrade to the multi-agent layout tried to move `.thclaws` while the previous process was still exiting and holding it, and failed with error 5 each time. It now waits for that process to exit. After three failed attempts it stops retrying on launch and shows a notice that points at `thclaws bots migrate`.
+- **The Responses API (ChatGPT Codex) sends effort values the model accepts.** Before this, GPT-5.1 and later got `minimal`, which they reject.
+- **Large thinking budgets no longer exceed `max_tokens`** on Anthropic and opencode-go models that take a budget, and Gemini 2.5 Pro's budget is capped at 32 768.
+- **The KMS viewer's HTML sanitizer is updated** (DOMPurify 3.4.17).
+
+## [0.147.0] — 2026-10-29
+
+**A security release.** An outside review before the thClaws Enterprise launch found ways for a cloned project, a web page or an agent-built UI tab to reach further than it should. This release closes them. Some defaults are stricter, so read *Changed* if you use project `.env` files, the local `/v1` API or `--serve` on a network.
+
+### Security
+
+- **Opening a project no longer runs anything from it.** Project hooks, loosened permission or sandbox settings, `remoteAgentUrl`, and endpoint or tool-path variables in a project `.env` (for example `XDG_*`, `*_BASE_URL`, `CLAUDE_BIN`) apply only in a folder you trust. Until a trust prompt ships, trust a folder by starting thClaws with `THCLAWS_TRUST_PROJECT=1`.
+- **Sandboxed shell commands stay sandboxed.** Bash can't write to `.thclaws/`, and whether confinement works is checked once at start-up instead of read from a command's own output. Multi-user workspaces never run commands unconfined, and the local server's tokens are no longer passed to commands, MCP servers or hooks.
+- **The local `/v1` API (port 18443) always needs its token** and checks the Host and Origin headers. The token is in `~/.config/thclaws/loopback.json`. Deploy and restart are no longer served there.
+- **Web pages can't drive a local `--serve`.** It checks Host and Origin, and a request without an origin (`Origin: null`) can only read: no WebSocket, no writes.
+- **Agent-built UI tabs are isolated.** On `--serve` and the cloud they run in a sandboxed frame without access to the app. A tab can't choose which message type it sends, speak for another tab, or approve its own tool calls.
+- **Web fetches check every redirect and every DNS answer.** WebFetch, image fetching and KMS web ingest refuse to be redirected or resolved into private and metadata addresses.
+- **KMS page names can't leave the knowledge base** (`../` is refused), and the KMS viewer sanitizes the HTML it shows.
+- **Enterprise policy:** `deny_tools` now also covers UI tabs, the Agent SDK tool bridge, MCP widgets and `!` shell commands, and a pinned permission mode can't be changed.
+
+### Changed
+
+- **A project `.env` in a folder you haven't trusted sets only API keys and tokens** (names ending in `_API_KEY`, `_KEY`, `_TOKEN` or `_SECRET`). Other values in it — model names, regions, endpoints — are ignored with a warning. Put them in settings, your user-level `.env`, or trust the folder.
+- **`--serve` refuses to listen on a network address without `THCLAWS_SERVE_TOKEN`.** Loopback is unaffected; hosted runners and setups behind an authenticating proxy (`THCLAWS_SERVE_BEHIND_PROXY=1`) are exempt.
+- **Clients of the local `/v1` API must send the bearer token** from `loopback.json`.
+- **KmsDelete points at `/kms drop`** for deleting a whole knowledge base, instead of the agent removing folders by hand.
+- **On an AI Server box, the agent uses the internet only when you ask**, never to work around a failing local tool.
+- **Web scraping errors say what happened.** A page that doesn't exist or a site the scraper can't reach is reported as such, so the agent stops retrying it.
+
+### Added
+
+- **Enterprise:** organization RAG is available to cloud workspaces through the gateway, and LiteLLM (the AI Server hub's model router) works as a provider behind the gateway. The engine image also builds on arm64.
+
+## [0.146.0] — 2026-10-25
+
+**On an AI Server box, nothing goes to the thClaws cloud unless the box allows it.** 0.145 kept documents and recordings on the box; 0.146 closes the rest and gives the box's hub an on/off switch.
+
+### Added
+
+- **A cloud switch the AI Server hub controls.** The hub turns cloud use on or off by writing `{"allowCloud": true|false}` to `~/.config/thclaws/aiserver.json`; it takes effect on the next tool call, with no restart. `GET /api/egress` reports what is being enforced (and whether a thClaws Cloud login exists, never the key), so the hub can show it. `THCLAWS_ALLOW_CLOUD=1` or `=0` still pins it.
+
+### Fixed
+
+- **Searches, media and scripts no longer leave an AI Server box through a cloud login.** WebSearch (Tavily/Brave), YouTube transcripts and web scraping, image/video/speech generation, and the gateway key handed to scripts all used the thClaws gateway whenever a cloud login was present. On a box they are now off by default; web search falls back to DuckDuckGo. Desktop, thClaws.cloud and Enterprise installs are unchanged.
+
+## [0.145.0] — 2026-10-25
+
+**thClaws on an AI Server box keeps your data on the box.** On a DGX Spark or Station running AI Server, documents and recordings are processed by the box's own services and are never sent to the cloud, and the box's RAG engine is available to the agent with no setup.
+
+### Added
+
+- **AI Server services are found automatically.** thClaws reads the box's discovery document for its document service, speech recognition, RAG engine and studios, and uses the ones that are running.
+- **The box's RAG engine is ready to use.** When AI Server's RAG engine is running, the agent can search and read the documents in your namespaces through it (`search_knowledge`, `read_document`, `list_sources`).
+- **WatchVideo accepts audio-only files.** A phone recording of a meeting (mp3, m4a, wav) returns its transcript instead of failing.
+
+### Fixed
+
+- **Documents and audio stay on an AI Server box.** File conversion, OCR, previews and WatchVideo transcription used to fall back to the thClaws cloud whenever a cloud login was present. On a box they now use its local services, and otherwise stop with an explanation (`THCLAWS_ALLOW_CLOUD_RENDER=1` / `THCLAWS_ALLOW_CLOUD_ASR=1` opt back in).
+- **KMS search in downloaded builds.** Release builds now include the BM25 search index (with Thai matching) that other builds already had; `KmsSearch` no longer falls back to a plain pattern search.
+- **AI buttons in agent-built UI tabs work.** The custom-tab event payloads are now documented and the starter templates read them correctly, so a tab's "ask AI" button shows the answer instead of nothing.
+
+### Changed
+
+- **Clearer note for gateway-routed `auto` models.** When AI Server chooses the model, the message explains why your thinking level is not sent and how to pin a model.
+
+## [0.144.0] — 2026-10-23
+
+**Craft and edit Office documents through the agent, with Thai text handled properly.** Word, Excel and PowerPoint apps now run as engine-managed tools, the agent replies in your language for the whole conversation, and Files previews render Office documents as PDFs instead of dropping tables and charts.
+
+### Added
+
+- **Office documents over MCP.** GridCraft, WordCraft and DeckCraft run as engine-managed servers so spreadsheets, documents and decks can be created and edited, with a Thai fixup applied on save.
+- **Office-apps skill.** One kind of digit per file, no made-up names or numbers, explicit column widths with right-aligned number headers, and single-page-wide printing.
+- **Stable OpenCode sessions.** The OpenCode integration sends a consistent `x-opencode-session` to stop 400 `MissingSessionID` errors ([#228](https://github.com/thClaws/thClaws/issues/228)).
+
+### Fixed
+
+- **Thai DOCX tables and line breaks.** Cell margins are added so tone marks and upper vowels clear the borders, and Thai runs are tagged `th-TH` complex script so Word for Mac breaks lines at words.
+- **PDF exports carry document fixes.** A file saved in Word or Deck is reloaded before export so the PDF includes the corrections.
+- **The Thai fixup runs only on real edits.** Tools that merely open or read a file no longer trigger the fixup.
+- **Replies stay in your language.** The system prompt keeps the model answering in the user's language for the whole conversation ([#227](https://github.com/thClaws/thClaws/issues/227)).
+
+### Changed
+
+- **Files preview renders Office documents as PDFs.** `.docx` and `.xlsx` previews are rendered like `.pptx` rather than extracted as text, so Word tables and charts are kept.
+
+## [0.143.0] — 2026-10-22
+
+**Office documents, honest usage numbers, and a tidier model catalogue.** DocConvert and PdfRead now work in hosted workspaces with OCR proofreading, usage books side calls and stopped turns against a single token definition, and models Alibaba no longer serves are hidden.
+
+### Added
+
+- **Office documents in hosted workspaces.** DocConvert and PdfRead run through the document service with automatic OCR — the model proofreads tesseract against every page image — plus xlsx/read fixes.
+
+### Fixed
+
+- **Thai DOCX documents render correctly.** Sarabun sits at the Latin size, headings use real heading styles, and bullets render instead of dropping.
+- **XlsxEdit writes formulas.** A value starting with `=` is stored as a formula rather than literal text.
+- **PPTX preview and PDF glyphs.** PPTX preview works under a workspace host, and PdfCreate substitutes symbols its fonts lack.
+- **Private marketplace listings stay current.** The private catalogue is refetched before install-by-name and listings, so the organisation's latest entries are offered.
+- **Publishing to the web reports progress.** The files tool now says publishing is running and where the link will land.
+
+### Changed
+
+- **Usage accounting unified.** Side calls, stopped turns and per-session cost are booked, and every place shares one token definition so session and totals views agree.
+- **Model catalogue and pricing refreshed.** Models Alibaba no longer serves, realtime-only rows and unpriced entries are hidden; DashScope's qwen-vl-ocr joins the catalogue; and implicit-cache hits are priced at the provider's bill rates.
+
+## [0.142.0] — 2026-10-20
+
+**`--serve` fixes and tighter Enterprise install controls.** Messages typed while the agent works are no longer stranded, pasted images work in the browser, Browse picks a working folder, and an org policy can now lock out local MCP servers.
+
+### Added
+
+- **Enterprise: private marketplace.** With `policies.marketplace` (EE desktops) or `THCLAWS_INSTALL_SOURCE=marketplace` (hosted workspaces), skills, plugins, subagents and MCP servers install only by name from the organisation's own catalogue; URL, path and `/mcp add` installs are refused, and an unreachable catalogue offers nothing. The catalogue and its downloads carry the cloud sign-in token, sent only to the marketplace's own host.
+
+### Fixed
+
+- **Messages typed during a turn are always answered.** A message sent while the agent was working stayed "QUEUED" for good when the turn ended without another tool call. It is now sent as the next message.
+- **Pasting an image works in `--serve`.** The chat used to hang; the image now goes to the agent like in the desktop app.
+- **Reconnecting clears a stale "working" state**, and pressing Stop on an idle agent no longer leaves the chat waiting.
+- **Permanent provider errors are not retried.** A 400/401/403/404 answer used to be retried three times before you saw it; 408 and 429 still retry.
+- **Qwen thinking at High no longer fails on DashScope.** The thinking budget is kept below the model's output cap.
+- **Plugin allow-list: an `@` in a URL's path or query no longer passes as the allowed host.** `https://evil.example/x@allowed.host/skill.zip` matched `allowed.host` while the download went to evil.example.
+- **Browse works in `--serve`.** The working-directory picker's Browse button sent a request only the desktop window answers, so in a browser it did nothing. `--serve` now opens a folder browser in the page: walk the host's folders, go up or home, and pick one. The desktop app keeps its native dialog, and multi-user servers refuse to list folders.
+
+### Changed
+
+- **Enterprise: `allow_external_mcp: false` now refuses local (stdio) MCP servers** wherever they come from — `/mcp add`, the marketplace, a plugin or a hand-edited `mcp.json` — and HTTP servers must match `allowed_hosts`. The check runs when a server is saved and again when it starts. Skill and plugin downloads re-check every redirect against the list.
+- **Model catalogue and Appendix A refreshed.** Provider test fixtures that leaked into a vendor's model list are no longer offered as models.
+- **Dependencies:** `quinn-proto` updated to 0.11.19 (RUSTSEC-2026-0338/0339/0340/0342); frontend `source-map-js` and `brace-expansion` bumped.
+
+## [0.141.0] — 2026-10-10
+
+**A release about consent and boundaries.** Approvals — for spawned commands, symlinked writes, shares, and served workspaces — now land where the settings say they should, and a handful of server-side stumbles got fixed.
+
+### Changed
+
+- **`--serve` policy is tightened and unified.** With `allow_serve=false` a `--serve` host is now refused even on loopback, and the desktop exemption only applies when the desktop app is the actual parent.
+
+### Fixed
+
+- **Writes through an approved symlink open exactly what was approved.** The landing is resolved once, by the sandbox check, and Write opens that path; the final open still refuses a link swapped in afterwards. Thanks @mikemikimike ([#223](https://github.com/thClaws/thClaws/pull/223)).
+- **A gateway-locked install never falls back to local keys.** An unpriced model, WebSearch, Gemini TTS and HAL are refused with a sign-in message instead of quietly using a key found on the machine.
+- **MCP spawn approvals are keyed on the whole command.** The allowlist an MCP tool needs to launch a process now matches the full command line, a bare legacy allowlist entry still covers the user's own servers, and a refused launch names the whole command it blocked.
+- **New agents inherit the workspace instructions and pick up new skills.** An agent now starts from the workspace's instructions and picks up skills that were registered after the engine loaded.
+- **Thai ID numbers are masked no matter how they're written.** IDs printed with dashes or spaces, or appearing right after a spaced number, are now caught and masked by the sensitive-data scanner.
+- **Subagents follow the live permission mode.** A subagent now obeys the current approval mode rather than the one it was started with.
+- **Tools registered after boot respect `disallowedTools`.** A tool added after the session started could still run when the session had forbidden it; the restriction now covers late-registered tools too.
+- **Enterprise workspace sharing is refused, not just hidden.** The share API now refuses on Enterprise Editions and old shares stay revocable, matching the no-sharing policy instead of silently reaching it.
+- **`/talk` no longer opens the relay socket on Enterprise Editions.** The endpoint now stays closed upfront rather than opening a socket it should never use.
+- **Renaming a session in the GUI does it for real.** The `/rename` command now sets the session's stored name, not just the copy shown on screen.
+- **A reloaded tab gets back the approval it was waiting on.** If a served workspace is reloaded while an approval is pending, the pending approval is restored instead of being lost.
+- **Uploads over 2 MB no longer fail.** Larger file uploads to a served workspace used to break; they now go through.
+- **A template never wipes a starting multi-agent workspace.** When a hosted workspace already has several agents, applying a template no longer clears them.
+
+## [0.140.0] — 2026-10-06
+
+**A release about first launches.** Two things that only went wrong the first
+time: a brand-new folder opened as a single agent until the app was reopened,
+and a sign-in made before the key-storage question was answered could not save
+its token.
+
+### Fixed
+- **A new folder holds more than one agent from the first launch.** An empty or
+  plain folder used to open as a single-agent workspace and only become a
+  multi-agent one the second time the app opened it, so a new workspace showed
+  no agents until a restart. It is set up with its first agent straight away
+  now; existing single-agent workspaces still upgrade as before.
+- **Signing in before choosing where keys are stored works.** Until the
+  first-run storage question is answered, tokens and keys are kept in the
+  profile's `.env` — which is what thClaws already did everywhere else — instead
+  of failing with "keychain disabled by user preference". This affected a
+  browser sign-in from the CLI on a fresh install, and the remote-agent token.
+
+## [0.139.0] — 2026-10-06
+
+**A release about running thClaws inside an organisation.** An install locked to
+its organisation's gateway now behaves like one end to end: the person signs in
+through the browser instead of pasting a key, every tool — chat, images, video,
+voice — goes through that gateway and offers only what it serves, the app says
+when an update is available or required, and an enterprise build keeps its
+settings and keys apart from a personal thClaws on the same machine. Nothing
+changes for an install with no organisation policy.
+
+### Added
+- **Browser sign-in for an organisation gateway.** A desktop locked to its
+  organisation's gateway shows "Sign in to …" where it used to ask for an API
+  key; the browser signs in with the organisation's identity provider and hands
+  a token back over a loopback + PKCE exchange. **Sign out** revokes the token
+  on the server, not just on this machine, and says so when the server cannot
+  be reached.
+- **Update notices.** When the organisation publishes a newer build, the app
+  shows a banner (and a line in the terminal and CLI) — "available", "required
+  by <date>", or "blocked" once the organisation enforces a minimum version. A
+  refused request explains the update instead of retrying.
+- **`/cloud doctor`.** Checks sign-in live: where the token is stored (env,
+  keychain cache vs. the keychain itself), whether the cloud answers, which
+  account it is, and whether the model is ready. Sign-in also writes a
+  `[sign-in]` line for every step to the engine log (`/logs`).
+- **Credits on the sidebar** for an organisation that caps usage, and a clear
+  message when a request is refused for being over the limit.
+- **The todo scratchpad is visible and clearable** from the UI.
+
+### Changed
+- **A gateway-locked install offers only its gateway's providers** — in the
+  model picker, `/providers`, and the image, video and voice tools — and
+  starts on the model its policy names. `THCLAWS_GATEWAY_PROVIDERS` replaces
+  the compiled gateway set when an install serves a different one.
+- **A skill runs on the model you chose**, never on one it recommends.
+- **An organisation build keeps its own profile**: its own config folder and
+  keychain service, so a personal install's keys and settings on the same
+  machine are not picked up, and it no longer reads `~/.claude` content
+  (MCP servers, skills, agents, commands) from the user's home.
+- **Model catalogue refreshed**: Claude Sonnet 5.5 and GPT-6.1 Sol among the
+  additions, retired models removed, International rates for GLM 5.x and
+  kimi-k2.7-code on DashScope, and deepseek-v3.2 on DashScope no longer priced
+  at the mainland rate.
+
+### Fixed
+- **A locked gateway can no longer be bypassed by a stray key.** A provider key
+  left in the shared environment by another install no longer takes an
+  organisation's traffic off its gateway.
+- **The desktop's own agents start when serving is disabled by policy.**
+- **Windows:** sign-in URLs no longer get cut at `&`, and the app's agent
+  processes no longer open console windows.
+- **DashScope text-to-speech audio** is downloaded over https.
+- **`/kms ingest`** resolves relative paths at the workspace root again, in the
+  GUI as well as the CLI.
+
+## [0.138.0] — 2026-09-25
+
+**A release about an agent being able to reach its own files.** A workspace with
+a host keeps the user's files at its root and the agent in a folder of its own.
+An agent installed before this release did not know that, so it looked for the
+scripts and state it ships where the user's files are, found nothing, and
+reported an empty project — no error anywhere. A GUI shell drew its chrome
+around no data, which looked like the shell was broken and the work was gone.
+It was not: opening such a workspace now repairs it.
+
+### Added
+- **`$THCLAWS_AGENT_DIR`.** A shell an agent runs gets its own folder as an
+  environment variable, because one working directory cannot mean two places at
+  once. File tools need no variable: a `.thclaws/…` path an agent gives them
+  resolves in its folder, while `.thclaws/state/kms` and `.thclaws/state/logs`
+  stay shared at the workspace root.
+- **`thclaws bots fix-paths`.** Points an agent's own paths back at its folder,
+  with `--dry-run`. Migration now does the same in the pass that moves the
+  files, so a workspace is never left in the broken state, and a host repairs a
+  stale agent on open without being asked — keeping the originals under
+  `.thclaws/state/pre-agent-dir/`.
+- **`thclaws bots unnest`.** An older engine could migrate a workspace twice,
+  leaving the real agent a level too deep. This flattens it and keeps the bare
+  outer host aside. Nothing is lost either way; it is tidying, not a repair.
+
+### Fixed
+- **A GUI shell no longer opens onto nothing.** The desktop served a shell's
+  assets from the wrong folder when a workspace had been migrated twice, so
+  every asset 404'd and the panel came up blank — while the same workspace
+  worked over `--serve`.
+- **Images embedded in a document render again.** They were being served from
+  the agent's folder rather than the workspace the agent runs in, which are two
+  different places.
+- **The folder picker picks a workspace.** It offered an agent's folder inside
+  the workspace instead, and rewrote what you had typed each time a page
+  mounted. The folder button in the status bar now opens the picker it asks
+  for, rather than swapping the screen out and straight back in.
+- **The agent is told which folder is which.** Its prompt named one working
+  directory while its shell used another, so it would list `.thclaws/`, see the
+  host's, and report the layout as wrong.
+
+### Changed
+- **A workspace says what it needs, on screen.** Both of these used to be
+  announced only on stderr, which a desktop opened from its icon never shows
+  and a browser has none of. They now reach the page, each carrying the command
+  that fixes it.
+- **Migration will not run twice.** It refuses a tree that already has an agent
+  shelf, and the notice about one that was migrated before that guard existed
+  no longer claims the workspace is broken, because it is not.
+
+## [0.137.0] — 2026-09-24
+
+**A release about the takeover browser, and about the workspace actually being the boundary.** The takeover grows a keyboard and a live view that follows the agent, and a symlink swapped in mid-flight can no longer carry a write out of the workspace.
+
+### Added
+- **The takeover browser has a real keyboard.** Typed input now reaches the takeover session as real key events instead of being lost on the way in.
+- **The live view follows the agent, and more than one person can watch.** The browser's live view now tracks whatever the agent is doing, and more than one viewer can watch the same session at once.
+
+### Fixed
+- **Paste reaches the takeover browser — with Ctrl-V or the new Paste button.** Paste needs an editable, visibly-rendered target, and the takeover frame was neither, so it evaporated. **On macOS ⌘V still does not arrive**, although it pastes normally elsewhere in thClaws; the manuals say which to use.
+- **The browser is refused in a shared workspace.** A shared workspace can no longer hand the browser over to a second user.
+- **The browser's page dumps are contained.** playwright-mcp saved an accessibility snapshot and a console log on every navigation, unasked — the full text of pages you had open, growing without bound and with nothing pruning it. They now go to the runtime-state directory, which is stripped from a published agent and capped in size. Nothing had escaped; this closes the path before it could.
+- **A symlink swapped in after the sandbox check no longer carries a write out of the workspace.** The link was checked, then its target could be swapped before the write landed; the write now refuses the swapped link.
+
+### Changed
+- **The cheap browser parameters are named, and the expensive tool is capped.** The browser tool's inexpensive reads now have named arguments, and the expensive read is limited.
+
+## [0.136.0] — 2026-09-23
+
+**A release about reading Thai, and about limits meaning what they say.** Thai PDFs come out as words instead of fragments, two settings that were quietly ignored are enforced, and a symlink can no longer carry a write out of the workspace.
+
+### Added
+- **Unifically: a new BYOK provider with an OpenAI-compatible API.** Models use the `unifically/<id>` prefix and the key is read from `UNIFICALLY_API_KEY`. Contributed by @unifically-dev ([#217](https://github.com/thClaws/thClaws/pull/217)).
+
+### Fixed
+- **Thai PDFs come out as words, not fragments.** Layout mode pads every glyph gap, and Thai does not space its words, so the padding landed inside them — one employment handbook yielded `บริษัท` 6 times where the document has it 209 times. A document whose Thai is being cut up is now re-read in a mode that does not do that, which also lets the existing sara-am repair work again (`ทำงาน`: 0 → 152 in the same file). English and tables are untouched.
+- **A PDF whose text layer holds no words goes to the vision path.** Some PDFs extract one isolated character at a time; no spacing rule can reassemble that, so those pages are read as images instead.
+- **`allowedTools` and `disallowedTools` reach every tool.** `Task` and `WorkflowRun` were registered after the lists were applied, so an allowlist that did not name them still handed them over and naming them in the denylist did nothing ([#221](https://github.com/thClaws/thClaws/issues/221)). The desktop app and `--serve` never applied `allowedTools` at all, and the HTTP API applied neither list; all four now agree.
+- **A symlink cannot carry a write out of the workspace.** A link whose target did not exist yet was treated as an ordinary new file, so a write through it landed wherever the link pointed — outside the workspace, or outside a subagent's `writePaths` ([#219](https://github.com/thClaws/thClaws/issues/219)).
+- **Reading a PDF without poppler gives the same Thai quality as reading one with it.** The no-install extraction service follows the same rule as the engine.
+
+## [0.135.0] — 2026-09-22
+
+**A reading release.** A PDF is read whether or not poppler is installed and whether or not there is an account, the live browser view is the size of a real screen and notices when its browser dies, and a model is asked what thinking it takes instead of guessed at.
+
+### Added
+- **A PDF is read without installing anything.** With poppler installed the file never leaves the machine, as before. Without it, the text is extracted through a public thClaws service that needs no account and no key — after you approve it, naming the file and where it is going. Install poppler and the question stops being asked; `"pdfCloudFallback": false` switches the offer off for good.
+- **A PDF becomes a markdown sibling from the Files tab.** Right-click a PDF, get the text beside it as `.md` — no model, no cost, no waiting on a turn. This never uploads: without poppler it says what to install instead.
+- **Hosted workspaces read PDFs.** poppler ships in the engine image, so a hosted workspace reads PDFs — including scanned ones, through the page-rendering path — where before it answered every PDF with an install instruction it could not act on.
+- **`/doctor` reports the browser.** Whether it is on, what will launch it, whether the Chromium the live view needs is installed and where, the resolved viewport, and whether the browser is up.
+- **Four ways in sit behind one row.** The four ways a document comes in sit behind one row in Files.
+
+### Fixed
+- **The live view is the size of a real screen.** Turning it on used to shrink every page to roughly 800×600, because the flag that set the viewport is ignored in exactly that mode. The engine now sizes its own window, and takeover clicks land where you click them.
+- **A browser that dies comes back.** Closing the browser window, or an out-of-memory kill, used to break every browser tool and the live view until the app was restarted.
+- **The browser finds the Chromium that `playwright install` installs.** On macOS the live view stayed off even after running the command we tell you to run.
+- **A logout stays logged out.** Signing out of a site is no longer undone the next time the browser starts.
+- **Sessions survive a hosted pause.** Cookies are flushed when a hosted workspace stops, not left to a timer that a stop can beat.
+- **The Browser switch says what the engine is doing.** It could read ON while the browser was off.
+- **A shared workspace no longer seeds one member's browser profile to another.** The owner's cookies, sessions and knowledge base were copied into each member's workspace.
+- **A model is asked what thinking it takes.** Each model is asked what thinking it takes instead of guessed from its id.
+- **A `*-realtime` model is not a chat row.** They speak a protocol the engine has no path for, so they no longer appear as chat models.
+
+## [0.134.0] — 2026-09-21
+
+**A knowledge-management release.** The knowledge base now takes a document in four ways, a citation can be hovered and clicked, and an audit removes only what nothing supports — plus a long tail of research-run and GUI fixes.
+
+### Added
+- **Documents come in four ways.** A document can be taken in four ways, matching what a researcher actually has.
+- **Citations you can hover and click.** Hovering a citation shows what it stands on, clicking it lands on the passage, and a citation points where a reader can actually go.
+- **An audit that removes only what nothing supports.** `/kms verify --ground` looks in the source for what supports a sentence, and `/kms verify --llm --fix` removes what no claim supports and keeps its report.
+- **Titles, runs, cost, and trash in the sidebar.** A page's title appears in the sidebar with what it stands on beneath it, the runs show what each one cost, a click's cost is shown before the click, and the trash is visible.
+- **Thai is found.** Search finds Thai, and the search box actually searches.
+- **KmsEdit changes part of a page.** Change part of a page without resending the rest.
+- **A knowledge base by slug, in the workspace.** A knowledge base can be named by its slug, and a project knowledge base belongs to the workspace.
+- **Removal never destroys what a base held.** Nothing a knowledge base held is destroyed by the command that removes it.
+- **A research run reports itself.** A running job says what it has spent, Retry re-runs what ran, and a run that dies stops claiming the page.
+- **A refresh keeps the page and adds references.** A refresh only refreshes, and a judgement is allowed to think.
+- **A note writes in the language it was given.** A note is as long as its citations and written in the language of what it was given.
+- **The planner sees the notes that matter.** What a note does not cite is measured, and the planner sees the notes that matter.
+- **The slash popup knows the subcommands.**
+- **Drag the KMS sidebar wider.**
+- **The desktop window keeps its stderr.**
+- **A page says what it is about.**
+
+### Fixed
+- **A URL that serves a paper is a paper.**
+- **The web fetchers send a User-Agent.** They previously sent none at all.
+- **An ingest consolidates, never rewrites.** An ingest consolidates into an existing page instead of rewriting it.
+- **Frontmatter the parser doesn't understand is carried.** Frontmatter the parser does not understand is carried, not dropped.
+- **A rename reaches `related:`.** A rename reaches `related:`, and a re-ingest reaches the pages that cite it.
+- **A write replaces the file whole, under a lock.** Shared JSON is changed under a lock.
+- **The dates are the user's dates.** The dates a knowledge base writes are the user's dates.
+- **A title with nothing under it.**
+- **A knowledge base is never changed silently.**
+- **Grounding finds the passage with the rare words.** Grounding finds the passage with the rare words, and says why it found none.
+- **A bare number no longer kills the run.** A bare number in search results no longer kills the run.
+- **A Thai document can be ingested as atomic notes.**
+- **An archived source is in the catalogue.**
+- **A quoted name works on the subcommands.** A quoted name works on the subcommands that never needed quoting.
+- **A knowledge base with a space in its name can be deleted.**
+- **Thai links open; a truncated page can't save over itself.**
+- **/dream describes the header the engine writes.**
+- **Sessions are found in every agent's folder.**
+- **The picker's model list agrees with itself.**
+- **A turn_usage record is not a corrupt line.**
+- **/logs has something to show from a terminal.**
+- **A settings watcher that hangs doesn't hang the session.**
+- **A confirmation dialog is the window's job.**
+- **Cache reads are shown, priced once, and recorded.** Cache reads are shown, priced once, and a research run's cost is recorded.
+
+### Changed
+- **A page is read only when it changes.** A page is read and parsed only when it has changed.
+- **Every call of a batch shares one opening.**
+- **An attached knowledge base stops re-billing.** An attached knowledge base stops re-billing the conversation.
+- **The search index lives beside the vault, not in it.**
+- **Plans do not think by default.**
+
+## [0.133.0] — 2026-09-18
+
+**A bugfix release.** The provider list now shows only providers that can actually be reached, xAI's thinking is no longer dropped, and GUI shells resolve their agent from their own files.
+
+### Fixed
+- **Only reachable providers are listed.** The provider list now shows only providers that can actually be reached, instead of every known one.
+- **xAI's thinking is no longer dropped.** The thinking output from xAI models now survives instead of being discarded.
+- **A GUI shell resolves its agent from disk.** A shell's own assets say which agent it belongs to, rather than trusting a request header.
+
+## [0.132.0] — 2026-09-17
+
+**The app now tells you when a newer release is out.** Web search gains an optional Serply backend, cloud adds a first-time trial and a name-first workspace flow, GUI shells get a working reload button, and a page can be reported through a form.
+
+### Added
+- **An optional Serply backend for web search.** Web search can now run through Serply as an alternative provider ([#211](https://github.com/thClaws/thClaws/issues/211)).
+- **A notice when a newer release is out.** The app checks for a newer version and delivers the notice where the page can hear it.
+- **A first-time cloud trial.** New users get one workspace for three days, plus $3.
+- **A name-first cloud workspace flow.** You are asked for a workspace name, and its slug is derived from it.
+- **A reload button in the shell tab, and a `/reload` that restarts.** GUI shells get a reload button, and the `/reload` command now restarts the host instead of doing nothing.
+- **`/publish` answers in the conversation.** Publishing now replies in the conversation, naming the file it wrote.
+- **Report a page with a form.** A page is reported through a form in the app rather than a published address, and the reporter's own text stays out of the mail subject.
+
+### Changed
+- **The model catalogue was refreshed.** Models and prices were updated to their current values.
+
+### Fixed
+- **Resuming a workspace never showed its status.** Resuming has always returned a status, but the interface never said so. It does now.
+
+## [0.131.0] — 2026-09-16
+
+**Nothing is written into a folder you did not choose.** Opening the app from its icon no longer leaves a workspace behind in whatever folder the system started it in, the start-up folder picker stops asking again on Windows, and an agent created by upgrading a workspace gets the same complete settings file as one you add by hand.
+
+### Fixed
+- **An agent created by upgrading a workspace was missing most of its settings.** When a workspace became multi-agent, its agent kept whatever `.thclaws/settings.json` the workspace had — often only a line or two — while an agent you add yourself gets the full file with every option listed at its default. Upgrading now fills in whatever that file is missing, and leaves everything you had already set exactly as it was. The options list itself was also missing `imageToolsEnabled`, so nothing mentioned the media tools.
+- **Opening the app from its icon left a `.thclaws/` folder wherever it started.** The desktop wrote a workspace's settings the moment it opened, and an app opened from the Start menu or from Finder starts in whatever folder the system gives it — your Documents folder on Windows. That folder then looked like a workspace, so a later launch would offer to upgrade it and move your files into it. Nothing is written now until you pick a folder, and the folder you pick is the one that gets the settings. The window size is no longer saved when no folder has been chosen either, since saving it created the folder too.
+- **A schedule whose folder no longer exists failed over and over.** The run was rejected because the folder was missing, but that happened before the attempt was recorded — so the schedule still looked like it had not run since the last time it succeeded. Every start-up then replayed every missed run, one failure per tick, and the backlog grew by one a day. Such a schedule is now skipped with a single message naming the folder, until you point it somewhere that exists or remove it.
+- **On Windows, picking a workspace folder at start-up asked again, forever.** Choosing a folder outside the one the app launched in restarts the app there, and the restarted app had no memory that you had already answered, so it showed the picker again. The answer now survives the restart. Windows hit this every time because the Start-menu shortcut launches the app in your Documents folder, so every pick is outside it; launching the app from Finder on macOS could loop the same way. Also fixed: a folder inside the workspace could be misread as outside on Windows, because the two paths were compared in different forms.
+
+## [0.130.0] — 2026-09-16
+
+**Quitting is clean again.** Closing the app in a workspace with several agents no longer leaves a crash report behind.
+
+### Fixed
+- **Quitting the desktop app left a crash report behind (#209, #210).** In a workspace with several agents, closing the window tore down the pipes the agents log into while they were still running. Their next log line then killed them, and macOS recorded a crash every time. The app now stops its agents and waits for them before it exits, a failed log write can no longer take an agent down, and a panic is written to `.thclaws/state/logs/panic.log` so one that happens while the logs are gone is still visible.
+
+## [0.129.0] — 2026-09-15
+
+**Your settings work in every agent again.** Global instructions, saved keys and the macOS keychain are the same whichever agent is open.
+
+### Fixed
+- **Inside a workspace with several agents, user-level settings went missing (#207, #208).** Each agent ran with its own home folder, so it never loaded your global `~/.config/thclaws/AGENTS.md`, Settings showed and edited the wrong file, and on macOS saving an API key or CLI token failed with "A default keychain could not be found". Agents now use your real home folder. Anything an earlier version saved into an agent's `.thclaws/bots/<name>/.home/` is no longer read, and the start-up log says so.
+- **Settings → Folder instructions edited the agent's own `AGENTS.md`, not the workspace's.** It now edits `AGENTS.md` at the workspace root, which every agent loads.
+- **Settings accepted any text as a thClaws.cloud CLI token.** A value that does not start with `thc_` is now refused with a message, instead of being saved and breaking cloud calls.
+
+## [0.128.0] — 2026-09-14
+
+**Your files stay in your workspace.** Every agent in a workspace now reads and writes the same files at the workspace root, the files you see in Finder and drag in yourself.
+
+### Changed
+- **All agents in a workspace share its files.** An agent's own folder under `.thclaws/bots/` holds only the agent: its settings, sessions, memory and identity. File tools, the shell, the Files tab and uploads all work on the workspace root.
+- **Upgrading a single-agent workspace moves only the agent.** Its `.thclaws/`, `AGENTS.md`, `CLAUDE.md` and `manifest.json` move into `.thclaws/bots/main/`. Your files and your git repository stay where they are. The workspace is marked layout version 4.
+
+### Fixed
+- **v0.126.0 and v0.127.0 hid your files inside `.thclaws/bots/main/`.** The first time 0.128.0 opens such a workspace, it moves them back to the root and marks it version 4. Nothing is overwritten: a name the root already has stays in the agent folder, and the start-up log names it.
+- **An agent added to a hosted workspace opened without the gateway.** The new agent copies the workspace's gateway choice, but hosted workspaces record it as a provider list, and only the on/off flag was read. The list now counts the same way it does everywhere else.
+
+## [0.127.0] — 2026-09-13
+
+**Workspaces with more than one agent, finished.** Schedules, `/cloud push` and `/cloud pull`, and the OpenAI-compatible API all work again in a workspace that holds several agents, and a workspace that was upgraded can be taken back.
+
+### Added
+- **`thclaws bots unmigrate` takes a workspace back to a single agent.** It undoes the upgrade for a workspace whose one agent is `main`. The agent's files move back to the root, and the host's own `.thclaws/` is kept beside them rather than deleted.
+- **Containers can opt in to the upgrade.** `THCLAWS_AUTO_MIGRATE=1` set explicitly lets a container move a single-agent workspace into the multi-agent layout on open. Without it, containers still never upgrade on their own.
+
+### Changed
+- **Workspace agents are called agents, not bots.** What runs in a workspace is an agent; what is published on thClaws.cloud is an Agent Template. Command names and folder names are unchanged.
+
+### Fixed
+- **Schedules stopped firing in a workspace with more than one agent.** The workspace host skipped the scheduler and left it to its agents, whose home folder is their own, where the schedule list is empty — so none of your schedules ran while such a workspace was open. The host runs the scheduler again; agents under a host don't.
+- **`/cloud push`, `/cloud pull` and the OpenAI-compatible API failed against a workspace with more than one agent.** The workspace host answered them with "not found". It now serves sync over the whole workspace, and carries `/v1` requests to an agent, streaming the response.
+- **A workspace with several agents could send its cloud keepalive more than once, or never report being busy.** Each agent sent its own keepalive. The host now sends the only one, reports busy while any agent is mid-turn, lists its agents, and retries a keepalive that failed.
+
+## [0.126.0] — 2026-09-13
+
+**Many bots in one workspace.** A workspace used to be one agent. It is now a shelf of them: keep a coding agent, a research agent and a writing agent side by side in the same project, and switch between them from a rail on the left.
+
+### Added
+- **Multi-bot workspaces.** Every bot is a whole agent in its own folder under `.thclaws/bots/<name>/` — its own sessions, knowledge bases, settings, and browser profile. A bot's file tools stop at its folder, so one bot cannot read or write another's work.
+  - **Each bot runs as its own process**, supervised by the app. A crash restarts that bot without touching the others; a bot that keeps crashing is parked with the reason instead of looping.
+  - **The bot rail.** Switch bots without losing state — each keeps its conversation, scroll position, terminal buffer and half-typed message, and a bot you switch away from keeps working. In the browser, a bot that finishes in the background shows an unread dot, and one waiting for your approval raises a banner that takes you to it.
+  - **Add a bot from the rail's `+`.** Install any agent from the thClaws.cloud catalogue, or start an empty bot, which behaves exactly like opening a new folder. Up to 8 bots run at once; Restart and Remove are in the same panel. Removing a bot takes it off the rail and leaves its folder on disk.
+  - **Desktop and browser.** The rail works in the desktop app and in `thclaws --serve`. On the desktop, a bot's default GUI shell opens in its UI tab.
+- **Existing workspaces upgrade themselves.** The first time the desktop app or `--serve` opens a single-agent workspace, it moves the project into `.thclaws/bots/main/` — git history included — and says so on start-up. The move is renames only and resumes safely if interrupted.
+  - `thclaws -p` and `--cli` at the workspace root step into the first bot, so scripts keep working. They never trigger the upgrade themselves.
+  - An older thClaws opening an upgraded folder finds an `AGENTS.md` asking you to update, instead of a project that looks empty.
+  - Your home directory is never treated as a workspace. Containers — including hosted workspaces on thClaws.cloud — do not upgrade on their own; `THCLAWS_AUTO_MIGRATE=0` turns it off anywhere.
+  - **Anything holding the old path needs the new one** — an editor window, a script with an absolute path, another clone.
+- **You.com search backend** for `WebSearch`, selected by `YDC_API_KEY` or pinned with `"searchEngine": "youcom"`. Your own key only; not routed through the gateway. Contributed by @mouse-value-add (#205).
+- **Optional bearer token for `--serve`.** Set `THCLAWS_SERVE_TOKEN` and every route except `/healthz` requires it. Unset or blank, `--serve` behaves as before.
+
+### Changed
+- **The browser costs far fewer tokens.** The model now sees 20 browser tools instead of 30 — about 5,400 tokens of tool schema were riding on every request while the browser was on — snapshots are capped, and the prompt teaches the cheap ways to read a page.
+- **The Browser tab shows the page live while the agent works**, not only while you are taking over.
+- **`WebFetch` spends its budget on content.** Scripts, stylesheets, SVG and comments are stripped from HTML before truncation; on the pages measured, that was about three quarters of the bytes.
+- **Model catalogue refreshed.**
+
+### Fixed
+- **Taking over the browser can drag.** Takeover only ever sent clicks, so a slider CAPTCHA you solved by hand never moved. Your press, the path you drag, and the release now reach the page as you make them, in order.
+- **A truncated tool result can be read back.** The full output used to spill to the system temp directory, which the sandbox refuses — so the model saw a sliver of a large page and could report "not found" for something on your screen. It now lands inside the workspace, and the notice says how to read the rest. Old spill files are pruned at start-up.
+- **Publishing never ships another bot.** `.thclaws/bots/` is stripped from published agents, so a bot's sessions and browser logins cannot be uploaded with the agent that contains them.
+- **Frontend dependencies:** 16 Dependabot alerts and both high CodeQL findings cleared.
+
+## [0.125.0] — 2026-09-11
+
+Two fixes you can feel: a gateway workspace that had started failing with "No keys" now works again and repoints itself, and a failed MCP server finally tells you *why* it failed.
+
+### Fixed
+- **"No keys" on a gateway workspace that worked yesterday.** The default model was `deepseek-v4-flash`, which DeepSeek has since retired. Gateway routing only serves models with a price in the catalogue, so a retired id silently fell back to your own API keys — and if you had none, the session died with "No keys". The default is now `deepseek-flash`.
+- **Existing workspaces repoint themselves.** Changing the default only helps new workspaces: a model saved in `.thclaws/settings.json` counts as an explicit choice, so the default never runs again and the retired id would have stayed forever. Opening a workspace pinned to a retired model now moves it to the successor and says so. Your settings file is not rewritten.
+- **A dead MCP server now reports the cause.** A stdio server that failed before the handshake only ever said "mcp transport closed" — the real reason was thrown away with the child's stderr. The start-up error now carries a stderr tail, and names the fix for the failures we can recognise: a corrupt npx cache (with the path to delete), missing Playwright browsers, an unknown package version, an unwritable cache, an unreachable registry.
+
+### Changed
+- **Model catalogue refreshed.** Current provider listings and prices, including a round of OpenRouter repricing.
+
+## [0.124.0] — 2026-09-10
+
+`/publish` is announced properly — the command shipped last release but
+the hosting behind it only went live afterwards. Alongside it: a new
+provider, and a fix for hosted schedules, which could not run at all.
+
+### Added
+- **`/publish <file.html>` puts a self-contained page on the web.** The engine hands the file to thClaws.cloud and hands you back a link like `https://naknxbpwktpz.thclaws.app`. It is for the thing an agent has just built for you — a chart, a form, a one-page report — when "open the file on your machine" isn't enough and you want to send someone a link.
+
+  The command shipped in v0.123.0; the hosting side went live the same day, so it already works if you are on that version. This is the release that says so.
+
+  - **A token and a credit balance above zero are required.** Publishing itself is not billed — the balance is what tells us the account is a real one. Anonymous publishing is written and tested but switched off until abuse reports have somewhere to land.
+  - **Three days, 2 MB, 50 live pages per account.** An expired link stops serving on the request that notices, not when a cleanup job gets round to it.
+  - **Every page gets its own subdomain, not a path.** The dashboard keeps its session in `localStorage`, so pages you publish must not share that origin — and this isolates them from each other too. The id is 12 characters from a 32-symbol alphabet with no `l`, `o`, `0` or `1` to misread: roughly 60 bits, and the URL is the only thing gating access, so treat the link as the secret.
+  - **Your HTML is served as written.** No sanitising, deliberately — the point is that the page the agent built actually works. Containment is the isolated origin and the short life, not a guess about which markup is dangerous.
+  - Published pages are listed on the dashboard with the time left on each, and can be taken down early from there.
+
+- **Publish from the Files tab.** Right-click an `.html` file → "Publish to the web…". It runs the same `/publish`, so the link lands in the conversation where you can copy it and scroll back to it.
+
+- **SIS joins as a provider.** Alibaba Model Studio workspace endpoints, with 110 models in the catalogue under a `sis/` prefix. BYOK, like the other regional Alibaba endpoints. It has no default address — a SIS host carries your workspace id — so `SIS_BASE_URL` is required and the engine says exactly what it wants if you leave it out.
+
+### Fixed
+- **Hosted schedules could not run, and were being deleted.** On thClaws.cloud, `~/.config/thclaws/schedules.json` sat on the container filesystem rather than your workspace volume, so everything you had scheduled was destroyed when the workspace paused — silently, 30 minutes after you closed the tab. And a paused workspace has nothing running to fire a job anyway. Schedules now live on your volume, and the control plane wakes a paused workspace when one comes due. A schedule you disable does not wake it.
+- **`/publish` with no argument described the wrong rules.** The usage line still offered a one-hour anonymous link, which stopped being true when publishing was gated on a token and a balance.
+
+## [0.123.0] — 2026-09-10
+
+thClaws' user manual is finished: thirty-four chapters, audited against the code chapter by chapter and rebuilt into the online manual. The technical manual gains the internals it was missing, and the pricing layer learns DeepSeek's real cache economics.
+
+### Added
+- **The user manual is complete.** Chapters 1–34 now cover every slash command, every tool, all three providers, the permission modes, the plan driver, one-shot schedules, the shell bridge, and `/cloud` push and pull. The four new chapters — loops and goals, Thai PII masking, thClaws Remote, and managed builds and org policy — land this release, and EN/TH parity holds throughout.
+- **The technical manual documents the internals.** PII masking, media generation, OS-level Bash confinement, and Dynamic Workflows each get their own chapter, closing the coverage gap and fixing the cross-repo links.
+- **DeepSeek cache discounts are modelled from the invoice.** Billing now reflects the cache discount rather than charging every token at the full rate.
+
+### Changed
+- **The manuals are reconciled with the code.** A chapter-by-chapter audit corrected stale paths, wrong command signatures, and out-of-date behaviour claims across both manuals — `/model` no longer forks, parallelism is a fixed 8 rather than `min(16, cores-2)`, and `messenger.json` is project-scoped. The retired Paperclip and Movie Maker chapters are dropped, every pre-workspace-v2 path in the technical manual is corrected, and the technical-manual index is rebuilt as 53 grouped topics.
+
+### Fixed
+- **DeepSeek rates were three weeks stale**, and a negative rate is now treated as a sentinel rather than a price. Cached reads are priced too, so a cached token is no longer billed at the full input rate — on real traffic that is about 2.5x less for the same work.
+- **`deepseek-flash` had a quarter of its real context window.** It is DeepSeek-V4.1-Flash and takes 1M tokens, but LiteLLM has no entry for the new id yet, so it inherited the provider's 262k default and truncated long sessions. Vendor-documented windows now override the aggregator and are re-checked on every catalogue refresh, not only when a model is first added.
+- **A subagent could write outside its `writePaths`** using `..` — `output/../escape.txt` matched the glob `output/**` as a string while the file landed at the workspace root. The destination is now resolved, through `..` and symlinks, before the globs see it. The workspace sandbox was never bypassed. Reported by [@kaebmoo](https://github.com/kaebmoo) (#204).
+- **The SDK/MCP goal tools now bridge to the Claude Code subprocess.**
+- **Video job logs land in the state tier.**
+- **Code findings from the manual audit are closed.** The manual walk-through surfaced real bugs in the engine, fixed here.
+
+## [0.122.0] — 2026-09-09
+
+thClaws' HTTP surface learns to speak Anthropic, and the enterprise documentation is rewritten for readers who are new to enterprise software, to AI agents, or to both.
+
+### Added
+- **`--serve` speaks the Anthropic Messages API.** `POST /v1/messages` runs the same agent as `/v1/chat/completions`, in Anthropic's wire shape — so the `anthropic` Python/TS SDKs, anything driven by `ANTHROPIC_BASE_URL`, and LiteLLM's `anthropic/` provider can drive thClaws with no translation layer. Sync and streaming, the latter in Anthropic's documented six-event sequence (`message_start` → `content_block_start` → `content_block_delta`* → `content_block_stop` → `message_delta` → `message_stop`, no `[DONE]` sentinel). The token may arrive as `x-api-key` — what the SDKs send — or as `Authorization: Bearer`; both are compared in constant time. Top-level `system` is appended to thClaws' own system prompt rather than replacing it, and `stop_reason` is normalised onto Anthropic's four values so a non-Anthropic model underneath can't hand an SDK an enum value it will refuse to deserialise. Tool activity is opt-in via `x_thclaws_tool_events` (the SDKs dispatch on the SSE event name, so an unknown event type is not something a strict client can ignore the way it ignores an unknown JSON key). Both endpoints build the agent through one shared constructor, so their tool surface cannot drift. Reference: `thclaws-technical-manual/anthropic-api.md`.
+- **A from-zero primer for the enterprise documentation.** `docs/enterprise{,-th}/concepts.md` explains what "enterprise software" means as a category and why organisations need it, what an AI agent is mechanically and why that is harder to govern than ordinary software, and signing / gateways / SSO / audit from first principles — then traces one request end to end and lists the things that bite. Every existing chapter gained the prose it had been assuming: the admin guide now opens with what the job actually is, and carries a staged rollout plan, a verification checklist and a common-mistakes table.
+- **`ENTERPRISE-th.md`** — the administrator guide in Thai, section for section with the English original, carried to the mirror by the release sync.
+
+### Changed
+- **`ENTERPRISE.md` states its known limitations up front** — stdio MCP not gated, `WebFetch`/`WebSearch` not gateway-routed, `fail_closed` enforced by construction, audit fail-open, no key revocation without a rebuild, Google-only live IdP coverage, and forced auto-approve on shared-server deployments. Plus guidance on which policy blocks to turn on and in what order.
+- **The public README is now workspace-sourced** (`thclaws/README.md`) and rides `make sync-public`. It had gone sixty minor versions stale living only on the mirror. Community PRs against it now need the same cherry-pick as any other code PR; `make sync-public-check` prints the mirror's recent README authors when the two copies differ.
+
+### Fixed
+- **CI survives the artifact service's 403.** GitHub answered `ListArtifacts` with a non-retryable 403 during the v0.121.0 cut, failing `cargo clippy` on both repos in the same minute. Each job that consumes `frontend-dist` now falls back to rebuilding the bundle in place instead of failing on someone else's outage, and `workflow_dispatch` lets a release candidate be verified before it lands on main.
+
+## [0.120.0] — 2026-09-06
+
+Enterprise policies gain a client-side audit trail, and teammates are reaped cleanly on Windows.
+
+### Added
+- **`policies.audit` — client-side tool-call audit (Enterprise Phase 5).** A signed org policy can now record every tool call the agent makes: which tool, who approved it (`auto`, `repl`, `gui`, a LINE/Telegram bot, or a `pre_tool_use` hook), the Bash confine mode and whether it was actually enforced, the files a Write/Edit/Read touched, a 256-byte summary, timing, and SHA-256 digests of the input and output. Payloads never leave the session JSONL — the digests let an auditor verify a record against it. Denied calls are recorded too. Sinks: `file` (JSONL, strftime path rotation) and `http` (batched NDJSON to a collector, same `{{env:…}}` / `{{sso_token}}` auth templates as `gateway`). Fail-open: a sink outage never blocks a tool call; dropped counts are reported. With `correlate_gateway` the org-gateway provider sends `x-thclaws-session` / `x-thclaws-turn` so gateway and client logs join. Design: RFC 0001 in `docs/rfc/` and the `policies.audit` section of `ENTERPRISE.md`. (#203)
+- **`/policy status`** shows the active org policy — source file, issuer, expiry, which blocks are on — and each audit sink with its dropped-record count. REPL and GUI.
+
+### Fixed
+- **Teammates are reaped on Windows when the lead exits.** The lead now kills the background teammate processes it spawned through their own handles instead of relying on `pkill`, which doesn't exist on Windows; a mid-task teammate that rejects the graceful shutdown no longer lingers as an orphan. `pkill` remains as a Unix-only backstop for tmux panes and resumed teams. (#202)
+
+### Changed
+- **The model catalogue is refreshed ahead of the release**, with Appendix A regenerated to match.
+
+## [0.119.0] — 2026-09-04
+
+iApp joins the image providers as the one backend that renders Thai text properly, `/extract` now names where it wrote, and the knowledge sources grow a provenance catalogue.
+
+### Added
+- **iApp is available as an image provider — the one that gets Thai text right.** `TextToImage` / `ImageToImage` gain `text` (up to 4 lines) and `font` (19 Thai faces): iApp *typesets* those lines instead of leaving the diffusion model to draw them, which is what stops Thai script coming back as mangled glyphs. Both modes work — a fresh image, or an edit that keeps the original composition. Needs `IAPP_API_KEY`, settable in Settings alongside the other service keys; bring-your-own-key for now.
+- **Media Studio offers iApp**, with the Thai text and font fields appearing only when it's the selected model — and the `qwen-image-3.0` pair, which had been missing from the picker since it shipped.
+- **`sources/` gets a provenance catalogue and a real ingest path.** Source material is catalogued with where it came from and pulled in through a proper ingest path.
+
+### Changed
+- **The model catalogue now prices image generation across the board.** The two Gemini image models had no rows at all; they and iApp are priced from their vendors' published rates, with Appendix A regenerated to match.
+
+### Fixed
+- **`/extract` names its output folder in the chat result.** The chat only shows the first line of a background agent's result, so a run that opened with prose left you with no path — the folder is now on that line, ready to open in the Files tab.
+
+## [0.118.0] — 2026-08-29
+
+Teammates launch reliably on Windows, user-pointed providers own their model lists, and the model catalogue gets its pre-release refresh.
+
+### Changed
+- **The model catalogue is refreshed ahead of the release.** Pricing and context data are refreshed from the providers, and the online Appendix A is regenerated to match.
+
+### Fixed
+- **Teammates now spawn without a shell.** Argv, env and cwd go straight to the process, so there is nothing for `cmd.exe` to mis-quote — `SpawnTeammate` works on Windows without the `THCLAWS_SHELL` workaround. (#200)
+- **Team directories on Windows drop the verbatim UNC prefix.** The `\\?\` prefix Rust's `canonicalize()` adds is stripped from the team-dir (and `\\?\UNC\` paths stay UNC), so teammates can actually write their status and inbox files. (#200, #201 — thanks @torandben)
+- **User-pointed providers now own their model list.** For a custom endpoint the endpoint, not a fixed list, defines which models are offered.
+
+## [0.117.0] — 2026-08-29
+
+A one-slide-at-a-time PPTX preview lands, the model catalogue gets corrected context windows and pricing, and Qwen-Image 3.x stops rendering smaller images.
+
+### Added
+- **PPTX previews now page one slide at a time.** A `.pptx` preview steps through the deck with ←/→ instead of showing every slide in one long scroll; the rendered PDF stays one click away.
+
+### Changed
+- **The model catalogue is refreshed with current provider pricing.** Qwen3.8-Flash is priced and the catalogue is refreshed from the provider APIs.
+
+### Fixed
+- **Model context windows are sourced from the providers.** The windows for 47 models are pulled from the providers, stale guesses are raised, and the Qwen3.8 and GLM-5.3 values now use their real sizes instead of the provider floor.
+- **The Z.ai GLM-5.3 entry no longer inherits GLM-5's price.** The mis-inherited catalogue price is corrected.
+- **Qwen-Image 3.x no longer renders smaller images.** The size table that shrank images for free is removed.
+
+## [0.116.0] — 2026-08-25
+
+Qwen-Image 3.0 joins the media models, a co-located AI Server is auto-detected and used as the LLM gateway, and the LTX API key moves into the Settings modal. A round of OpenAI-compat, Windows file-link and Task fan-out fixes lands alongside.
+
+### Added
+- **Qwen-Image 3.0 and Qwen-Image 3.0 Pro join the media models.** The two new DashScope image models land in the catalogue alongside LTX 2.3 and LTX 2.5.
+- **A co-located AI Server is auto-detected and used as the LLM gateway.** When an AI Server sits alongside thClaws, it is found automatically and the LLM is routed through its gateway.
+- **The LTX API key is now settable in the Settings modal.** LTX can be configured from Settings alongside the other media providers.
+
+### Changed
+- **The model catalogue is refreshed with current provider pricing.** The four previously unpriced DashScope models now carry prices, and the catalogue is refreshed from the provider APIs.
+
+### Fixed
+- **Linked files render on Windows.** Path comparison is now separator-agnostic, so linked files render correctly on Windows.
+- **OpenAI-compat context-window handling follows the server and retries.** The local clamp is sized from the server, requests refused as over-context are resized and retried, and thinking is no longer forced off.
+- **OpenAI-compat answers are no longer stranded in the thinking channel.** Assembly now delivers them instead of leaving them stuck in the thinking channel.
+- **Task calls now fan out concurrently.** The prompt lets the model issue parallel Task calls instead of running them one at a time.
+
+## [0.115.0] — 2026-08-20
+
+LTX 2.5 joins the media models, third-party agent prompts import as native thClaws packages, and LiteLLM becomes a first-class self-hosted provider. A new FolderIndex tool and a round of shell, markdown-preview and OpenAI fixes land alongside.
+
+### Added
+- **LTX 2.5 now ships alongside LTX 2.3, selectable everywhere.** The new media model id sits next to 2.3 in the catalogue and is carried through to the web copy and Appendix A.
+- **FolderIndex — a deterministic, resumable index of a folder.** The new tool builds a stable index of a folder and resumes an existing index instead of rebuilding it each run.
+- **LiteLLM as a first-class self-hosted provider.** A self-hosted LiteLLM endpoint can be selected as a provider like any built-in one.
+- **Third-party agent prompts convert into thClaws packages.** The agent importer can turn a third-party agent's prompt into a native thClaws package.
+- **Thai capability summary and the full prompt in the import manual.** Agent import now shows the agent's capabilities summarised in Thai and exposes the complete prompt it will run.
+- **`/models` asks a user-pointed endpoint and names it when it fails.** The command can be pointed at a user's endpoint, and a failure now names which endpoint failed.
+
+### Changed
+- **A workspace pull is narrated instead of going quiet for minutes.** The agent narrates the pull's progress so a long update doesn't read as a hang.
+- **A skill's model recommendation survives a retired id.** Recommendations keep working when the model id they point at has been retired.
+
+### Fixed
+- **The Shell tab's PTY is told it is a 256-colour terminal.** Colour-probing programs now see a 256-colour terminal and render correctly.
+- **Stop now kills the command, not just the process it can see.** Bash's Stop terminates the actual running command rather than only the visible process.
+- **Markdown preview keeps `<br>` in table cells, and its links resolve.** Table cells no longer drop `<br>` line breaks, and preview links resolve correctly.
+- **The audit desk paints before hydrating, and Stop unwedges the pane.** It renders before loading data, and Stop can recover a stuck pane.
+- **The GUI-shell preview no longer hangs.** It answered with the wrong key — so every call hung — and handed the bridge a URL where it wants a path; both are corrected.
+- **OpenAI usage is no longer dropped on an unexpected frame shape.** Usage is preserved even when the response frame isn't the shape expected.
+
 ## [0.114.0] — 2026-08-11
 
 Every OpenAI model in the picker now actually works: the `gpt-5.6` family accepts tools, the `-pro` tier reaches the endpoint that serves it, and nine models that OpenAI retired are gone for good.

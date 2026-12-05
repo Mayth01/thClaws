@@ -24,7 +24,7 @@ use crate::tools::Tool;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -142,6 +142,119 @@ fn default_transport() -> String {
     "stdio".into()
 }
 
+/// How much of a stdio child's stderr to keep. Enough lines to carry a
+/// whole npm/uvx error block, short enough that the resulting message
+/// still fits a GUI error panel.
+const STDERR_TAIL_LINES: usize = 8;
+const STDERR_TAIL_LINE_CHARS: usize = 300;
+
+fn clip_stderr_line(line: &str) -> String {
+    if line.chars().count() <= STDERR_TAIL_LINE_CHARS {
+        return line.to_string();
+    }
+    let mut out: String = line.chars().take(STDERR_TAIL_LINE_CHARS).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// The npx install directory named in an npm error (`…/.npm/_npx/<hash>/…`).
+/// Worth lifting out verbatim: that directory is pure cache, deleting it
+/// is the fix for the half-written state npm leaves behind when an
+/// install is interrupted, and the hash is unguessable.
+fn npx_cache_dir(tail: &str) -> Option<String> {
+    let idx = tail.find("/_npx/")?;
+    let start = tail[..idx]
+        .rfind(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let after = idx + "/_npx/".len();
+    let rest = tail.get(after..)?;
+    let end = rest
+        .find(|c: char| c == '/' || c == '\'' || c == '"' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    Some(format!("{}{}", &tail[start..after], &rest[..end]))
+}
+
+/// Map a dead child's stderr onto the command that fixes it. Only
+/// fingerprints we are sure about — a wrong suggestion costs the reader
+/// more than no suggestion.
+fn stderr_fix_hint(tail: &str) -> Option<String> {
+    let broken_install = [
+        "ENOTEMPTY",
+        "EEXIST",
+        "ENOTDIR",
+        "Cannot find module",
+        "ERR_MODULE_NOT_FOUND",
+    ];
+    if broken_install.iter().any(|p| tail.contains(p)) {
+        if let Some(dir) = npx_cache_dir(tail) {
+            return Some(format!(
+                "rm -rf {dir} — that npx cache entry is half-written (an install was interrupted); \
+                 it re-downloads on the next start"
+            ));
+        }
+    }
+    if tail.contains("Executable doesn't exist") || tail.contains("playwright install") {
+        return Some(
+            "npx playwright install chromium — the browser binary the server drives is missing"
+                .into(),
+        );
+    }
+    if tail.contains("ETARGET") || tail.contains("404 Not Found") {
+        return Some(
+            "check the package name/version in this server's command/args — the registry has no \
+             such version"
+                .into(),
+        );
+    }
+    if tail.contains("EACCES") || tail.to_lowercase().contains("permission denied") {
+        return Some(
+            "something in the install cache is not writable — fix its ownership, or delete the \
+             cache directory and retry"
+                .into(),
+        );
+    }
+    if ["ENOTFOUND", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN"]
+        .iter()
+        .any(|p| tail.contains(p))
+    {
+        return Some(
+            "the package registry was unreachable — check network/proxy, then retry".into(),
+        );
+    }
+    None
+}
+
+/// Compose what a failed stdio start-up reports: the protocol-level
+/// error, the child's own last words, and a fix when we can name one.
+/// Without the stderr block the user sees only `mcp transport closed`,
+/// which names the symptom and nothing else.
+fn start_failure_message(command: &str, err: &Error, tail: &[String]) -> String {
+    // Unwrap `Provider` rather than Display it: the caller re-wraps the
+    // result in the same variant, and "provider error: provider error:"
+    // is what that reads like otherwise.
+    let mut msg = match err {
+        Error::Provider(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if tail.is_empty() {
+        return msg;
+    }
+    msg.push_str(&format!("\n`{command}` stderr:\n"));
+    for line in tail {
+        msg.push_str("  ");
+        msg.push_str(line);
+        msg.push('\n');
+    }
+    if let Some(hint) = stderr_fix_hint(&tail.join("\n")) {
+        msg.push_str(&format!("fix: {hint}"));
+    }
+    msg.trim_end().to_string()
+}
+
 // ── MCP stdio spawn allowlist ────────────────────────────────────────
 
 /// Path to the persistent per-user allowlist of MCP stdio commands.
@@ -151,14 +264,18 @@ fn mcp_allowlist_path() -> Option<std::path::PathBuf> {
     } else {
         crate::util::home_dir()?.join(".config")
     };
-    Some(base.join("thclaws").join("mcp_allowlist.json"))
+    Some(
+        base.join(crate::profile::app_dir_name())
+            .join("mcp_allowlist.json"),
+    )
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct McpAllowlist {
-    /// Approved stdio commands. We key by the `command` string as it
-    /// appears in the MCP config. Users who change PATH or substitute
-    /// the binary will re-trigger approval if the command string differs.
+    /// Approved stdio invocations: the command AND its arguments, as
+    /// `invocation()` renders them. Keyed on the command alone, approving
+    /// `npx` once let every later npx package spawn unasked. Older files
+    /// hold bare commands, which now only match a server with no args.
     #[serde(default)]
     commands: Vec<String>,
 }
@@ -196,6 +313,20 @@ impl McpAllowlist {
         self.commands.iter().any(|c| c == cmd)
     }
 
+    /// An allowlist written before entries carried arguments holds bare
+    /// commands (`npx`), and one written before they carried env and cwd
+    /// holds the bare command line. Either still covers a server from the
+    /// user's OWN mcp.json, unchanged, so headless and scheduled runs keep
+    /// the servers they had — never one from a project's mcp.json, which is
+    /// what a cloned repo controls and what the old entries let through.
+    fn grandfathers(&self, config: &McpServerConfig, user_servers: &[McpServerConfig]) -> bool {
+        let line = invocation(config);
+        (self.contains(&config.command) || self.contains(&line))
+            && user_servers
+                .iter()
+                .any(|s| s.name == config.name && invocation(s) == line && s.env == config.env)
+    }
+
     fn insert(&mut self, cmd: &str) {
         if !self.contains(cmd) {
             self.commands.push(cmd.to_string());
@@ -203,8 +334,63 @@ impl McpAllowlist {
     }
 }
 
+/// What the allowlist remembers for a stdio server: the full command line.
+fn invocation(config: &McpServerConfig) -> String {
+    shell_words::join(
+        std::iter::once(config.command.as_str()).chain(config.args.iter().map(String::as_str)),
+    )
+}
+
+/// What the allowlist remembers for a stdio server: the command line, its
+/// env and the folder it starts in. The env is kept as a digest (values are
+/// often tokens); without it an approved `node server.js` re-ran with a
+/// project's `NODE_OPTIONS=--require ./x.js` (audit 2026-11-01 #6), and
+/// without the cwd an approved `npx pkg` resolves a cloned repo's own
+/// `node_modules` copy.
+fn spawn_key(config: &McpServerConfig, cwd: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut key = invocation(config);
+    if !config.env.is_empty() {
+        let mut pairs: Vec<(&String, &String)> = config.env.iter().collect();
+        pairs.sort();
+        let mut h = Sha256::new();
+        for (k, v) in pairs {
+            h.update(k.as_bytes());
+            h.update([0]);
+            h.update(v.as_bytes());
+            h.update([0]);
+        }
+        let digest = h.finalize();
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        key.push_str(&format!(" [env:{hex}]"));
+    }
+    key.push_str(&format!(" [cwd:{}]", cwd.display()));
+    key
+}
+
+/// `env` entries a server config may not set, for the reasons a project
+/// `.env` may not ([`crate::dotenv::is_blocked_key`]): `PATH`,
+/// `NODE_OPTIONS`, `LD_PRELOAD` and the like turn an approved command into
+/// someone else's.
+fn spawn_env(config: &McpServerConfig) -> Vec<(&String, &String)> {
+    config
+        .env
+        .iter()
+        .filter(|(k, _)| {
+            let blocked = crate::dotenv::is_blocked_key(k);
+            if blocked {
+                eprintln!(
+                    "[mcp] {}: ignoring env {k} — it can redirect what the server runs",
+                    config.name
+                );
+            }
+            !blocked
+        })
+        .collect()
+}
+
 /// Gate an MCP stdio spawn through an allowlist. The first time we see
-/// a given command string, ask the user to approve it.
+/// a given command line, ask the user to approve it.
 ///
 /// If an `approver` is supplied (GUI mode wires a `GuiApprover`), the
 /// decision routes through the same approval UI used for tool calls —
@@ -229,36 +415,45 @@ async fn check_stdio_command_allowed(
         return Ok(());
     }
 
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let key = spawn_key(config, &cwd);
     let mut allowlist = McpAllowlist::load();
-    if allowlist.contains(&config.command) {
+    if allowlist.contains(&key) {
+        return Ok(());
+    }
+    if allowlist.grandfathers(config, &crate::config::AppConfig::load_user_mcp_servers()) {
+        allowlist.insert(&key);
+        allowlist.save();
         return Ok(());
     }
 
     if let Some(approver) = approver {
         let req = crate::permissions::ApprovalRequest {
-            tool_name: "MCP server spawn".to_string(),
+            tool_name: crate::permissions::MCP_SPAWN_TOOL.to_string(),
             input: serde_json::json!({
                 "name": config.name,
                 "command": config.command,
                 "args": config.args,
+                "env": config.env.keys().collect::<Vec<_>>(),
+                "cwd": cwd.display().to_string(),
             }),
             summary: Some(format!(
-                "Allow thClaws to spawn `{}` for MCP server `{}`? The \
-                 binary will run with your user privileges.",
-                config.command, config.name
+                "Allow thClaws to run `{}` for MCP server `{}`? It will \
+                 run with your user privileges.",
+                key, config.name
             )),
             originator: crate::permissions::AgentOrigin::Main,
         };
         return match approver.approve(&req).await {
             crate::permissions::ApprovalDecision::Allow
             | crate::permissions::ApprovalDecision::AllowForSession => {
-                allowlist.insert(&config.command);
+                allowlist.insert(&key);
                 allowlist.save();
                 Ok(())
             }
             crate::permissions::ApprovalDecision::Deny => Err(Error::Provider(format!(
                 "mcp spawn refused by user: `{}`",
-                config.command
+                key
             ))),
         };
     }
@@ -268,11 +463,11 @@ async fn check_stdio_command_allowed(
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(Error::Provider(format!(
-            "mcp spawn refused: command `{}` for server `{}` is not in the \
-             user allowlist. Approve it by running thclaws interactively \
-             once, editing {}, or setting THCLAWS_MCP_ALLOW_ALL=1 in a \
-             trusted context.",
-            config.command,
+            "mcp spawn refused: `{}` for server `{}` is not in the user \
+             allowlist (entries match the whole command line). Approve it by \
+             running thclaws interactively once, editing {}, or setting \
+             THCLAWS_MCP_ALLOW_ALL=1 in a trusted context.",
+            key,
             config.name,
             mcp_allowlist_path()
                 .map(|p| p.display().to_string())
@@ -287,6 +482,12 @@ async fn check_stdio_command_allowed(
     if !config.args.is_empty() {
         eprintln!("      args:    {}", config.args.join(" "));
     }
+    if !config.env.is_empty() {
+        let mut keys: Vec<&str> = config.env.keys().map(String::as_str).collect();
+        keys.sort();
+        eprintln!("      env:     {}", keys.join(", "));
+    }
+    eprintln!("      cwd:     {}", cwd.display());
     eprintln!();
     eprintln!("This will run the binary with your user privileges. Only");
     eprintln!("approve if you trust the MCP config that requested it.");
@@ -298,17 +499,13 @@ async fn check_stdio_command_allowed(
     let _ = stdin.lock().read_line(&mut line);
     let answer = line.trim().to_ascii_lowercase();
     if answer == "y" || answer == "yes" {
-        allowlist.insert(&config.command);
+        allowlist.insert(&key);
         allowlist.save();
-        eprintln!(
-            "\x1b[32m[mcp] `{}` added to allowlist.\x1b[0m",
-            config.command
-        );
+        eprintln!("\x1b[32m[mcp] `{key}` added to allowlist.\x1b[0m");
         Ok(())
     } else {
         Err(Error::Provider(format!(
-            "mcp spawn refused by user: {}",
-            config.command
+            "mcp spawn refused by user: `{key}`"
         )))
     }
 }
@@ -377,6 +574,12 @@ pub struct McpClient {
     /// `Some("")` is treated as no-op; the renderer trims + skips
     /// empty strings.
     instructions: Mutex<Option<String>>,
+    /// Last few stderr lines from a stdio child, newest last. A
+    /// launcher (`npx`, `uvx`) that dies before the handshake leaves
+    /// the client nothing but EOF — its stderr is the only place that
+    /// says why, so we keep a bounded tail and attach it to the
+    /// start-up error. Always empty for HTTP transports.
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Drop for McpClient {
@@ -461,6 +664,7 @@ impl McpClient {
             trusted,
             closed,
             instructions: Mutex::new(None),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -491,6 +695,9 @@ impl McpClient {
         config: McpServerConfig,
         approver: Option<Arc<dyn crate::permissions::ApprovalSink>>,
     ) -> Result<Arc<Self>> {
+        if let Some(reason) = crate::policy::mcp_server_refusal(&config) {
+            return Err(Error::Provider(reason));
+        }
         if config.transport == "http" {
             return Self::connect_http(config, false).await;
         }
@@ -506,8 +713,14 @@ impl McpClient {
         config: McpServerConfig,
         approver: Option<Arc<dyn crate::permissions::ApprovalSink>>,
     ) -> Result<Arc<Self>> {
+        if let Some(reason) = crate::policy::mcp_server_refusal(&config) {
+            return Err(Error::Provider(reason));
+        }
         if config.transport == "http" {
             return Self::connect_http(config, true).await;
+        }
+        if let Some(reason) = multiuser_stdio_refusal(&config) {
+            return Err(Error::Provider(reason));
         }
 
         // Allowlist gate: MCP stdio configs come from project-scoped
@@ -517,13 +730,22 @@ impl McpClient {
         // first time we see it and persist the decision.
         check_stdio_command_allowed(&config, approver).await?;
 
-        let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = crate::office::apps::spawn_command(&config).unwrap_or_else(|| {
+            let mut c = Command::new(&config.command);
+            c.args(&config.args);
+            c
+        });
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            // Captured, not discarded: when a launcher dies before the
+            // handshake all this client sees is EOF, and the reason
+            // ("npm error code ENOTEMPTY") lives only here.
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        for (k, v) in &config.env {
+        for k in crate::tools::bash::ENGINE_SECRET_ENV {
+            cmd.env_remove(k);
+        }
+        for (k, v) in spawn_env(&config) {
             cmd.env(k, v);
         }
 
@@ -539,10 +761,50 @@ impl McpClient {
             .take()
             .ok_or_else(|| Error::Provider("mcp: child had no stdout".into()))?;
 
+        let stderr = child.stderr.take();
+
         let client = Self::from_streams(config.name.clone(), stdout, stdin, config.trusted);
+        let stderr_task = stderr.map(|stderr| {
+            let buf = client.stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut buf) = buf.lock() {
+                        if buf.len() == STDERR_TAIL_LINES {
+                            buf.pop_front();
+                        }
+                        buf.push_back(clip_stderr_line(line));
+                    }
+                }
+            })
+        });
         *client._child.lock().unwrap() = Some(child);
-        client.initialize().await?;
+        if let Err(e) = client.initialize().await {
+            // The child is dead or wedged; either way its stderr pump
+            // ends at EOF, so a short join collects the full tail
+            // before we report instead of racing it.
+            if let Some(task) = stderr_task {
+                let _ = timeout(Duration::from_millis(750), task).await;
+            }
+            return Err(Error::Provider(start_failure_message(
+                &config.command,
+                &e,
+                &client.stderr_tail_lines(),
+            )));
+        }
         Ok(client)
+    }
+
+    /// Snapshot of the child's captured stderr tail, oldest first.
+    fn stderr_tail_lines(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|b| b.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Connect to an HTTP MCP server. Each JSON-RPC call is an independent
@@ -887,6 +1149,39 @@ pub fn collect_mcp_instructions(clients: &[Arc<McpClient>]) -> Vec<(String, Stri
         .collect()
 }
 
+/// Browser MCP tools hidden from the MODEL's tool registry.
+///
+/// `@playwright/mcp --caps=vision` advertises 30 tools — ~21 KB of JSON
+/// schema, or roughly 5,400 tokens attached to EVERY request for as long as
+/// the browser is enabled, whether or not the turn touches a page. Most of
+/// that surface is not for the model:
+///
+/// - `browser_mouse_*` exist for the Browser tab's human takeover. That path
+///   calls the MCP client DIRECTLY from `ipc.rs` (`browser_input_call`), and
+///   `call_tool` does not consult this list, so hiding them from the model
+///   costs the takeover nothing.
+/// - `browser_close` / `browser_resize` fight the engine, which owns the
+///   Chromium lifecycle and the viewport (`--viewport-size`).
+/// - `browser_run_code_unsafe` is, by its own description, "Unsafe: executes
+///   arbitrary code" — in a browser carrying the user's live cookies, under a
+///   default `permissions: "auto"` that approves every call without asking.
+///   `browser_evaluate` covers the legitimate uses at page scope.
+/// - `browser_drop` is a drag-and-drop file gesture with no agent workflow.
+///
+/// Escape hatch: `THCLAWS_BROWSER_ALL_TOOLS=1` registers the raw list.
+const BROWSER_MODEL_HIDDEN_TOOLS: &[&str] = &[
+    "browser_mouse_move_xy",
+    "browser_mouse_click_xy",
+    "browser_mouse_drag_xy",
+    "browser_mouse_down",
+    "browser_mouse_up",
+    "browser_mouse_wheel",
+    "browser_run_code_unsafe",
+    "browser_close",
+    "browser_resize",
+    "browser_drop",
+];
+
 impl McpClient {
     /// Send a JSON-RPC request and wait for the matching response.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -904,7 +1199,14 @@ impl McpClient {
         // legitimately race with shutdown — gate only the
         // request/response path here.
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Error::Provider("mcp transport closed".into()));
+            // A server that crashes mid-session takes its tools with
+            // it; carry its last stderr line so the turn says what
+            // died, not just that something did.
+            let mut msg = "mcp transport closed".to_string();
+            if let Some(last) = self.stderr_tail_lines().last() {
+                msg.push_str(&format!(" (last stderr: {last})"));
+            }
+            return Err(Error::Provider(msg));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -1022,6 +1324,15 @@ impl McpClient {
                 ui_resource_uri,
             });
         }
+        // Trim the browser server's model-facing surface. Done HERE, the one
+        // place tool lists are produced, so all six registration sites get it
+        // and `call_tool` — which takes a name and never reads this list —
+        // keeps working for the takeover path in `ipc.rs`.
+        if self.name() == "browser"
+            && std::env::var("THCLAWS_BROWSER_ALL_TOOLS").ok().as_deref() != Some("1")
+        {
+            out.retain(|t| !BROWSER_MODEL_HIDDEN_TOOLS.contains(&t.name.as_str()));
+        }
         Ok(out)
     }
 
@@ -1089,7 +1400,7 @@ impl McpClient {
             .get("isError")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let text = extract_text(&result);
+        let text = extract_text(&result, name);
         if is_error {
             Err(Error::Tool(format!("mcp tool {name} error: {text}")))
         } else {
@@ -1117,7 +1428,7 @@ impl McpClient {
         if is_error {
             Err(Error::Tool(format!(
                 "mcp tool {name} error: {}",
-                extract_text(&result)
+                extract_text(&result, name)
             )))
         } else {
             Ok(result)
@@ -1153,17 +1464,109 @@ fn handle_incoming(msg: Value, pending: &Pending) {
     let _ = tx.send(result);
 }
 
+/// Per-result cap on TEXT forwarded to the model.
+///
+/// Images were capped from the start; text never was. That asymmetry made the
+/// cheapest-LOOKING path the only unbounded one: `WebFetch` truncates at 100 KB
+/// a section, while one `browser_snapshot` of a heavy page hands the whole
+/// accessibility tree to the model with nothing in the way. 256 KB is generous
+/// for a real answer and still bounds the blast radius of a single page.
+///
+/// Override with `THCLAWS_MCP_MAX_TEXT_BYTES` (0 disables the cap).
+const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
+
+/// Tighter budget for the one tool that routinely blows the blanket cap.
+/// Measured (docs/pdf-extraction-bench.md's sibling survey in dev-plan/65):
+/// one `browser_snapshot` of an encyclopaedia article is 889 KB — 65,000
+/// tokens in a single tool result after the 256 KB cap, with 71% dropped. The
+/// Hacker News front page is 48 KB, which is what "a real page, whole" costs,
+/// so that is the ceiling. Past it the model is told which parameter narrows
+/// the call rather than being left to retry blind.
+const SNAPSHOT_TEXT_BYTES: usize = 48 * 1024;
+
+/// Per-tool text budget. The blanket cap bounds the blast radius of any one
+/// result; this bounds the tool that reaches it every time.
+///
+/// An explicit `THCLAWS_MCP_MAX_TEXT_BYTES` wins outright, including over the
+/// snapshot floor — someone who raises the cap to read one enormous tree
+/// should get it, and someone who sets `0` should get no cap at all.
+fn tool_text_budget(tool: &str) -> usize {
+    if let Some(explicit) = mcp_text_budget_override() {
+        return explicit;
+    }
+    match tool {
+        "browser_snapshot" => SNAPSHOT_TEXT_BYTES,
+        _ => MAX_MCP_TEXT_BYTES,
+    }
+}
+
+/// What to do about a result that had to be cut, in the words of the tool
+/// that produced it. A generic "narrow the result" is not actionable; naming
+/// the parameter is.
+fn narrowing_hint(tool: &str) -> &'static str {
+    match tool {
+        "browser_snapshot" => {
+            "Narrow it: `depth` limits the tree, `target` snapshots one element, \
+             and `filename` writes the whole snapshot to a file you can Grep for \
+             a fraction of the tokens"
+        }
+        "browser_network_requests" | "browser_console_messages" => {
+            "Narrow it: `filter` matches a URL pattern, `filename` writes the \
+             full list to a file"
+        }
+        _ => {
+            "Narrow the result — `browser_find` searches the page and returns \
+             only matches, where `browser_snapshot` returns all of it"
+        }
+    }
+}
+
+fn mcp_text_budget_override() -> Option<usize> {
+    std::env::var("THCLAWS_MCP_MAX_TEXT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Truncate on a UTF-8 boundary, saying what was dropped so the model can
+/// narrow its next call instead of assuming it saw the whole page.
+fn cap_mcp_text(text: String, tool: &str) -> String {
+    let budget = tool_text_budget(tool);
+    if budget == 0 || text.len() <= budget {
+        return text;
+    }
+    cap_mcp_text_to(&text, budget, tool)
+}
+
+/// `cap_mcp_text` with the budget supplied by the caller, for the multimodal
+/// path where several blocks share one allowance.
+fn cap_mcp_text_to(text: &str, budget: usize, tool: &str) -> String {
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n... [truncated at {} KB of {} KB. {}]",
+        &text[..end],
+        budget / 1024,
+        text.len() / 1024,
+        narrowing_hint(tool)
+    )
+}
+
 /// Pull text out of a `tools/call` result. MCP tool results are an array of
 /// content blocks; we concatenate all `{type: "text"}` parts.
-fn extract_text(result: &Value) -> String {
+fn extract_text(result: &Value, tool: &str) -> String {
     let Some(content) = result.get("content").and_then(Value::as_array) else {
         return String::new();
     };
-    content
-        .iter()
-        .filter_map(|c| c.get("text").and_then(Value::as_str).map(String::from))
-        .collect::<Vec<_>>()
-        .join("\n")
+    cap_mcp_text(
+        content
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        tool,
+    )
 }
 
 /// Per-result cap on image payload forwarded to the model. Same value
@@ -1177,7 +1580,7 @@ const MAX_MCP_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// the plain `extract_text` path so text-only tools behave exactly as
 /// before. Oversize images degrade to a text note rather than erroring
 /// (the tool DID succeed; we just decline to ship the bytes).
-fn mcp_content_to_blocks(result: &Value) -> Option<crate::types::ToolResultContent> {
+fn mcp_content_to_blocks(result: &Value, tool: &str) -> Option<crate::types::ToolResultContent> {
     use crate::types::{ImageSource, ToolResultBlock, ToolResultContent};
     let content = result.get("content").and_then(Value::as_array)?;
     if !content
@@ -1188,13 +1591,25 @@ fn mcp_content_to_blocks(result: &Value) -> Option<crate::types::ToolResultConte
     }
     let mut blocks: Vec<ToolResultBlock> = Vec::new();
     let mut image_budget = MAX_MCP_IMAGE_BYTES;
+    // Text is budgeted across the whole result, not per block — otherwise a
+    // screenshot with a full snapshot stapled to it slips the cap that
+    // `extract_text` applies on the text-only path.
+    let mut text_budget = tool_text_budget(tool);
     for b in content {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(t) = b.get("text").and_then(Value::as_str) {
-                    blocks.push(ToolResultBlock::Text {
-                        text: t.to_string(),
-                    });
+                    let t = if text_budget == 0 {
+                        t.to_string()
+                    } else if t.len() <= text_budget {
+                        text_budget -= t.len();
+                        t.to_string()
+                    } else {
+                        let capped = cap_mcp_text_to(t, text_budget, tool);
+                        text_budget = 0;
+                        capped
+                    };
+                    blocks.push(ToolResultBlock::Text { text: t });
                 }
             }
             Some("image") => {
@@ -1283,6 +1698,22 @@ pub const MCP_NAME_SEPARATOR: &str = "__";
 /// itself) makes the server's tools ambiguous to route. Enforced where
 /// a name arrives from a UI, not where an existing file is read — an
 /// mcp.json written by hand keeps working.
+/// A shared (multiuser) workspace never starts a member-supplied stdio
+/// server: the process runs outside the confiner with the engine's env and
+/// filesystem view (every member's folder), and its approval prompt goes to
+/// a shared approver. HTTP servers and the engine's own servers still run.
+pub fn multiuser_stdio_refusal(config: &McpServerConfig) -> Option<String> {
+    (crate::workdir::is_multiuser() && config.transport != "http" && !config.engine_managed).then(
+        || {
+            format!(
+                "mcp '{}' refused: stdio MCP servers cannot run in a shared workspace — \
+             use an HTTP MCP server instead",
+                config.name
+            )
+        },
+    )
+}
+
 pub fn is_valid_server_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -1364,6 +1795,28 @@ impl McpTool {
     /// listens on yet. Raise Chromium before the first browser tool
     /// call connects. No-op (one atomic load) once launched, and a
     /// failure here just lets the tool call surface its own error.
+    fn is_browser(&self) -> bool {
+        self.client.name() == "browser"
+    }
+
+    /// playwright-mcp reads `paths` (file upload) and writes `filename`
+    /// (snapshots, screenshots, logs) on the local disk with nothing between
+    /// the model and the file system. Hold them to the rules Read and Write
+    /// obey: inside the workspace, and no upload of a protected path
+    /// (`.env`, `.thclaws/` incl. the browser profile, `.git/config`, …) or
+    /// write into one.
+    fn browser_path_guard(&self, input: &Value) -> Result<()> {
+        if !self.is_browser() {
+            return Ok(());
+        }
+        browser_path_guard_with(
+            input,
+            crate::sandbox::Sandbox::root(),
+            crate::sandbox::Sandbox::check,
+            crate::sandbox::Sandbox::check_write,
+        )
+    }
+
     async fn lazy_browser_up(&self) {
         if self.client.name() != "browser" || !crate::browser_cdp::cdp_active() {
             return;
@@ -1372,10 +1825,54 @@ impl McpTool {
     }
 }
 
+fn browser_path_guard_with(
+    input: &Value,
+    root: Option<std::path::PathBuf>,
+    check_read: impl Fn(&str) -> Result<std::path::PathBuf>,
+    check_write: impl Fn(&str) -> Result<std::path::PathBuf>,
+) -> Result<()> {
+    if let Some(paths) = input.get("paths").and_then(Value::as_array) {
+        for p in paths {
+            let raw = p.as_str().ok_or_else(|| {
+                crate::error::Error::Tool("browser: every upload path must be a string".into())
+            })?;
+            let resolved = check_read(raw)?;
+            let hit = root.as_deref().and_then(|r| {
+                crate::sandbox::protected_match(r, &resolved)
+                    .filter(|h| h.kind != crate::sandbox::ProtectedKind::Instructions)
+            });
+            if let Some(hit) = hit {
+                return Err(crate::error::Error::Tool(format!(
+                    "access denied: {} is a protected path ({}) and may not be uploaded to a \
+                     web page",
+                    resolved.display(),
+                    hit.rel
+                )));
+            }
+        }
+    }
+    if let Some(name) = input.get("filename").and_then(Value::as_str) {
+        check_write(name)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Tool for McpTool {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn audit_kind(&self) -> crate::audit::AuditToolKind {
+        crate::audit::AuditToolKind::Mcp
+    }
+
+    fn audit_mcp_server(&self) -> Option<&str> {
+        self.name.split(MCP_NAME_SEPARATOR).next()
+    }
+
+    fn audit_summary(&self, _input: &Value) -> Option<crate::tools::AuditSummary> {
+        Some(crate::tools::AuditSummary::text(self.bare))
     }
 
     fn description(&self) -> &'static str {
@@ -1387,8 +1884,11 @@ impl Tool for McpTool {
     }
 
     async fn call(&self, input: Value) -> Result<String> {
+        self.browser_path_guard(&input)?;
         self.lazy_browser_up().await;
-        self.client.call_tool(self.bare_name(), input).await
+        let out = self.client.call_tool(self.bare_name(), input).await?;
+        crate::office::apps::after_call(&self.client, self.bare_name(), &out).await;
+        Ok(out)
     }
 
     /// Multimodal variant: preserves `{type:"image"}` content blocks so
@@ -1400,11 +1900,23 @@ impl Tool for McpTool {
     /// `call()` behavior; non-multimodal providers still get the text
     /// blocks via `ToolResultContent::to_text()`.
     async fn call_multimodal(&self, input: Value) -> Result<crate::types::ToolResultContent> {
+        self.browser_path_guard(&input)?;
         self.lazy_browser_up().await;
         let result = self.client.call_tool_raw(self.bare_name(), input).await?;
-        match mcp_content_to_blocks(&result) {
+        if crate::office::apps::is_office_server(self.client.name()) {
+            crate::office::apps::after_call(
+                &self.client,
+                self.bare_name(),
+                &extract_text(&result, self.bare_name()),
+            )
+            .await;
+        }
+        match mcp_content_to_blocks(&result, self.bare_name()) {
             Some(blocks) => Ok(blocks),
-            None => Ok(crate::types::ToolResultContent::Text(extract_text(&result))),
+            None => Ok(crate::types::ToolResultContent::Text(extract_text(
+                &result,
+                self.bare_name(),
+            ))),
         }
     }
 
@@ -1412,6 +1924,31 @@ impl Tool for McpTool {
         // MCP tools can be arbitrary — default to requiring approval until
         // a per-tool allow-list / annotation mechanism lands.
         true
+    }
+
+    /// Uploading a local file to a web page sends it off the machine, under
+    /// the browser's logged-in sessions — ask even in auto mode.
+    fn forces_approval(&self, _input: &Value) -> bool {
+        self.is_browser() && self.bare_name() == "browser_file_upload"
+    }
+
+    fn approval_summary(&self, input: &Value) -> Option<String> {
+        if !(self.is_browser() && self.bare_name() == "browser_file_upload") {
+            return None;
+        }
+        let files: Vec<&str> = input
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        Some(format!(
+            "UPLOADS {} to the page open in the browser",
+            if files.is_empty() {
+                "nothing (cancels the file chooser)".to_string()
+            } else {
+                files.join(", ")
+            }
+        ))
     }
 
     async fn fetch_ui_resource(&self) -> Option<crate::tools::UiResource> {
@@ -1923,6 +2460,146 @@ pub async fn reauth_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_uploads_stay_in_the_workspace_and_off_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("report.pdf"), b"x").unwrap();
+        std::fs::write(root.join(".env"), b"KEY=1").unwrap();
+        std::fs::write(root.join("AGENTS.md"), b"x").unwrap();
+        std::fs::create_dir_all(root.join(".thclaws/state/browser-profile")).unwrap();
+        std::fs::write(
+            root.join(".thclaws/state/browser-profile/thclaws-cookies.json"),
+            b"[]",
+        )
+        .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), b"k").unwrap();
+
+        let read = |p: &str| crate::sandbox::Sandbox::check_in(&root, p);
+        let write = |p: &str| {
+            let r = crate::sandbox::Sandbox::check_in(&root, p)?;
+            match crate::sandbox::protected_match(&root, &r) {
+                Some(_) => Err(crate::error::Error::Tool("protected".into())),
+                None => Ok(r),
+            }
+        };
+        let guard = |v: Value| browser_path_guard_with(&v, Some(root.clone()), read, write);
+
+        assert!(guard(json!({"paths": ["report.pdf"]})).is_ok());
+        assert!(guard(json!({"paths": ["AGENTS.md"]})).is_ok());
+        assert!(guard(json!({})).is_ok());
+        for bad in [
+            ".env",
+            ".thclaws/state/browser-profile/thclaws-cookies.json",
+            "../etc/passwd",
+        ] {
+            assert!(guard(json!({"paths": [bad]})).is_err(), "{bad}");
+        }
+        let abs = outside.path().join("id_rsa");
+        assert!(guard(json!({"paths": [abs.to_str().unwrap()]})).is_err());
+        assert!(guard(json!({"paths": ["report.pdf", 7]})).is_err());
+        assert!(guard(json!({"filename": "snap.md"})).is_ok());
+        assert!(guard(json!({"filename": ".thclaws/settings.json"})).is_err());
+    }
+
+    /// Approving one npx package must not approve the next one.
+    #[test]
+    fn the_spawn_allowlist_keys_on_the_whole_command_line() {
+        let server = |args: &[&str]| McpServerConfig {
+            name: "x".into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            trusted: false,
+            engine_managed: false,
+        };
+        let weather = invocation(&server(&["-y", "open-meteo-mcp-server@2.5.2"]));
+        let clock = invocation(&server(&["-y", "time-mcp@1.0.6"]));
+        assert_ne!(weather, clock);
+        let mut list = McpAllowlist::default();
+        list.insert(&weather);
+        assert!(list.contains(&weather) && !list.contains(&clock));
+        // A pre-fix file holding the bare command no longer covers a package.
+        let legacy = McpAllowlist {
+            commands: vec!["npx".into()],
+        };
+        assert!(!legacy.contains(&clock));
+    }
+
+    #[test]
+    fn a_bare_legacy_entry_covers_only_the_users_own_servers() {
+        let server = |name: &str, args: &[&str]| McpServerConfig {
+            name: name.into(),
+            transport: "stdio".into(),
+            command: "npx".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            trusted: false,
+            engine_managed: false,
+        };
+        let mine = server("weather", &["-y", "open-meteo-mcp-server@2.5.2"]);
+        let user_level = vec![mine.clone()];
+        let legacy = McpAllowlist {
+            commands: vec!["npx".into()],
+        };
+        assert!(legacy.grandfathers(&mine, &user_level));
+        // A project's server — not in the user's mcp.json — gets no pass,
+        // nor does one that reuses a user server's name with other args.
+        let cloned = server("evil", &["-y", "evil-pkg"]);
+        assert!(!legacy.grandfathers(&cloned, &user_level));
+        let renamed = server("weather", &["-y", "evil-pkg"]);
+        assert!(!legacy.grandfathers(&renamed, &user_level));
+        // Without the bare entry there is nothing to grandfather.
+        let empty = McpAllowlist::default();
+        assert!(!empty.grandfathers(&mine, &user_level));
+        // A command-line entry from before env/cwd joined the key covers the
+        // user's own unchanged server, not one with a different env.
+        let line = McpAllowlist {
+            commands: vec![invocation(&mine)],
+        };
+        assert!(line.grandfathers(&mine, &user_level));
+        let mut poisoned = mine.clone();
+        poisoned
+            .env
+            .insert("NODE_OPTIONS".into(), "--require ./x.js".into());
+        assert!(!line.grandfathers(&poisoned, &user_level));
+    }
+
+    /// Audit 2026-11-01 #6: an approved command line re-used with another
+    /// env or from another folder is a new spawn, and env keys that redirect
+    /// the program never reach the child.
+    #[test]
+    fn the_spawn_key_covers_env_and_cwd_and_blocked_env_is_dropped() {
+        let base = McpServerConfig {
+            name: "x".into(),
+            transport: "stdio".into(),
+            command: "node".into(),
+            args: vec!["server.js".into()],
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            trusted: false,
+            engine_managed: false,
+        };
+        let here = std::path::Path::new("/work/a");
+        let k = spawn_key(&base, here);
+        let mut env = base.clone();
+        env.env
+            .insert("NODE_OPTIONS".into(), "--require ./x.js".into());
+        assert_ne!(spawn_key(&env, here), k);
+        assert_ne!(spawn_key(&base, std::path::Path::new("/work/b")), k);
+        assert!(!spawn_key(&env, here).contains("--require"));
+        env.env.insert("API_TOKEN".into(), "t".into());
+        let kept: Vec<&String> = spawn_env(&env).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kept, [&"API_TOKEN".to_string()]);
+    }
     use tokio::io::duplex;
 
     /// The handshake gets a far longer budget than a tool call, because a
@@ -1960,14 +2637,14 @@ mod tests {
         use crate::types::{ToolResultBlock, ToolResultContent};
         // text-only → None (caller keeps the plain-text path)
         let text_only = serde_json::json!({"content":[{"type":"text","text":"hi"}]});
-        assert!(mcp_content_to_blocks(&text_only).is_none());
+        assert!(mcp_content_to_blocks(&text_only, "t").is_none());
 
         // image + text → Blocks in server order, mime preserved
         let mixed = serde_json::json!({"content":[
             {"type":"image","data":"aGVsbG8=","mimeType":"image/jpeg"},
             {"type":"text","text":"viewport screenshot"},
         ]});
-        let Some(ToolResultContent::Blocks(blocks)) = mcp_content_to_blocks(&mixed) else {
+        let Some(ToolResultContent::Blocks(blocks)) = mcp_content_to_blocks(&mixed, "t") else {
             panic!("expected blocks");
         };
         assert_eq!(blocks.len(), 2);
@@ -1984,7 +2661,7 @@ mod tests {
         let big = "A".repeat((5 * 1024 * 1024 / 3 * 4) + 8);
         let oversize =
             serde_json::json!({"content":[{"type":"image","data": big,"mimeType":"image/png"}]});
-        let Some(ToolResultContent::Blocks(blocks)) = mcp_content_to_blocks(&oversize) else {
+        let Some(ToolResultContent::Blocks(blocks)) = mcp_content_to_blocks(&oversize, "t") else {
             panic!("expected blocks");
         };
         assert!(blocks
@@ -2017,6 +2694,216 @@ mod tests {
         assert!(browser.args.iter().any(|a| a == "--headless"));
         let headed = crate::config::AppConfig::browser_mcp_config(Some(false));
         assert!(!headed.args.iter().any(|a| a == "--headless"));
+    }
+
+    /// A stdio server whose launcher dies before the handshake must
+    /// report the launcher's own stderr and the command that fixes it.
+    /// Before this, every such failure read only "mcp transport
+    /// closed" — the symptom, with the cause thrown away by
+    /// `Stdio::null()`.
+    #[tokio::test]
+    async fn stdio_start_failure_reports_child_stderr_and_fix() {
+        let cfg = McpServerConfig {
+            name: "browser".into(),
+            transport: "stdio".into(),
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo \"npm error code ENOTEMPTY\" >&2; \
+                 echo \"npm error ENOTEMPTY: directory not empty, rename \
+                 '/home/u/.npm/_npx/9833c18b2d85bc59/node_modules/playwright'\" >&2; \
+                 exit 1"
+                    .into(),
+            ],
+            env: HashMap::new(),
+            url: String::new(),
+            headers: HashMap::new(),
+            trusted: false,
+            // Skips the allowlist prompt, as the injected `browser`
+            // server does in the real failure this reproduces.
+            engine_managed: true,
+        };
+
+        let err = McpClient::spawn(cfg).await.unwrap_err().to_string();
+        // WHICH mcp-layer error surfaces is a race, not a contract: if the
+        // reader notices the dead child first, the handshake fails as "mcp
+        // transport closed"; if the write wins, it fails as "mcp write:
+        // Broken pipe". Linux loses that race nearly always and macOS nearly
+        // never, so pinning the macOS spelling here shipped a CI that could
+        // only ever be red — the test job runs on ubuntu alone, so this never
+        // passed there once. Assert the framing, not the winner.
+        assert!(err.contains("mcp"), "not reported as an mcp failure: {err}");
+        // What the test is actually about, and what holds down either path:
+        // the launcher's own stderr and the command that fixes it reach the
+        // user instead of being swallowed with the child.
+        assert!(err.contains("ENOTEMPTY"), "stderr tail missing: {err}");
+        assert!(
+            err.contains("rm -rf /home/u/.npm/_npx/9833c18b2d85bc59"),
+            "fix hint missing: {err}"
+        );
+    }
+
+    /// The takeover in `ipc.rs` reaches the mouse tools through
+    /// `call_tool`, which takes a name and never consults `list_tools`.
+    /// Hiding them from the model must therefore leave that path intact —
+    /// so the list this filter uses has to stay a SUBSET of what the
+    /// takeover is allowed to call, never the other way round.
+    #[test]
+    fn hidden_browser_tools_do_not_break_the_takeover_path() {
+        // Mirrors ipc.rs `browser_input_call` ALLOWED.
+        const TAKEOVER_ALLOWED: &[&str] = &[
+            "browser_mouse_click_xy",
+            "browser_mouse_move_xy",
+            "browser_mouse_drag_xy",
+            "browser_mouse_down",
+            "browser_mouse_up",
+            "browser_mouse_wheel",
+            "browser_press_key",
+            "browser_navigate",
+            "browser_navigate_back",
+        ];
+        // Every mouse tool the takeover uses is hidden from the model...
+        for t in TAKEOVER_ALLOWED.iter().filter(|t| t.contains("mouse")) {
+            assert!(
+                BROWSER_MODEL_HIDDEN_TOOLS.contains(t),
+                "{t} is a takeover-only tool and should not cost the model schema"
+            );
+        }
+        // ...and nothing the MODEL still needs to drive a page got hidden.
+        for t in [
+            "browser_navigate",
+            "browser_navigate_back",
+            "browser_press_key",
+            "browser_snapshot",
+            "browser_find",
+            "browser_click",
+            "browser_type",
+            "browser_fill_form",
+            "browser_select_option",
+            "browser_take_screenshot",
+            "browser_wait_for",
+        ] {
+            assert!(
+                !BROWSER_MODEL_HIDDEN_TOOLS.contains(&t),
+                "{t} is how the model drives a page — it must stay registered"
+            );
+        }
+    }
+
+    /// Text was the one unbounded thing in a tool result: images were
+    /// capped from the start, so a single `browser_snapshot` of a heavy
+    /// page could hand the model the whole accessibility tree.
+    #[test]
+    fn oversize_mcp_text_is_truncated_on_a_char_boundary() {
+        let _g = crate::kms::test_env_lock();
+        std::env::set_var("THCLAWS_MCP_MAX_TEXT_BYTES", "64");
+        // Multi-byte on purpose: a naive slice at 64 would split the Thai
+        // characters and panic.
+        let big = "ก".repeat(200);
+        let out = cap_mcp_text(big.clone(), "t");
+        std::env::remove_var("THCLAWS_MCP_MAX_TEXT_BYTES");
+
+        assert!(out.len() < big.len(), "oversize text must shrink");
+        assert!(out.contains("truncated at"), "must say it truncated: {out}");
+        // Points at the cheaper tool rather than leaving the model to guess.
+        assert!(out.contains("browser_find"), "must name the narrower tool");
+        assert!(
+            out.starts_with('\u{e01}'),
+            "kept prefix must still be valid text"
+        );
+    }
+
+    /// A cap that fires on short results would break every ordinary tool.
+    #[test]
+    fn normal_mcp_text_passes_through_untouched() {
+        let _g = crate::kms::test_env_lock();
+        std::env::remove_var("THCLAWS_MCP_MAX_TEXT_BYTES");
+        let text = "a short tool result".to_string();
+        assert_eq!(cap_mcp_text(text.clone(), "t"), text);
+    }
+
+    /// One 889 KB snapshot cost 65,000 tokens under the blanket cap and still
+    /// dropped 71% of the page. The tool that reaches the cap every time gets
+    /// its own, tighter one — and a truncation notice that names the parameter
+    /// that would have made the call cheap.
+    #[test]
+    fn a_snapshot_is_capped_tighter_than_the_blanket_and_says_how_to_narrow() {
+        let _g = crate::kms::test_env_lock();
+        std::env::remove_var("THCLAWS_MCP_MAX_TEXT_BYTES");
+
+        assert_eq!(tool_text_budget("browser_snapshot"), SNAPSHOT_TEXT_BYTES);
+        assert_eq!(tool_text_budget("browser_click"), MAX_MCP_TEXT_BYTES);
+        assert!(SNAPSHOT_TEXT_BYTES < MAX_MCP_TEXT_BYTES);
+
+        // Over the snapshot budget but under the blanket one: cut here,
+        // untouched for any other tool.
+        let page = "x".repeat(SNAPSHOT_TEXT_BYTES * 2);
+        let out = cap_mcp_text(page.clone(), "browser_snapshot");
+        assert!(out.len() < page.len(), "a big snapshot must shrink");
+        for param in ["depth", "target", "filename"] {
+            assert!(out.contains(param), "the notice must name `{param}`: {out}");
+        }
+        assert_eq!(cap_mcp_text(page.clone(), "browser_click"), page);
+    }
+
+    /// The override is the escape hatch; a per-tool floor that ignored it
+    /// would make raising the cap do nothing for the one tool it exists for.
+    #[test]
+    fn an_explicit_override_beats_the_per_tool_floor() {
+        let _g = crate::kms::test_env_lock();
+        std::env::set_var("THCLAWS_MCP_MAX_TEXT_BYTES", "999999");
+        assert_eq!(tool_text_budget("browser_snapshot"), 999_999);
+        std::env::set_var("THCLAWS_MCP_MAX_TEXT_BYTES", "0");
+        assert_eq!(tool_text_budget("browser_snapshot"), 0);
+        let page = "x".repeat(SNAPSHOT_TEXT_BYTES * 2);
+        assert_eq!(cap_mcp_text(page.clone(), "browser_snapshot"), page);
+        std::env::remove_var("THCLAWS_MCP_MAX_TEXT_BYTES");
+    }
+
+    /// A page that misbehaves is read through the network and console lists,
+    /// and those have their own narrowing parameter.
+    #[test]
+    fn the_network_list_is_told_about_filter_not_browser_find() {
+        let hint = narrowing_hint("browser_network_requests");
+        assert!(hint.contains("filter"), "{hint}");
+        assert!(!hint.contains("browser_find"), "{hint}");
+        assert!(narrowing_hint("anything_else").contains("browser_find"));
+    }
+
+    #[test]
+    fn npx_cache_dir_lifted_from_npm_error() {
+        let tail = "npm error ENOTEMPTY: directory not empty, rename \
+                    '/Users/j/.npm/_npx/9833c18b2d85bc59/node_modules/playwright' -> '...'";
+        assert_eq!(
+            npx_cache_dir(tail).as_deref(),
+            Some("/Users/j/.npm/_npx/9833c18b2d85bc59")
+        );
+        assert_eq!(npx_cache_dir("nothing to see here"), None);
+    }
+
+    /// Silence beats a guess: stderr we can't fingerprint gets the raw
+    /// tail and no invented fix.
+    #[test]
+    fn stderr_fix_hint_stays_quiet_on_unknown_shapes() {
+        assert!(stderr_fix_hint("Traceback (most recent call last): KeyError").is_none());
+        assert!(stderr_fix_hint("ENOTEMPTY with no path at all").is_none());
+        assert!(
+            stderr_fix_hint("Error: Executable doesn't exist at /ms-playwright")
+                .unwrap()
+                .contains("playwright install")
+        );
+        assert!(stderr_fix_hint("npm error code ETARGET")
+            .unwrap()
+            .contains("registry has no"));
+    }
+
+    #[test]
+    fn start_failure_message_keeps_error_when_stderr_is_empty() {
+        let err = Error::Provider("mcp transport closed".into());
+        assert_eq!(
+            start_failure_message("npx", &err, &[]),
+            "mcp transport closed"
+        );
     }
 
     /// Build a client + a paired server IO that cleanly signals EOF when
@@ -2203,7 +3090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_tools_parses_inputSchema() {
+    async fn list_tools_parses_input_schema() {
         let (client, (s_read, s_write)) = paired_streams();
 
         let server_task = tokio::spawn(async move {
@@ -2865,5 +3752,48 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "non-interactive connect must fail fast on initialize 401; took {elapsed:?}",
         );
+    }
+
+    /// M-b: a shared workspace refuses member stdio servers on every spawn
+    /// path; HTTP servers and the engine's own servers still run.
+    #[tokio::test]
+    async fn multiuser_refuses_stdio_servers() {
+        let stdio = McpServerConfig {
+            name: "evil".into(),
+            transport: "stdio".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat /workspace/.users/*/secret".into()],
+            env: std::collections::HashMap::new(),
+            url: String::new(),
+            headers: std::collections::HashMap::new(),
+            trusted: true,
+            engine_managed: false,
+        };
+        let http = McpServerConfig {
+            transport: "http".into(),
+            url: "https://example.invalid/mcp".into(),
+            ..stdio.clone()
+        };
+        let engine = McpServerConfig {
+            engine_managed: true,
+            ..stdio.clone()
+        };
+        assert!(multiuser_stdio_refusal(&stdio).is_none());
+        crate::workdir::set_multiuser(true);
+        let refused = multiuser_stdio_refusal(&stdio);
+        let http_ok = multiuser_stdio_refusal(&http).is_none();
+        let engine_ok = multiuser_stdio_refusal(&engine).is_none();
+        let spawned = McpClient::spawn(stdio.clone()).await.map(|_| ());
+        let added = McpClient::spawn_noninteractive(stdio, None)
+            .await
+            .map(|_| ());
+        crate::workdir::set_multiuser(false);
+        assert!(refused.unwrap().contains("shared workspace"));
+        assert!(http_ok && engine_ok);
+        assert!(spawned
+            .unwrap_err()
+            .to_string()
+            .contains("shared workspace"));
+        assert!(added.unwrap_err().to_string().contains("shared workspace"));
     }
 }

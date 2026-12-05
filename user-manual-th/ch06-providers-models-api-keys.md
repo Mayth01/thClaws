@@ -1,6 +1,6 @@
 # บทที่ 6 — provider, model และ API key
 
-thClaws คุยกับ **provider ได้ทั้งหมดยี่สิบห้าราย** โดยตรวจจับให้อัตโนมัติ
+thClaws คุยกับ **provider ได้ทั้งหมดสามสิบเอ็ดราย** โดยตรวจจับให้อัตโนมัติ
 จากชื่อ model และสลับได้ตลอดเวลาด้วย `/model`, `/provider` หรือ
 คลิกที่แถบ provider/model ใน sidebar (Desktop GUI, v0.7.2+)
 
@@ -12,6 +12,12 @@ thClaws คุยกับ **provider ได้ทั้งหมดยี่ส
 | xAI | `xai/*` | `XAI_API_KEY` | xAI Grok; ค่า default `xai/grok-4.3` |
 | Groq | `groq/*` | `GROQ_API_KEY` | Groq LPU (เร็วมาก); `groq/llama-3.3-70b-versatile` |
 | TokenRouter | `tokenrouter/*` | `TOKENROUTER_API_KEY` | Router รวมเข้าถึง 300+ model (`tokenrouter/<vendor>/<model>`) |
+| AtlasCloud | `atlascloud/*` | `ATLASCLOUD_API_KEY` | router แบบ OpenAI-compatible ที่โฮสต์ให้; ค่าเริ่มต้น `atlascloud/qwen/qwen3.5-flash` |
+| Unifically | `unifically/*` | `UNIFICALLY_API_KEY` | router แบบ OpenAI-compatible ที่โฮสต์ให้; ค่าเริ่มต้น `unifically/google/gemini-3.5-flash` |
+| Requesty | `requesty/*` | `REQUESTY_API_KEY` | router แบบ OpenAI-compatible ที่โฮสต์ให้; ค่าเริ่มต้น `requesty/openai/gpt-4o-mini` |
+| Meta | `meta/*` | `META_API_KEY` | API ที่ Meta โฮสต์เอง; ค่าเริ่มต้น `meta/muse-spark-1.2` |
+| 9router | `9router/*` | `NINEROUTER_API_KEY` | router แบบ **self-host** — ตั้ง `NINEROUTER_BASE_URL` (ค่าเริ่มต้น `http://localhost:20128/v1`) แก้ base URL ได้ใน Settings |
+| Qwen Cloud | `qwen-cloud/*` | `QWENCLOUD_API_KEY` | บริการ Qwen ที่โฮสต์โดย Alibaba |
 | Anthropic | `claude-*` | `ANTHROPIC_API_KEY` | extended thinking, prompt caching (system + tools) |
 | Anthropic Agent SDK | `agent/*` | — (ใช้ auth ของ Claude Code เอง) | ขับ `claude` CLI ผ่าน subscription Claude Pro / Max แทนการคิดเงินแบบ API ⚠ tool registry ของ thClaws ไม่ข้าม subprocess boundary — model เห็นเฉพาะ toolset ของ Claude Code เท่านั้น tool ของ KMS / MCP / Agent Teams เข้าถึงไม่ได้จาก provider นี้ ต้องสลับไป `claude-*` หากต้องการใช้ |
 | OpenAI | `gpt-*`, `o1-*`, `o3*`, `o4-*` | `OPENAI_API_KEY` | Chat Completions; prompt caching อัตโนมัติ |
@@ -30,6 +36,9 @@ thClaws คุยกับ **provider ได้ทั้งหมดยี่ส
 | Ollama Cloud | `ollama-cloud/*` | `OLLAMA_CLOUD_API_KEY` | Catalog Ollama แบบ hosted (Kimi, GPT-OSS, DeepSeek, Llama ฯลฯ) เป็น OpenAI-compatible ที่ `ollama.com/v1` |
 | NVIDIA NIM | `nvidia/*` | `NVIDIA_API_KEY` (+ `NVIDIA_BASE_URL`) | NVIDIA hosted inference ที่ `integrate.api.nvidia.com/v1` ครอบคลุม Nemotron, Llama, DeepSeek, GLM และอื่น ๆ — prefix `nvidia/` route ทุกตัว ระบบจะตัด prefix ก่อนยิง wire ใช้ env var override สำหรับ on-prem NIM |
 | LMStudio | `lmstudio/*` | — (local) | LMStudio server บน local ที่ `localhost:1234/v1` (OpenAI-compatible) ไม่ต้อง auth model ตามที่โหลดไว้ในแอป LMStudio |
+| vLLM | `vllm/*` | — (self-hosted, + `VLLM_BASE_URL`) | `vllm serve` ที่ `localhost:8000/v1` ไม่ต้อง auth เว้นแต่สั่งด้วย `--api-key` ส่วนหลัง prefix คือ served id (มักเป็น path ของ HF เช่น `vllm/Qwen/Qwen3-8B`) `/models` จะดึงรายการที่เสิร์ฟอยู่จริงมาแสดง |
+| llama.cpp | `llamacpp/*` | — (self-hosted, + `LLAMACPP_BASE_URL`) | `llama-server` ที่ `localhost:8080/v1` ไม่ต้อง auth เสิร์ฟ GGUF ได้ทีละไฟล์และไม่สนใจฟิลด์ `model` ในคำขอ ดังนั้นใส่ id อะไรหลัง prefix ก็ทำงาน |
+| LiteLLM | `litellm/*` | `LITELLM_API_KEY` (ไม่บังคับ) (+ `LITELLM_BASE_URL`) | LiteLLM proxy ที่ self-host เองที่ `localhost:4000/v1` id คือ alias `model_name` ที่ตั้งไว้ใน `config.yaml` ของคุณเอง (`litellm/gpt-4o-mini`, `litellm/azure/prod-gpt4`) `/models` ดึงรายการสดมาแสดง และ `/model/info` ให้ context window จริง ส่วน key ต้องใส่เฉพาะตอนที่ proxy เปิด `master_key` หรือใช้ virtual key |
 | Azure AI Foundry | `azure/<deployment>` | `AZURE_AI_FOUNDRY_API_KEY` (+ `AZURE_AI_FOUNDRY_ENDPOINT`) | Deployment Azure แบบ Anthropic-Messages-shaped ใส่ `<deployment>` ตามชื่อใน Azure ไม่มี default (ตั้งต่อ subscription) |
 
 ค่าเริ่มต้นครั้งแรกคือ `claude-sonnet-4-6` เปลี่ยนได้ด้วย
@@ -95,6 +104,13 @@ session นั้นยังไม่ได้ตั้ง API key ไว้ (�
 | `opus`   | `claude-opus-4-6` |
 | `haiku`  | `claude-haiku-4-5` |
 | `flash`  | `gemini-2.5-flash` |
+| `openthaigpt` | `thaillm/OpenThaiGPT-ThaiLLM-8B-Instruct-v7.2` |
+| `typhoon` | `thaillm/Typhoon-S-ThaiLLM-8B-Instruct` |
+| `pathumma` | `thaillm/Pathumma-ThaiLLM-qwen3-8b-think-3.0.0` |
+| `thalle` | `thaillm/THaLLE-0.2-ThaiLLM-8B-fa` |
+
+สี่ตัวท้ายคือโมเดล Thai LLM ของ NSTDA — พิมพ์ `/model typhoon` ง่ายกว่า
+พิมพ์ id เต็มเยอะ
 
 ```
 ❯ /model sonnet
@@ -290,7 +306,7 @@ DashScope ถูกล็อกไว้ที่ค่าเริ่มต้�
 ล้าง key ได้ด้วยไอคอนถังขยะ entry ใน keychain จะถูกลบ และ
 env var จะถูก unset สำหรับ session ที่กำลังรันอยู่
 
-![thClaws setting LLM Keys](../user-manual-img/ch-05/thClaws-setting-llm-keys.png)
+![Settings & API keys — หนึ่งแถวต่อหนึ่ง provider บอกสถานะของ key และที่เก็บ](../user-manual-img/ch-06/settings-api-keys.png)
 
 ## ไฟล์ `.env` (CI, headless, quick-start)
 
@@ -329,6 +345,47 @@ OPENAI_COMPAT_API_KEY=...
 > provider เพราะประวัติ git จะเก็บไฟล์ที่ลบไปไว้ตลอดกาล การ rewrite
 > ประวัติก็ยุ่งยาก แถมใครก็ตามที่ clone ไปก่อนที่คุณจะรู้ตัวก็มี key
 > ของคุณติดมือไปแล้ว
+
+## ระดับ thinking — ปุ่มเดียวใช้ได้ทุก provider
+
+แต่ละ provider เรียก "ให้โมเดลคิดหนักแค่ไหน" คนละแบบ: Anthropic
+รับเป็น token budget, OpenAI o-series/gpt-5 รับ `reasoning_effort`,
+DeepSeek กับ GLM เป็นสวิตช์เปิด/ปิด, Qwen มี `enable_thinking` + budget,
+Gemini 2.5 รับ budget ส่วน Gemini 3 รับ `thinkingLevel`, Ollama รับ
+`think: true|false` thClaws รวมทั้งหมดเป็นระดับเดียวที่ตั้งครั้งเดียว:
+
+| ระดับ | ความหมาย | Anthropic | OpenAI o*/gpt-5 | DeepSeek / GLM | Qwen (hybrid) | Gemini 2.5 flash / pro | Gemini 3 | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| `0` off | เร็วสุด ไม่คิด | ไม่ส่ง thinking block | `minimal` / `low` | `disabled` | ปิด | budget 0 / 128 | `low` | `think: false` |
+| `1` low | คิดสั้น ๆ | 2,048 tokens | `low` | enabled | เปิด, 2,048 | 2,048 | `low` | `think: true` |
+| `2` medium | สมดุล | 10,000 | `medium` | enabled | เปิด, 10,000 | 10,000 | `medium` | `think: true` |
+| `3` high | คิดลึก | 32,000 | `high` | enabled | เปิด, 32,000 | 24,576 / 32,000 | `high` | `think: true` |
+| `4` xhigh | ลึกขึ้นอีก ถ้าโมเดลมีให้ | `xhigh` | `xhigh` ถ้าไม่มีใช้ `high` | enabled | เปิด, ไม่เกินเพดาน | 24,576 / 32,768 | `high` | `think: true` |
+| `5` max | ลึกสุดเท่าที่โมเดลนั้นมี | `max` | ค่าสูงสุดที่โมเดลรับ | enabled | เปิด, ไม่เกินเพดาน | 24,576 / 32,768 | `high` | `think: true` |
+| `auto` | ค่า default ของ provider — ไม่ส่ง field ใดเลย | | | | | | | |
+
+แต่ละโมเดลได้เฉพาะค่าที่ API ของมันรับ ถ้าโมเดลไม่มีระดับที่เลือก
+thClaws จะส่งค่าที่ใกล้ที่สุดที่รับได้แทน จึงตั้ง `4` หรือ `5` ทิ้งไว้ได้
+โดยไม่ error ส่วนโมเดล Anthropic ที่รับเป็น token budget จะได้ budget
+มากที่สุดเท่าที่ request นั้นอนุญาต
+
+ตั้งได้สองทาง:
+
+- **Sidebar** — pill `think auto 0 1 2 3 4 5` ใต้ชื่อโมเดล
+- **`/thinking 0`** … `/thinking 5` (หรือ `off`/`low`/`medium`/`high`/`xhigh`/`max`), `/thinking auto` หรือระบุ budget ตรง ๆ
+  เช่น `/thinking 12000` สำหรับ provider แบบ Anthropic
+
+ทั้งสองทางบันทึกลง `thinkingBudget` ใน `.thclaws/settings.json`
+ระดับจึงติดกับ workspace ไม่ใช่ session โมเดลที่ไม่มีปุ่มให้ปรับ
+(gpt-4o, Qwen-Max, โมเดล local ส่วนใหญ่) จะไม่ถูกส่ง field เพิ่ม
+และทำงานเหมือนเดิม — thClaws ไม่ส่งระดับไปให้โมเดลที่จะ reject
+
+โมเดล frontier ยังเลือกเองว่าจะใช้ budget เท่าไร: บน Anthropic และ
+Gemini ค่า budget เป็นเพดาน โมเดลจะใช้น้อยลงเองเมื่อคำถามง่าย ค่าที่
+เปลี่ยนพฤติกรรมชัดที่สุดคือ `off` — บน DeepSeek v4 คือความต่างระหว่าง
+~90 วินาที กับ ~4 วินาที สำหรับ prompt สกัดข้อมูลยาว ๆ นี่คือเหตุผลที่
+`/research` รัน worker call (digest, แผน, note) ที่ระดับ `off` เสมอ
+ไม่ว่าคุณตั้งค่าแชทไว้อย่างไร
 
 ## โมเดลแบบ reasoning / thinking
 
@@ -478,6 +535,41 @@ Auth เป็น header `Authorization: Bearer $OPENAI_COMPAT_API_KEY`
 ถ้า endpoint ของคุณ implement `/v1/models` ด้วย คำสั่ง
 `/models refresh` จะดึง catalogue มาให้อัตโนมัติ ถ้าไม่มี
 endpoint นั้น refresh จะ fail เงียบ ๆ และ chat ยังทำงานต่อได้ปกติ
+
+## ใช้ LiteLLM proxy ที่ self-host เอง (`litellm/*`)
+
+LiteLLM มีช่องของตัวเองแทนที่จะไปเบียด `oai/` จึงเก็บ base URL และ key
+แยกจาก endpoint อื่นที่คุณชี้ `oai/` ไว้ได้:
+
+```sh
+LITELLM_BASE_URL=http://localhost:4000/v1   # ค่า default แก้ใน Settings ได้เช่นกัน
+LITELLM_API_KEY=sk-...                      # ใส่เฉพาะตอน proxy ตั้ง master_key
+```
+
+id ของ model คือ alias `model_name` ใน `config.yaml` ของคุณเอง โดย prefix
+`litellm/` จะถูกตัดออกก่อนส่งขึ้น upstream:
+
+```yaml
+model_list:
+  - model_name: gpt-4o-mini            # → /model litellm/gpt-4o-mini
+    litellm_params: { model: openai/gpt-4o-mini }
+  - model_name: azure/prod-gpt4        # → /model litellm/azure/prod-gpt4
+    litellm_params: { model: azure/my-deployment }
+```
+
+เพราะ alias เหล่านี้เป็นของคุณเอง catalogue ที่ ship มากับตัวโปรแกรมจึง
+ไม่มีทางรู้จัก — `/models` จะยิงถาม `/models` ของ proxy สด ๆ แทน และตอน
+สลับ model จะอ่าน context window จริงจาก `/model/info` ของ LiteLLM
+(ลองทั้งที่ root และใต้ `/v1`) แล้ว cache ไว้
+
+Auth ไม่บังคับ: proxy ที่รันโดยไม่ตั้ง `master_key` รับ bearer อะไรก็ได้
+thClaws จึงส่งค่า placeholder ไปแทนการปฏิเสธที่จะเริ่มทำงาน
+
+ข้อควรระวัง — LiteLLM เป็น **router** ไม่ใช่ local inference ถึงคุณจะ
+host เอง แต่ model ปลายทางมักอยู่ที่ OpenAI / Anthropic / Azure thClaws
+จึงถือว่า traffic ออกนอกเครื่อง: การ mask PII ภาษาไทยยังทำงานอยู่ (ต่างจาก
+`ollama/*`, `vllm/*` หรือ `llamacpp/*`) และ org-policy gateway จะไม่ยกเว้น
+ให้แบบ local model
 
 ## ใช้ Codex ผ่าน subscription ChatGPT (`chatgpt-codex/*`)
 

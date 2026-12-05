@@ -94,6 +94,42 @@ fn lead_team_dir_slot() -> &'static std::sync::Mutex<Option<String>> {
     LEAD_TEAM_DIR.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// `Child` handles of every teammate this lead spawned as a background
+/// process (the no-tmux path). `kill_my_teammates()` reaps these
+/// directly, which works on every platform — the `pkill -f` fallback
+/// only exists on Unix, so before this a mid-task teammate that rejected
+/// the graceful shutdown was orphaned on Windows (#202).
+static SPAWNED_CHILDREN: std::sync::OnceLock<std::sync::Mutex<Vec<std::process::Child>>> =
+    std::sync::OnceLock::new();
+
+fn spawned_children() -> &'static std::sync::Mutex<Vec<std::process::Child>> {
+    SPAWNED_CHILDREN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn register_spawned_child(child: std::process::Child) {
+    if let Ok(mut g) = spawned_children().lock() {
+        g.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        g.push(child);
+    }
+}
+
+/// Hard-kill every registered background teammate still running and
+/// reap it. Returns how many were killed.
+fn kill_spawned_children() -> usize {
+    let Ok(mut g) = spawned_children().lock() else {
+        return 0;
+    };
+    let mut killed = 0;
+    for mut c in g.drain(..) {
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+            let _ = c.wait();
+            killed += 1;
+        }
+    }
+    killed
+}
+
 /// Record the lead's absolute team_dir for later teammate cleanup.
 /// Idempotent — calling multiple times overwrites (lead may swap
 /// projects mid-session via ChangeCwd).
@@ -104,15 +140,11 @@ pub fn set_lead_team_dir(team_dir: &Path) {
     // argv, so a relative matcher value would never match → kill_my_teammates
     // orphans every teammate. Absolutize via current_dir() join when
     // canonicalize fails, mirroring the spawn path (team.rs ~1386).
-    let abs = team_dir
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            std::env::current_dir()
-                .map(|c| c.join(team_dir))
-                .unwrap_or_else(|_| team_dir.to_path_buf())
-        })
-        .to_string_lossy()
-        .into_owned();
+    // Must produce the SAME string the spawn path bakes into the child
+    // argv — `kill_my_teammates` matches on it. Windows canonicalize
+    // returns a verbatim `\\?\` path; both sites go through one helper so
+    // they can never disagree.
+    let abs = crate::util::absolutize_for_child(team_dir);
     if let Ok(mut g) = lead_team_dir_slot().lock() {
         *g = Some(abs);
     }
@@ -135,27 +167,27 @@ pub fn resolved_team_dir() -> PathBuf {
     std::env::current_dir().map(|c| c.join(&rel)).unwrap_or(rel)
 }
 
-/// Kill every teammate process spawned by THIS lead session. Matches
-/// `pkill -f --team-dir <abs-path>` so we only target processes whose
-/// argv contains the exact `--team-dir <our team_dir>` flag pair —
-/// teammates of other projects (different team_dir) are untouched.
-///
-/// No-op when `LEAD_TEAM_DIR` was never set (we're not the lead, or
-/// teamEnabled was off). Best-effort — pkill failures are swallowed.
+/// Kill every teammate process spawned by THIS lead session. Graceful
+/// `ShutdownRequest` first, then hard-kill the `Child` handles we hold
+/// from the background spawn path (cross-platform), then on Unix a
+/// `pkill -f --team-dir <abs-path>` backstop for teammates we hold no
+/// handle for (tmux panes, or a lead that resumed an older team) — the
+/// flag pair is specific enough to never hit another session's
+/// teammates (M6.34 TEAM3; teamEnabled off ⇒ nothing to match).
+/// Best-effort — kill failures are swallowed.
 pub fn kill_my_teammates() {
-    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
-        Some(d) => d,
-        None => return,
-    };
-    let team_dir = std::path::PathBuf::from(&dir);
-    let mb = Mailbox::new(team_dir.clone());
-    let config = TeamConfig::load(&team_dir.join("config.json")).ok();
+    let dir = lead_team_dir_slot().lock().ok().and_then(|g| g.clone());
+    let team_ctx = dir.as_ref().map(|d| {
+        let team_dir = std::path::PathBuf::from(d);
+        let config = TeamConfig::load(&team_dir.join("config.json")).ok();
+        (Mailbox::new(team_dir), config)
+    });
 
     // Graceful first: broadcast a ShutdownRequest so an idle teammate can
     // flush state and self-exit via its poll loop, then give a short grace
-    // before the hard pkill fallback. (Previously the handshake was dead
+    // before the hard fallback. (Previously the handshake was dead
     // code — nothing ever SENT a ShutdownRequest.)
-    if let Some(ref config) = config {
+    if let Some((mb, Some(config))) = team_ctx.as_ref() {
         for member in &config.members {
             let msg = TeamMessage::new("lead", &make_shutdown_request("lead"));
             let _ = mb.write_to_mailbox(&member.name, msg);
@@ -163,60 +195,89 @@ pub fn kill_my_teammates() {
         std::thread::sleep(std::time::Duration::from_millis(1200));
     }
 
-    // Hard fallback: kill any teammate still running. Match `--team-dir
-    // <abs path>` in cmdline. Most processes never carry that flag pair so
-    // the match is highly specific. The `--` end-of-options marker is
-    // REQUIRED: the pattern starts with `--`, which pkill's getopt otherwise
-    // parses as an unknown long option (no teammates get killed, issue #163
-    // Bug 2).
-    let pattern = format!("--team-dir {}", dir);
-    let _ = std::process::Command::new("pkill")
-        .args(["-f", "--", &pattern])
-        .status();
+    // Hard fallback 1: the handles we own. A teammate mid-task answers
+    // the request with ShutdownRejected and keeps polling; this is the
+    // only thing that reaps it on Windows (#202).
+    kill_spawned_children();
+
+    // Hard fallback 2 (Unix only — no pkill on Windows): anything still
+    // carrying `--team-dir <abs path>` in its cmdline. The `--`
+    // end-of-options marker is REQUIRED: the pattern starts with `--`,
+    // which pkill's getopt otherwise parses as an unknown long option (no
+    // teammates get killed, issue #163 Bug 2).
+    #[cfg(unix)]
+    if let Some(ref dir) = dir {
+        let pattern = format!("--team-dir {}", dir);
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "--", &pattern])
+            .status();
+    }
 
     // Mark killed teammates stopped and reclaim any tasks they still owned,
     // so a later respawn / resume doesn't see tasks stranded InProgress.
-    if let Some(ref config) = config {
-        for member in &config.members {
-            let _ = mb.write_status(&member.name, "stopped", None);
+    if let Some((mb, config)) = team_ctx {
+        if let Some(config) = config {
+            for member in &config.members {
+                let _ = mb.write_status(&member.name, "stopped", None);
+            }
         }
+        let _ = mb.reap_stale_tasks();
     }
-    let _ = mb.reap_stale_tasks();
-}
-
-/// SIGSTOP a single teammate by name. Updates the agent's status.json to
-/// "paused" immediately so the UI reflects the change before the process's
-/// own heartbeat could catch up. No-op if team dir is unknown.
-pub fn pause_teammate(name: &str) {
-    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
-        Some(d) => d,
-        None => return,
-    };
-    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
-    let _ = std::process::Command::new("pkill")
-        .args(["-STOP", "-f", &pattern])
-        .status();
-    // Write paused status immediately — the stopped process can't update itself.
-    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
-    let _ = mb.write_status(name, "paused", None);
-}
-
-/// SIGCONT a previously paused teammate. Writes "active" to status.json so
-/// the UI updates before the process's next heartbeat.
-pub fn resume_teammate(name: &str) {
-    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
-        Some(d) => d,
-        None => return,
-    };
-    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
-    let _ = std::process::Command::new("pkill")
-        .args(["-CONT", "-f", &pattern])
-        .status();
-    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
-    let _ = mb.write_status(name, "active", None);
 }
 
 /// True when (a) a git merge is currently in progress in the repo that
+/// `path` lives in, AND (b) `path` itself currently contains conflict
+/// markers. Used by Write/Edit to grant the team lead a narrow exception
+/// to the "no source-mutation" rule — merge-conflict resolution is the
+/// one legitimate lead-author activity. Once the lead resolves and the
+/// merge commit is made, .git/MERGE_HEAD disappears and the exception
+/// closes automatically.
+pub fn lead_resolving_merge_conflict(path: &Path) -> bool {
+    // Find the .git directory by walking up from the file's parent.
+    // (Path may be a not-yet-existing file — its parent should exist.)
+    let start = path.parent().unwrap_or(path);
+    let git_dir = match find_git_dir(start) {
+        Some(d) => d,
+        None => return false,
+    };
+    if !git_dir.join("MERGE_HEAD").exists() {
+        return false;
+    }
+    // Read the file and check for conflict markers. If the file doesn't
+    // exist yet, it can't be a conflicted file — disallow.
+    let content = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    content.contains("<<<<<<<") && content.contains("=======") && content.contains(">>>>>>>")
+}
+
+/// Walk up from `start` to find the `.git` directory (or `.git` file for
+/// worktrees, in which case follow the gitdir pointer). Returns the path
+/// to the canonical git dir for that repo / worktree.
+fn find_git_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    loop {
+        let candidate = cur.join(".git");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        if candidate.is_file() {
+            // Worktree: contains "gitdir: /abs/path/to/.git/worktrees/name".
+            let s = std::fs::read_to_string(&candidate).ok()?;
+            let line = s.lines().next()?;
+            let p = line.strip_prefix("gitdir:")?.trim();
+            return Some(PathBuf::from(p));
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
 
 // ── Data structures ─────────────────────────────────────────────────
 
@@ -645,30 +706,18 @@ impl TaskQueue {
         })
     }
 
-    /// Release a task back to pending (must be the current owner).
-    pub fn release(&self, task_id: &str, agent_id: &str) -> Result<TeamTask> {
+    /// Release a task back to pending.
+    pub fn release(&self, task_id: &str) -> Result<()> {
         let path = self.task_path(task_id);
         with_file_lock(&path, || {
             let contents = std::fs::read_to_string(&path)
                 .map_err(|_| Error::Tool(format!("task {task_id} not found")))?;
             let mut task: TeamTask = serde_json::from_str(&contents)?;
-            if task.status != TaskStatus::InProgress {
-                return Err(Error::Tool(format!(
-                    "task #{task_id} is not in_progress (status: {:?})",
-                    task.status
-                )));
-            }
-            if task.owner.as_deref() != Some(agent_id) {
-                return Err(Error::Tool(format!(
-                    "task #{task_id} is owned by {:?}, not '{agent_id}'",
-                    task.owner
-                )));
-            }
-            task.status = TaskStatus::Pending;
             task.owner = None;
+            task.status = TaskStatus::Pending;
             task.updated_at = now_secs();
             atomic_write(&path, &serde_json::to_string_pretty(&task)?)?;
-            Ok(task)
+            Ok(())
         })
     }
 
@@ -973,7 +1022,7 @@ impl Mailbox {
                 Some(s) => s.status == "stopped" || s.is_stale(),
                 None => true, // no status file → owner never existed / gone
             };
-            if dead && tq.release(&task.id, owner).is_ok() {
+            if dead && tq.release(&task.id).is_ok() {
                 eprintln!(
                     "[team] reaped stale task {} (owner '{owner}' is dead) → back to Pending",
                     task.id
@@ -1054,6 +1103,38 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Render the teammate launch as a POSIX shell string — `cd <dir> && VAR=…
+/// <bin> <args…>`. Only tmux needs this: `tmux split-window` takes a
+/// command STRING, not an argv, so there is no way to hand it structured
+/// arguments. The background path spawns `bin` directly instead (no shell,
+/// nothing to quote) — see [`TeamTools::spawn_teammate`].
+///
+/// tmux does not exist on Windows, so this stays POSIX-only by
+/// construction; that is what makes single-quote escaping safe here.
+fn spawn_shell_string(
+    bin: &str,
+    args: &[String],
+    envs: &[(String, String)],
+    cwd: Option<&str>,
+) -> String {
+    let mut out = String::new();
+    if let Some(dir) = cwd {
+        // Escape the cwd so spaces / quotes in macOS user dirs don't break
+        // the cd. Unescaped, `cd /Users/Some One/proj && …` splits into
+        // `cd /Users/Some` (wrong dir) + `One/proj` (404).
+        out.push_str(&format!("cd {} && ", shell_escape(dir)));
+    }
+    for (k, v) in envs {
+        out.push_str(&format!("{k}={} ", shell_escape(v)));
+    }
+    out.push_str(&shell_escape(bin));
+    for a in args {
+        out.push(' ');
+        out.push_str(&shell_escape(a));
+    }
+    out
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1064,6 +1145,13 @@ fn now_secs() -> u64 {
 // ── tmux integration ────────────────────────────────────────────────
 
 pub fn has_tmux() -> bool {
+    // The tmux launch is a POSIX shell string by construction
+    // (`spawn_shell_string`). A tmux.exe from MSYS2/Cygwin on PATH would
+    // hand that string to whichever shell it finds — Windows always takes
+    // the direct-spawn path instead.
+    if cfg!(windows) {
+        return false;
+    }
     std::process::Command::new("tmux")
         .arg("-V")
         .output()
@@ -1607,33 +1695,31 @@ impl Tool for SpawnTeammateTool {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "thclaws".to_string());
         // Use absolute path so teammates with different cwd still find the team dir.
-        let team_dir = self
-            .mailbox
-            .team_dir
-            .canonicalize()
-            .unwrap_or_else(|_| {
-                std::env::current_dir()
-                    .unwrap_or_default()
-                    .join(&self.mailbox.team_dir)
-            })
-            .to_string_lossy()
-            .to_string();
+        let team_dir = crate::util::absolutize_for_child(&self.mailbox.team_dir);
         let needs_cli = bin.ends_with("/thclaws") || bin.ends_with("\\thclaws");
-        let cli_flag = if needs_cli { " --cli" } else { "" };
 
-        // M6.34 TEAM2: shell-escape every interpolated value. `name` is
-        // already restricted to [A-Za-z0-9_-] by TEAM1, but escape it
-        // anyway for consistency. `bin` is from std::env::current_exe and
-        // could legally contain spaces (macOS app bundle paths) — must
-        // escape. `team_dir` is the canonicalized absolute path which
-        // routinely contains spaces (macOS user dirs).
-        let mut agent_cmd = format!(
-            "{}{} --team-agent {} --team-dir {} --permission-mode auto --accept-all",
-            shell_escape(&bin),
-            cli_flag,
-            shell_escape(name),
-            shell_escape(&team_dir),
-        );
+        // Argv as data, not as a shell string. `bin` (from current_exe)
+        // and `team_dir` routinely contain spaces — macOS app bundles,
+        // `C:\Program Files\thClaws\bin\thclaws.exe` — and quoting them
+        // correctly for both /bin/sh and cmd.exe is not possible in one
+        // string. Only the tmux path renders these back into a shell
+        // string, where `shell_escape` is safe (tmux is POSIX-only).
+        //
+        // `--cli` is redundant (`--team-agent` already forces CLI mode in
+        // app.rs) but kept so the spawn line stays self-explanatory.
+        let mut args: Vec<String> = Vec::new();
+        if needs_cli {
+            args.push("--cli".to_string());
+        }
+        args.extend([
+            "--team-agent".to_string(),
+            name.to_string(),
+            "--team-dir".to_string(),
+            team_dir.clone(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+            "--accept-all".to_string(),
+        ]);
 
         // Model override resolution — precedence:
         //   1. SpawnTeammate input `model:` (per-spawn explicit choice,
@@ -1641,7 +1727,8 @@ impl Tool for SpawnTeammateTool {
         //   2. Agent def `model:` frontmatter from .thclaws/agents/<name>.md
         //   3. Lead session config default (no flag)
         if let Some(ref m) = runtime_model {
-            agent_cmd.push_str(&format!(" --model {}", shell_escape(m)));
+            args.push("--model".to_string());
+            args.push(m.clone());
         } else if let Some(def) = agent_def {
             if let Some(ref model) = def.model {
                 if model.contains('-') {
@@ -1649,7 +1736,8 @@ impl Tool for SpawnTeammateTool {
                     // can legally contain `/` (e.g.
                     // `anthropic/claude-sonnet-4-6`); future model ids
                     // could carry other shell-significant chars.
-                    agent_cmd.push_str(&format!(" --model {}", shell_escape(model)));
+                    args.push("--model".to_string());
+                    args.push(model.clone());
                 } else {
                     // Short alias — resolve provider-aware.
                     let current_provider = crate::config::AppConfig::load()
@@ -1664,8 +1752,8 @@ impl Tool for SpawnTeammateTool {
                                     "\x1b[33m[team] resolved agent def alias '{model}' → '{resolved}' (provider: {})\x1b[0m",
                                     provider.name()
                                 );
-                                agent_cmd
-                                    .push_str(&format!(" --model {}", shell_escape(&resolved)));
+                                args.push("--model".to_string());
+                                args.push(resolved.clone());
                             }
                             None => {
                                 eprintln!(
@@ -1698,7 +1786,7 @@ impl Tool for SpawnTeammateTool {
 
             // Ensure project_root is a git repo — otherwise `git worktree add` fails
             // and the teammate silently ends up running in the same (empty) cwd as lead.
-            let is_git_repo = std::process::Command::new("git")
+            let is_git_repo = crate::util::engine_git()
                 .args(["rev-parse", "--is-inside-work-tree"])
                 .current_dir(&project_root)
                 .output()
@@ -1708,7 +1796,7 @@ impl Tool for SpawnTeammateTool {
                 eprintln!(
                     "\x1b[33m[team] project is not a git repo — running 'git init' so worktree isolation works\x1b[0m"
                 );
-                let _ = std::process::Command::new("git")
+                let _ = crate::util::engine_git()
                     .args(["init", "-q"])
                     .current_dir(&project_root)
                     .output();
@@ -1720,7 +1808,7 @@ impl Tool for SpawnTeammateTool {
             // This covers two cases the original gate missed:
             //   (1) a pre-existing repo with zero commits (e.g. user wiped history)
             //   (2) any other path where init ran but HEAD didn't get created
-            let has_head = std::process::Command::new("git")
+            let has_head = crate::util::engine_git()
                 .args(["rev-parse", "--verify", "HEAD"])
                 .current_dir(&project_root)
                 .output()
@@ -1730,7 +1818,7 @@ impl Tool for SpawnTeammateTool {
                 eprintln!(
                     "\x1b[33m[team] repo has no HEAD — creating empty initial commit so worktree can branch off\x1b[0m"
                 );
-                let _ = std::process::Command::new("git")
+                let _ = crate::util::engine_git()
                     .args([
                         "-c",
                         "user.name=thclaws",
@@ -1749,17 +1837,17 @@ impl Tool for SpawnTeammateTool {
             // Clear any stale `.git/worktrees/<name>` registration left by a
             // crash / manual `rm -rf .worktrees/<name>` / prior run, else
             // `git worktree add` dies with "missing but already registered".
-            let _ = std::process::Command::new("git")
+            let _ = crate::util::engine_git()
                 .args(["worktree", "prune"])
                 .current_dir(&project_root)
                 .output();
             // Create branch from current HEAD if it doesn't exist (no-op if it does).
-            let _ = std::process::Command::new("git")
+            let _ = crate::util::engine_git()
                 .args(["branch", &branch])
                 .current_dir(&project_root)
                 .output();
             // Force-add so a leftover-but-stale dir doesn't block creation.
-            let result = std::process::Command::new("git")
+            let result = crate::util::engine_git()
                 .args(["worktree", "add", "-f", &wt_dir.to_string_lossy(), &branch])
                 .current_dir(&project_root)
                 .output();
@@ -1801,46 +1889,49 @@ impl Tool for SpawnTeammateTool {
         // shell cwd the lead happened to have. Without this, a teammate like
         // qa (isolation: null) could drift into .worktrees/<other>/ via a
         // single Bash `cd` and start writing files on the wrong branch.
-        let project_root_str = std::env::current_dir()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        // Stripped of any `\\?\` prefix for the same reason as team_dir: a
+        // workspace switch can leave the process cwd verbatim on Windows,
+        // and it would otherwise leak into the child's cwd and
+        // THCLAWS_PROJECT_ROOT.
+        let project_root_str = crate::util::strip_verbatim_prefix(
+            &std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy(),
+        );
         let effective_cwd = worktree_path
             .clone()
             .or_else(|| cwd.map(String::from))
             .or_else(|| member.as_ref().and_then(|m| m.cwd.clone()))
-            .or_else(|| Some(project_root_str.clone()));
-        // Expose the original project root so teammates in worktrees know where to
-        // write shared docs / artifacts that other teammates should see.
-        // M6.34 TEAM2: replace inline `replace('\'', "'\\''")` with the
-        // shared `shell_escape` helper for consistency.
-        agent_cmd = format!(
-            "THCLAWS_PROJECT_ROOT={} {}",
-            shell_escape(&project_root_str),
-            agent_cmd
-        );
-        // Stub out interactive editors. Even though BashTool redirects stdin
-        // to /dev/null, programs like vi/nano/vim open /dev/tty directly to
-        // find a terminal — and a teammate running inside a tmux pane has
-        // a real tty available, so vi finds it and waits forever for human
-        // input. Setting EDITOR/GIT_EDITOR/VISUAL to `true` makes any
-        // attempted editor invocation a no-op exit-0, so e.g.
-        // `git commit -e` falls back to the message it already has and
-        // the agent's bash call returns instead of hanging the team.
-        agent_cmd = format!(
-            "EDITOR=true VISUAL=true GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true {}",
-            agent_cmd
-        );
+            .or_else(|| Some(project_root_str.clone()))
+            .map(|d| crate::util::strip_verbatim_prefix(&d));
+        // Child environment. Kept as data (not a `VAR=value …` string
+        // prefix) because that prefix form is POSIX-only — cmd.exe has no
+        // equivalent, which is half of why Windows spawns never launched
+        // (#200). `spawn_shell_string` re-adds the prefix for tmux.
+        //
+        // THCLAWS_PROJECT_ROOT exposes the original project root so
+        // teammates in worktrees know where to write shared docs /
+        // artifacts that other teammates should see.
+        //
+        // EDITOR/VISUAL/GIT_EDITOR stub out interactive editors. Even
+        // though BashTool redirects stdin to /dev/null, programs like
+        // vi/nano/vim open /dev/tty directly to find a terminal — and a
+        // teammate running inside a tmux pane has a real tty available, so
+        // vi finds it and waits forever for human input. Pointing them at
+        // `true` makes any attempted editor invocation a no-op exit-0, so
+        // e.g. `git commit -e` falls back to the message it already has
+        // and the agent's bash call returns instead of hanging the team.
+        let mut envs: Vec<(String, String)> = vec![
+            ("THCLAWS_PROJECT_ROOT".to_string(), project_root_str.clone()),
+            ("EDITOR".to_string(), "true".to_string()),
+            ("VISUAL".to_string(), "true".to_string()),
+            ("GIT_EDITOR".to_string(), "true".to_string()),
+            ("GIT_SEQUENCE_EDITOR".to_string(), "true".to_string()),
+        ];
         if worktree_path.is_some() {
-            agent_cmd = format!("THCLAWS_IN_WORKTREE=1 {}", agent_cmd);
+            envs.push(("THCLAWS_IN_WORKTREE".to_string(), "1".to_string()));
         }
-        if let Some(ref dir) = effective_cwd {
-            // M6.34 TEAM2: shell-escape the cwd path so spaces /
-            // quotes in macOS user dirs don't break the cd. Pre-fix
-            // `cd /Users/Some One/proj && ...` would split into
-            // `cd /Users/Some` (wrong dir) + `One/proj` (404).
-            agent_cmd = format!("cd {} && {}", shell_escape(dir), agent_cmd);
-        }
+        let agent_cmd = spawn_shell_string(&bin, &args, &envs, effective_cwd.as_deref());
 
         // Update config: mark member active.
         if let Some(mut cfg) = config {
@@ -1857,9 +1948,9 @@ impl Tool for SpawnTeammateTool {
         let spawn_t = now_secs();
 
         // Spawn via tmux or background.
-        eprintln!("\x1b[33m[team] spawn cmd: {}\x1b[0m", agent_cmd);
         let mut bg_child: Option<std::process::Child> = None;
         let spawn_desc = if has_tmux() {
+            eprintln!("\x1b[33m[team] spawn cmd (tmux): {}\x1b[0m", agent_cmd);
             if is_inside_tmux() {
                 let st = std::process::Command::new("tmux")
                     .args(["split-window", "-h", "-d"])
@@ -1918,7 +2009,29 @@ impl Tool for SpawnTeammateTool {
             let log_err = log_file
                 .try_clone()
                 .map_err(|e| Error::Tool(format!("clone log: {e}")))?;
-            let child = crate::util::shell_command_sync(&agent_cmd)
+            // Spawn the binary DIRECTLY — no shell. A shell string would
+            // have to be quoted, and no quoting works on both /bin/sh and
+            // cmd.exe: POSIX `'…'` is literal text to cmd.exe, and the
+            // `VAR=value cmd` env prefix has no cmd.exe equivalent at all.
+            // That is why every Windows spawn failed with "The filename,
+            // directory name, or volume label syntax is incorrect" (#200).
+            // Log the real argv, not the tmux shell string — on Windows
+            // the two differ, and the reporter of #200 reads these lines.
+            eprintln!(
+                "\x1b[33m[team] spawn (direct, no shell): {} {} (cwd: {})\x1b[0m",
+                bin,
+                args.join(" "),
+                effective_cwd.as_deref().unwrap_or("<inherit>")
+            );
+            let mut cmd = crate::util::direct_command(&bin);
+            cmd.args(&args);
+            for (k, v) in &envs {
+                cmd.env(k, v);
+            }
+            if let Some(ref dir) = effective_cwd {
+                cmd.current_dir(dir);
+            }
+            let child = cmd
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::from(log_file))
                 .stderr(std::process::Stdio::from(log_err))
@@ -1933,33 +2046,46 @@ impl Tool for SpawnTeammateTool {
         // (usually <1s — the loop writes "idle" before its first turn, so
         // model latency doesn't matter). On a background process that exits
         // immediately, surface the failure with the output.log tail.
-        const BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+        // Windows gets a longer grace period: process creation is slower,
+        // and a healthy boot still has to bring up the scheduler, bind the
+        // api_v1 loopback port and scan session metadata before the poll
+        // loop writes its first status. 8s was tight enough there to
+        // report a live teammate as dead (#200).
+        const BOOT_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_secs(if cfg!(windows) { 25 } else { 8 });
         let deadline = std::time::Instant::now() + BOOT_TIMEOUT;
-        loop {
+        let result = loop {
             if let Some(st) = self.mailbox.read_status(name) {
                 if st.status != "spawning" && st.last_heartbeat >= spawn_t {
-                    return Ok(format!(
+                    break Ok(format!(
                         "Teammate '{name}' spawned {spawn_desc} and is live."
                     ));
                 }
             }
             if let Some(child) = bg_child.as_mut() {
                 if let Ok(Some(exit)) = child.try_wait() {
-                    return Err(Error::Tool(format!(
+                    break Err(Error::Tool(format!(
                         "teammate '{name}' exited immediately ({exit}) — never booted.\noutput.log tail:\n{}",
                         self.output_tail(name)
                     )));
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err(Error::Tool(format!(
+                break Err(Error::Tool(format!(
                     "teammate '{name}' launched but never entered its poll loop within {}s (status still 'spawning') — likely failed to start.\noutput.log tail:\n{}",
                     BOOT_TIMEOUT.as_secs(),
                     self.output_tail(name)
                 )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        // Keep the handle even on a probe timeout: a slow booter that
+        // outlives the deadline is exactly the process that would
+        // otherwise be orphaned at lead exit (#202).
+        if let Some(child) = bg_child.take() {
+            register_spawned_child(child);
         }
+        result
     }
 }
 
@@ -2173,52 +2299,6 @@ impl Tool for TeamTaskCompleteTool {
     }
 }
 
-// ── TeamTaskRelease ─────────────────────────────────────────────────
-
-pub struct TeamTaskReleaseTool {
-    mailbox: Arc<Mailbox>,
-    my_name: String,
-}
-
-#[async_trait]
-impl Tool for TeamTaskReleaseTool {
-    fn name(&self) -> &'static str {
-        "TeamTaskRelease"
-    }
-    fn description(&self) -> &'static str {
-        "Release a task you claimed but cannot complete. Sets the task back to \
-         pending so another agent or re-assignment can pick it up. Send a message \
-         to the lead explaining why before releasing."
-    }
-    fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "Task ID to release"},
-                "reason": {"type": "string", "description": "Why you cannot complete this task"}
-            },
-            "required": ["task_id", "reason"]
-        })
-    }
-    async fn call(&self, input: Value) -> Result<String> {
-        let task_id = crate::tools::req_str(&input, "task_id")?;
-        let reason = input.get("reason").and_then(Value::as_str).unwrap_or("no reason given");
-        let tq = self.mailbox.task_queue();
-        let task = tq.release(task_id, &self.my_name)?;
-        // Notify lead.
-        let msg = format!(
-            "{{\"type\":\"task_released\",\"from\":\"{}\",\"task_id\":\"{}\",\"reason\":\"{}\"}}",
-            self.my_name, task.id, reason
-        );
-        let notification = TeamMessage::new(&self.my_name, &msg);
-        let _ = self.mailbox.write_to_mailbox("lead", notification);
-        Ok(format!(
-            "Task #{} '{}' released back to pending. Lead notified.",
-            task.id, task.subject
-        ))
-    }
-}
-
 // ── TeamMerge (lead-only) ───────────────────────────────────────────
 
 pub struct TeamMergeTool {
@@ -2271,7 +2351,7 @@ impl Tool for TeamMergeTool {
         let into = if let Some(b) = input.get("into").and_then(Value::as_str) {
             b.to_string()
         } else {
-            let out = std::process::Command::new("git")
+            let out = crate::util::engine_git()
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .current_dir(&project_root)
                 .output()
@@ -2298,7 +2378,7 @@ impl Tool for TeamMergeTool {
             .unwrap_or(false);
 
         // List team/* branches.
-        let branches_out = std::process::Command::new("git")
+        let branches_out = crate::util::engine_git()
             .args([
                 "for-each-ref",
                 "--format=%(refname:short)",
@@ -2328,7 +2408,7 @@ impl Tool for TeamMergeTool {
         // path below would otherwise misreport as a teammate conflict and
         // bounce to a teammate who has nothing to fix. Refuse up front.
         if !dry_run {
-            let status_out = std::process::Command::new("git")
+            let status_out = crate::util::engine_git()
                 .args(["status", "--porcelain"])
                 .current_dir(&project_root)
                 .output()
@@ -2350,7 +2430,7 @@ impl Tool for TeamMergeTool {
         }
 
         for (name, branch) in &candidates {
-            let ahead_out = std::process::Command::new("git")
+            let ahead_out = crate::util::engine_git()
                 .args(["rev-list", "--count", &format!("{into}..{branch}")])
                 .current_dir(&project_root)
                 .output();
@@ -2375,11 +2455,11 @@ impl Tool for TeamMergeTool {
                         .map(|s| s.status == "stopped")
                         .unwrap_or(false);
                     if stopped {
-                        let _ = std::process::Command::new("git")
+                        let _ = crate::util::engine_git()
                             .args(["worktree", "remove", &format!(".worktrees/{name}")])
                             .current_dir(&project_root)
                             .output();
-                        let _ = std::process::Command::new("git")
+                        let _ = crate::util::engine_git()
                             .args(["branch", "-D", branch])
                             .current_dir(&project_root)
                             .output();
@@ -2400,7 +2480,7 @@ impl Tool for TeamMergeTool {
                 continue;
             }
 
-            let merge_out = std::process::Command::new("git")
+            let merge_out = crate::util::engine_git()
                 .args(["merge", "--no-ff", "--no-edit", branch])
                 .current_dir(&project_root)
                 .output()
@@ -2408,7 +2488,7 @@ impl Tool for TeamMergeTool {
             if merge_out.status.success() {
                 report.push(format!("  {name} ({branch}): merged {ahead} commit(s) ✓"));
                 if cleanup {
-                    let wt_remove = std::process::Command::new("git")
+                    let wt_remove = crate::util::engine_git()
                         .args([
                             "worktree",
                             "remove",
@@ -2417,7 +2497,7 @@ impl Tool for TeamMergeTool {
                         ])
                         .current_dir(&project_root)
                         .output();
-                    let br_delete = std::process::Command::new("git")
+                    let br_delete = crate::util::engine_git()
                         .args(["branch", "-d", branch])
                         .current_dir(&project_root)
                         .output();
@@ -2438,7 +2518,7 @@ impl Tool for TeamMergeTool {
             } else {
                 let stderr = String::from_utf8_lossy(&merge_out.stderr);
                 // Collect conflicted files before aborting.
-                let diff_out = std::process::Command::new("git")
+                let diff_out = crate::util::engine_git()
                     .args(["diff", "--name-only", "--diff-filter=U"])
                     .current_dir(&project_root)
                     .output();
@@ -2453,7 +2533,7 @@ impl Tool for TeamMergeTool {
                 // Only abort if a merge actually started, else `git merge
                 // --abort` errors spuriously and masks the real cause.
                 if project_root.join(".git/MERGE_HEAD").exists() {
-                    let _ = std::process::Command::new("git")
+                    let _ = crate::util::engine_git()
                         .args(["merge", "--abort"])
                         .current_dir(&project_root)
                         .output();
@@ -2532,10 +2612,6 @@ pub fn register_team_tools(registry: &mut ToolRegistry, my_name: &str) -> Arc<Ma
         mailbox: mailbox.clone(),
         my_name: name.clone(),
     }));
-    registry.register(Arc::new(TeamTaskReleaseTool {
-        mailbox: mailbox.clone(),
-        my_name: name.clone(),
-    }));
     // TeamMerge is lead-only: teammates should never merge each other's branches.
     if name == "lead" {
         registry.register(Arc::new(TeamMergeTool {
@@ -2551,6 +2627,88 @@ pub fn register_team_tools(registry: &mut ToolRegistry, my_name: &str) -> Arc<Ma
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// #202: a registered background teammate that is still running gets
+    /// hard-killed and reaped by the handle, no `pkill` involved; one
+    /// that already exited is pruned without being counted.
+    #[test]
+    fn kill_spawned_children_reaps_live_handles_only() {
+        fn sleeper(secs: &str) -> std::process::Child {
+            let mut c = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", &format!("ping -n {} 127.0.0.1 >nul", secs)]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sleep");
+                c.arg(secs);
+                c
+            };
+            c.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+        let _ = kill_spawned_children();
+
+        let mut done = sleeper("0");
+        let _ = done.wait();
+        register_spawned_child(done);
+        let live = sleeper("30");
+        let live_id = live.id();
+        register_spawned_child(live);
+        assert_eq!(spawned_children().lock().unwrap().len(), 1);
+
+        assert_eq!(kill_spawned_children(), 1);
+        assert!(spawned_children().lock().unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &live_id.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(!alive, "pid {live_id} should be dead after kill");
+        }
+        #[cfg(windows)]
+        let _ = live_id;
+    }
+
+    /// The narrow "lead may resolve a merge conflict" exception is only
+    /// active when BOTH (a) `.git/MERGE_HEAD` exists, AND (b) the target
+    /// file currently contains `<<<<<<<` / `=======` / `>>>>>>>` markers.
+    /// Both conditions are easy for an LLM to spoof in isolation, so we
+    /// require both to coincide.
+    #[test]
+    fn lead_resolving_merge_conflict_requires_both_signals() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let conflicted = repo.join("package.json");
+        std::fs::write(
+            &conflicted,
+            "<<<<<<< HEAD\n  a\n=======\n  b\n>>>>>>> branch\n",
+        )
+        .unwrap();
+        let clean = repo.join("README.md");
+        std::fs::write(&clean, "no markers here\n").unwrap();
+
+        // No MERGE_HEAD yet → exception inactive even though file has markers.
+        assert!(!lead_resolving_merge_conflict(&conflicted));
+
+        // Add MERGE_HEAD → conflicted file unlocks; clean file stays locked.
+        std::fs::write(repo.join(".git/MERGE_HEAD"), "deadbeef\n").unwrap();
+        assert!(lead_resolving_merge_conflict(&conflicted));
+        assert!(!lead_resolving_merge_conflict(&clean));
+
+        // Non-existent file (e.g. lead trying to Write a fresh file
+        // mid-merge) → no markers → no exception.
+        assert!(!lead_resolving_merge_conflict(&repo.join("new-file.txt")));
+
+        // Remove MERGE_HEAD → exception closes.
+        std::fs::remove_file(repo.join(".git/MERGE_HEAD")).unwrap();
+        assert!(!lead_resolving_merge_conflict(&conflicted));
+    }
 
     #[test]
     fn mailbox_write_and_read() {
@@ -2808,6 +2966,41 @@ mod tests {
     /// M6.34 TEAM2: shell-escape helper pins POSIX single-quote
     /// behavior. Critical paths are values that make it into
     /// SpawnTeammate's agent_cmd shell string.
+    /// The tmux path is the only one that still needs a shell string, and
+    /// tmux is POSIX-only — so every interpolated value must be escaped
+    /// there, including paths with spaces.
+    #[test]
+    fn spawn_shell_string_escapes_bin_args_env_and_cwd() {
+        let got = spawn_shell_string(
+            "/Applications/My App/thclaws",
+            &[
+                "--cli".to_string(),
+                "--team-agent".to_string(),
+                "qa".to_string(),
+                "--team-dir".to_string(),
+                "/Users/Some One/proj/.thclaws/team".to_string(),
+            ],
+            &[(
+                "THCLAWS_PROJECT_ROOT".to_string(),
+                "/Users/Some One/proj".to_string(),
+            )],
+            Some("/Users/Some One/proj"),
+        );
+        assert_eq!(
+            got,
+            "cd '/Users/Some One/proj' && THCLAWS_PROJECT_ROOT='/Users/Some One/proj' \
+'/Applications/My App/thclaws' '--cli' '--team-agent' 'qa' '--team-dir' \
+'/Users/Some One/proj/.thclaws/team'"
+        );
+    }
+
+    #[test]
+    fn spawn_shell_string_omits_the_cd_when_there_is_no_cwd() {
+        let got = spawn_shell_string("thclaws", &["--cli".to_string()], &[], None);
+        assert_eq!(got, "'thclaws' '--cli'");
+        assert!(!got.contains("cd "));
+    }
+
     #[test]
     fn shell_escape_wraps_in_single_quotes() {
         assert_eq!(shell_escape("simple"), "'simple'");

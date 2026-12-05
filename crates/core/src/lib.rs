@@ -16,13 +16,16 @@ pub mod agent_defs;
 /// by an explicit workspace directory (see
 /// `dev-plan/25-thclaws-as-agent.md`).
 pub mod agent_runtime;
+pub mod aiserver;
 /// OpenAI-compatible HTTP API surface mounted on `--serve` (see
 /// `dev-plan/19-thclaws-openai-compat.md`).
 pub mod api_v1;
+pub mod audit;
 /// Self-improving AI Agent — auto-learn pipeline that files each
 /// ended session as a page in a dedicated KMS and periodically
 /// reconciles it. See `dev-plan/27-self-improving-agent.md`.
 pub mod auto_learn;
+pub mod bash_review;
 pub mod branding;
 pub mod cancel;
 mod cli_completer;
@@ -43,6 +46,7 @@ pub mod context;
 #[cfg(feature = "cost_bridge")]
 pub mod cost_bridge;
 pub mod deploy_client;
+pub mod desktop_update;
 pub mod doctor;
 pub mod dotenv;
 pub mod endpoints;
@@ -62,15 +66,20 @@ pub mod external_url;
 #[cfg(feature = "gui")]
 pub mod file_preview;
 pub mod filmscript;
+pub mod gateway_turn;
 pub mod goal_state;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod gui_shell;
 pub mod hooks;
+pub mod html_md;
 pub mod instructions;
 #[cfg(feature = "gui")]
 pub mod ipc;
 pub mod kms;
+pub mod kms_sources;
+pub mod kms_trash;
+pub mod kms_verify;
 // dev-plan/36 Tier 1: BM25-ranked KMS search + native Thai segmenter.
 // Both gated behind the `kms_search_index` Cargo feature (opt-in
 // forever per D3) so users / operators without KMSes don't pay the
@@ -91,12 +100,15 @@ pub mod model_catalogue;
 pub mod multi_tenant;
 pub mod net_guard;
 pub mod oauth;
+pub mod office;
+pub mod payments;
 pub mod permissions;
 /// Phone-home channel — local engine dials out to thClaws.cloud over the
 /// shared bridge transport (dev-plan/44 Tier 1).
 pub mod phone_home;
 pub mod plugins;
 pub mod policy;
+pub mod profile;
 pub mod prompts;
 pub mod providers;
 pub mod recent_dirs;
@@ -111,6 +123,10 @@ pub mod secrets;
 pub mod sensitive;
 #[cfg(feature = "gui")]
 pub mod server;
+// dev-plan/59: the bot supervisor rides on `--serve` (it spawns children that
+// are `--serve` processes and proxies their sockets), so it shares its gate.
+#[cfg(feature = "gui")]
+pub mod bots;
 pub mod session;
 pub mod shared;
 #[cfg(feature = "gui")]
@@ -135,6 +151,7 @@ pub mod tokens;
 pub mod tool_display;
 pub mod tools;
 pub mod types;
+pub mod update_check;
 pub mod uploads;
 pub mod usage;
 pub mod util;

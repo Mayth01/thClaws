@@ -2,15 +2,36 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Live byte counters for a download, shared with the caller so it can
+/// render a readout while the transfer runs. `total` is 0 until the
+/// response arrives, and stays 0 when the far end sends no
+/// `Content-Length` (chunked) — render bytes-so-far in that case.
+#[derive(Debug, Default)]
+pub struct DownloadProgress {
+    pub received: std::sync::atomic::AtomicU64,
+    pub total: std::sync::atomic::AtomicU64,
+}
+
 /// Stream a response body to a temp file so a large `.tar.gz` never rides in
-/// memory. Returns the temp file (auto-deleted on drop).
-async fn stream_to_temp(res: reqwest::Response) -> Result<tempfile::NamedTempFile, String> {
+/// memory. Returns the temp file (auto-deleted on drop). Pass `progress` to
+/// have the counters updated as bytes land; `None` streams without a readout.
+async fn stream_to_temp_with(
+    res: reqwest::Response,
+    progress: Option<std::sync::Arc<DownloadProgress>>,
+) -> Result<tempfile::NamedTempFile, String> {
     use futures::StreamExt;
     use std::io::Write;
+    use std::sync::atomic::Ordering;
+    if let (Some(p), Some(total)) = (progress.as_ref(), res.content_length()) {
+        p.total.store(total, Ordering::Relaxed);
+    }
     let mut tmp = tempfile::NamedTempFile::new().map_err(|e| format!("temp: {}", e))?;
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("body: {}", e))?;
+        if let Some(p) = progress.as_ref() {
+            p.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
         tmp.as_file_mut()
             .write_all(&chunk)
             .map_err(|e| format!("write temp: {}", e))?;
@@ -132,6 +153,45 @@ impl Client {
         res.json().await.map_err(|e| format!("decode: {}", e))
     }
 
+    /// Publish a self-contained HTML file to the apps domain.
+    ///
+    /// Unlike every other call here, this one works **without a token**.
+    /// That is the point: "show someone this page" should not require an
+    /// account. The server decides the lifetime from whether the header
+    /// arrived — an hour anonymously, three days signed in — so the
+    /// client just sends what it has and reports what comes back.
+    pub async fn publish_app(&self, html: Vec<u8>) -> Result<PublishedApp, String> {
+        let mut req = self
+            .http
+            .post(format!("{}/api/apps", self.base_url))
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(html);
+        // Anonymous is a supported mode, not a failure — attach the
+        // token when there is one and carry on when there isn't.
+        if let Some(t) = self.token.as_deref() {
+            req = req.header("Authorization", format!("Bearer {}", t));
+        }
+        let res = req.send().await.map_err(|e| format!("network: {}", e))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            // The API answers a refusal (too big, rate-limited, quota)
+            // with a plain sentence meant for the person who typed
+            // /publish — pass it through rather than wrapping it in
+            // status-code noise.
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("detail").and_then(|d| d.as_str().map(String::from)))
+                .unwrap_or(body);
+            return Err(if status.as_u16() == 400 {
+                detail
+            } else {
+                format!("status {}: {}", status, detail)
+            });
+        }
+        res.json().await.map_err(|e| format!("decode: {}", e))
+    }
+
     pub async fn download(
         &self,
         slug: &str,
@@ -173,6 +233,10 @@ impl Client {
             .get("x-agent-uuid")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let official = res
+            .headers()
+            .get("x-agent-official")
+            .is_some_and(|v| v.as_bytes() == b"1");
         let bytes = res
             .bytes()
             .await
@@ -182,6 +246,7 @@ impl Client {
             version,
             sha256,
             uuid,
+            official,
             bytes,
         })
     }
@@ -261,6 +326,7 @@ impl Client {
         ws_url: &str,
         jwt: &str,
         include_runtime: bool,
+        progress: Option<std::sync::Arc<DownloadProgress>>,
     ) -> Result<tempfile::NamedTempFile, String> {
         let mut url = format!("{}/workspace/sync/pull", ws_url.trim_end_matches('/'));
         if include_runtime {
@@ -283,7 +349,7 @@ impl Client {
                 res.text().await.unwrap_or_default()
             ));
         }
-        stream_to_temp(res).await
+        stream_to_temp_with(res, progress).await
     }
 
     /// Upload a `.tar.gz` (from `tarball_path`) to the cloud workspace,
@@ -391,6 +457,7 @@ impl Client {
         ws_url: &str,
         jwt: &str,
         paths: &[String],
+        progress: Option<std::sync::Arc<DownloadProgress>>,
     ) -> Result<tempfile::NamedTempFile, String> {
         let res = self
             .http_bulk
@@ -410,7 +477,7 @@ impl Client {
                 res.text().await.unwrap_or_default()
             ));
         }
-        stream_to_temp(res).await
+        stream_to_temp_with(res, progress).await
     }
 
     /// POST a path list to move to `.sync-trash/` on the runner.
@@ -581,6 +648,21 @@ pub struct AgentSummary {
     pub author_handle: Option<String>,
 }
 
+/// A single-file HTML app published to `<id>.thclaws.app`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedApp {
+    pub id: String,
+    pub url: String,
+    pub title: Option<String>,
+    pub size_bytes: u64,
+    /// RFC 3339. The link stops working at this instant — 1 hour when
+    /// published without a token, 3 days with one.
+    pub expires_at: String,
+    /// True when no CLI token was sent. Surfaced so the CLI can say why
+    /// the link is short-lived instead of leaving the user to notice.
+    pub anonymous: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishResult {
     pub slug: String,
@@ -603,5 +685,8 @@ pub struct DownloadResult {
     /// Preferred over peeking inside the tarball — the on-disk
     /// manifest.json may pre-date the Option-A identity split.
     pub uuid: Option<String>,
+    /// `X-Agent-Official: 1`: owned by the platform publisher. An older
+    /// server sends nothing, which reads as not official.
+    pub official: bool,
     pub bytes: Vec<u8>,
 }

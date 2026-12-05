@@ -1,6 +1,6 @@
 # Chapter 6 — Providers, models & API keys
 
-thClaws talks to **twenty-five providers**, auto-detected from the model name.
+thClaws talks to **thirty-one providers**, auto-detected from the model name.
 Switch any time with `/model`, `/provider`, or by clicking the provider/model
 chip in the sidebar (Desktop GUI, v0.7.2+).
 
@@ -12,6 +12,11 @@ chip in the sidebar (Desktop GUI, v0.7.2+).
 | xAI | `xai/*` | `XAI_API_KEY` | xAI Grok; `xai/grok-4.3` default |
 | Groq | `groq/*` | `GROQ_API_KEY` | Groq LPU (very fast); `groq/llama-3.3-70b-versatile` default |
 | TokenRouter | `tokenrouter/*` | `TOKENROUTER_API_KEY` | Unified router to 300+ models (`tokenrouter/<vendor>/<model>`) |
+| AtlasCloud | `atlascloud/*` | `ATLASCLOUD_API_KEY` | Hosted OpenAI-compatible router; `atlascloud/qwen/qwen3.5-flash` default |
+| Unifically | `unifically/*` | `UNIFICALLY_API_KEY` | Hosted OpenAI-compatible router; `unifically/google/gemini-3.5-flash` default |
+| Requesty | `requesty/*` | `REQUESTY_API_KEY` | Hosted OpenAI-compatible router; `requesty/openai/gpt-4o-mini` default, set `REQUESTY_BASE_URL=https://router.eu.requesty.ai/v1` for EU routing |
+| Meta | `meta/*` | `META_API_KEY` | Meta's hosted API; `meta/muse-spark-1.2` default |
+| 9router | `9router/*` | `NINEROUTER_API_KEY` | **Self-hosted** router — set `NINEROUTER_BASE_URL` (default `http://localhost:20128/v1`); the base URL is editable in Settings |
 | Anthropic | `claude-*` | `ANTHROPIC_API_KEY` | Extended thinking, prompt caching (system + tools) |
 | Anthropic Agent SDK | `agent/*` | — (uses Claude Code's own auth) | Drives the `claude` CLI under your Claude Pro / Max subscription instead of API billing. v0.9.6 added an in-process MCP bridge so the model gets thClaws's tool registry (KMS, Memory, MCP-contributed, Bash, Edit, …) in addition to Claude Code's built-ins — no need to switch to `claude-*` for tool parity. Task / Team / Skill / Plan / AskUserQuestion are intentionally not bridged. |
 | OpenAI | `gpt-*`, `o1-*`, `o3*`, `o4-*` | `OPENAI_API_KEY` | Chat Completions; automatic prompt caching |
@@ -32,6 +37,9 @@ chip in the sidebar (Desktop GUI, v0.7.2+).
 | Ollama Cloud | `ollama-cloud/*` | `OLLAMA_CLOUD_API_KEY` | Hosted Ollama catalog (Kimi, GPT-OSS, DeepSeek, Llama, etc.). OpenAI-compatible at `ollama.com/v1` |
 | NVIDIA NIM | `nvidia/*` | `NVIDIA_API_KEY` (+ `NVIDIA_BASE_URL`) | NVIDIA hosted inference at `integrate.api.nvidia.com/v1`. Catalog spans Nemotron, Llama, DeepSeek, GLM and more — the `nvidia/` prefix routes everything; the outer prefix is stripped on the wire. Override the env var for on-prem NIM deployments |
 | LMStudio | `lmstudio/*` | — (local) | LMStudio's local OpenAI-compatible server at `localhost:1234/v1`. No auth. Models follow whatever's loaded in the LMStudio app |
+| vLLM | `vllm/*` | — (self-hosted, + `VLLM_BASE_URL`) | `vllm serve` at `localhost:8000/v1`. No auth unless started with `--api-key`. The id after the prefix is the served id (often an HF path — `vllm/Qwen/Qwen3-8B`); `/models` lists the one it's actually serving |
+| llama.cpp | `llamacpp/*` | — (self-hosted, + `LLAMACPP_BASE_URL`) | `llama-server` at `localhost:8080/v1`. No auth. Serves one GGUF per process and ignores the request's `model` field, so any id after the prefix works |
+| LiteLLM | `litellm/*` | `LITELLM_API_KEY` (optional) (+ `LITELLM_BASE_URL`) | Self-hosted LiteLLM proxy at `localhost:4000/v1`. Ids are your own `model_name` aliases from `config.yaml` (`litellm/gpt-4o-mini`, `litellm/azure/prod-gpt4`); `/models` lists them live and `/model/info` supplies the real context window. The key is only needed when the proxy runs with a `master_key` or virtual keys |
 | Azure AI Foundry | `azure/<deployment>` | `AZURE_AI_FOUNDRY_API_KEY` (+ `AZURE_AI_FOUNDRY_ENDPOINT`) | Anthropic-Messages-shaped Azure deployments. `<deployment>` is your Azure-side deployment name (no defaults — set per subscription) |
 
 The default on first run is `claude-sonnet-4-6`; change it with
@@ -66,6 +74,13 @@ conversation is saved, a new one starts with the new provider.
 | `opus`   | `claude-opus-4-6` |
 | `haiku`  | `claude-haiku-4-5` |
 | `flash`  | `gemini-2.5-flash` |
+| `openthaigpt` | `thaillm/OpenThaiGPT-ThaiLLM-8B-Instruct-v7.2` |
+| `typhoon` | `thaillm/Typhoon-S-ThaiLLM-8B-Instruct` |
+| `pathumma` | `thaillm/Pathumma-ThaiLLM-qwen3-8b-think-3.0.0` |
+| `thalle` | `thaillm/THaLLE-0.2-ThaiLLM-8B-fa` |
+
+The last four are the NSTDA Thai LLM models — `/model typhoon` is a lot
+easier to type than the full id.
 
 ```
 ❯ /model sonnet
@@ -87,6 +102,49 @@ prints `unknown model '…' — try /models`.
 provider. For prefixed providers (Ollama, Moonshot, Groq, …), IDs come
 back prefixed (e.g. `ollama/llama3.2`, `moonshot/kimi-k2.6`) so you can paste them straight
 into `/model`.
+
+## Thinking level — one knob for every provider
+
+Every provider spells "how hard should the model think" differently:
+Anthropic takes a token budget, OpenAI o-series/gpt-5 take a
+`reasoning_effort`, DeepSeek and GLM have an on/off switch, Qwen has
+`enable_thinking` + a budget, Gemini 2.5 takes a budget and Gemini 3 a
+`thinkingLevel`, Ollama takes `think: true|false`. thClaws collapses all
+of that into one level you set once:
+
+| Level | Meaning | Anthropic | OpenAI o*/gpt-5 | DeepSeek / GLM | Qwen (hybrid) | Gemini 2.5 flash / pro | Gemini 3 | Ollama |
+|---|---|---|---|---|---|---|---|---|
+| `0` off | fastest, no reasoning | no thinking block | `minimal` / `low` | `disabled` | off | budget 0 / 128 | `low` | `think: false` |
+| `1` low | short reasoning | 2 048 tokens | `low` | enabled | on, 2 048 | 2 048 | `low` | `think: true` |
+| `2` medium | balanced | 10 000 | `medium` | enabled | on, 10 000 | 10 000 | `medium` | `think: true` |
+| `3` high | deep | 32 000 | `high` | enabled | on, 32 000 | 24 576 / 32 000 | `high` | `think: true` |
+| `4` xhigh | deeper, where offered | `xhigh` | `xhigh`, else `high` | enabled | on, capped | 24 576 / 32 768 | `high` | `think: true` |
+| `5` max | the deepest this model offers | `max` | its highest value | enabled | on, capped | 24 576 / 32 768 | `high` | `think: true` |
+| `auto` | provider default — nothing is sent | | | | | | | |
+
+Each model gets only values its API accepts. Where a level does not exist
+for a model, the nearest one it does take is sent instead, so `4` and `5`
+are safe to leave on. Anthropic models that take a token budget rather than
+an effort get as large a budget as the request allows.
+
+Set it either way:
+
+- **Sidebar** — the `think auto 0 1 2 3 4 5` pills under the model chip.
+- **`/thinking 0`** … `/thinking 5` (or `off`/`low`/`medium`/`high`/`xhigh`/`max`), `/thinking auto`, or a raw
+  `/thinking 12000` budget for Anthropic-style providers.
+
+Both paths persist to `thinkingBudget` in `.thclaws/settings.json`, so
+the level follows the workspace, not the session. Models without a
+known knob (gpt-4o, Qwen-Max, most local models) get no extra field
+and keep behaving as before; a level is never sent to a model that
+would reject it.
+
+Frontier models still decide how much of a budget to use: on Anthropic
+and Gemini the budget is a cap, and the model spends less on an easy
+turn. `off` is the one setting that changes behaviour sharply — on
+DeepSeek v4 it is the difference between ~90 s and ~4 s for a
+long extraction prompt, which is why `/research` runs its worker calls
+(digest, plan, notes) at `off` regardless of your chat setting.
 
 ## Reasoning / "thinking" models
 
@@ -245,7 +303,7 @@ if you need it (e.g. the Alibaba Cloud International URL).
 Clear a key with the trash icon; the keychain entry is deleted and the
 env var unset for the running session.
 
-![thClaws setting LLM Keys](../user-manual-img/ch-05/thClaws-setting-llm-keys.png)
+![Settings & API keys — one row per provider, with the key state and where it is stored](../user-manual-img/ch-06/settings-api-keys.png)
 
 ## `.env` files (CI, headless, quick-start)
 
@@ -448,6 +506,42 @@ the EE Phase 3 org-policy `gateway` route.
 If your endpoint also implements `/v1/models`, `/models refresh`
 will populate the catalogue automatically. If it doesn't, the
 refresh fails silently and chat continues to work.
+
+## Using a self-hosted LiteLLM proxy (`litellm/*`)
+
+LiteLLM has its own slot rather than sharing `oai/`, so it can keep a
+separate base URL and key from whatever else you point `oai/` at:
+
+```sh
+LITELLM_BASE_URL=http://localhost:4000/v1   # default; edit in Settings too
+LITELLM_API_KEY=sk-...                      # only if the proxy sets master_key
+```
+
+Model ids are the `model_name` aliases from your `config.yaml`, with
+the `litellm/` prefix stripped before the request goes upstream:
+
+```yaml
+model_list:
+  - model_name: gpt-4o-mini            # → /model litellm/gpt-4o-mini
+    litellm_params: { model: openai/gpt-4o-mini }
+  - model_name: azure/prod-gpt4        # → /model litellm/azure/prod-gpt4
+    litellm_params: { model: azure/my-deployment }
+```
+
+Because those aliases are yours, no shipped catalogue can list them —
+`/models` asks the proxy's `/models` live instead, and switching onto a
+model reads the real context window from LiteLLM's `/model/info` (tried
+at the root as well as under `/v1`) and caches it.
+
+Auth is optional: a proxy started without `master_key` accepts any
+bearer, so thClaws sends a placeholder rather than refusing to start.
+
+One caveat — LiteLLM is a **router**, not local inference. Even though
+you host it, the model it resolves to usually lives at OpenAI /
+Anthropic / Azure, so thClaws treats its traffic as leaving the machine:
+Thai PII masking still applies (unlike `ollama/*`, `vllm/*` or
+`llamacpp/*`), and an org-policy gateway does not grant it the
+local-model bypass.
 
 ## Using ChatGPT-subscription Codex (`chatgpt-codex/*`)
 

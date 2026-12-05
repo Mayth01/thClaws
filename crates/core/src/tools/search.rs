@@ -4,7 +4,11 @@
 //!   1. Tavily (`TAVILY_API_KEY`) — clean JSON, best quality
 //!   2. Brave Search (`BRAVE_SEARCH_API_KEY`) — clean JSON, good quality
 //!   3. SerpAPI (`SERPAPI_API_KEY`) — real Google results as JSON
-//!   4. DuckDuckGo HTML scrape — no key needed, good enough fallback
+//!   4. You.com (`YDC_API_KEY`) — clean JSON, snippets + descriptions
+//!   5. Serply (`SERPLY_API_KEY`) - real Google results as JSON
+//!   6. Keenable (`KEENABLE_API_KEY`) — independent index for agents; pinning
+//!      `engine = "keenable"` also works without a key (public endpoint)
+//!   7. DuckDuckGo HTML scrape — no key needed, good enough fallback
 //!
 //! Two layers of fallback:
 //! - **Config-time** — a missing API key skips that backend at chain-build
@@ -40,6 +44,10 @@ enum Backend {
     Tavily(String),
     Brave(String),
     SerpApi(String),
+    YouCom(String),
+    Serply(String),
+    /// Empty key = Keenable's key-free public endpoint.
+    Keenable(String),
     Ddg,
 }
 
@@ -51,6 +59,9 @@ impl Backend {
             Backend::Tavily(_) => "tavily",
             Backend::Brave(_) => "brave",
             Backend::SerpApi(_) => "serpapi",
+            Backend::YouCom(_) => "youcom",
+            Backend::Serply(_) => "serply",
+            Backend::Keenable(_) => "keenable",
             Backend::Ddg => "duckduckgo",
         }
     }
@@ -63,6 +74,9 @@ impl Backend {
             Backend::Tavily(_) => "Tavily",
             Backend::Brave(_) => "Brave Search",
             Backend::SerpApi(_) => "SerpAPI (Google)",
+            Backend::YouCom(_) => "You.com",
+            Backend::Serply(_) => "Serply (Google)",
+            Backend::Keenable(_) => "Keenable",
             Backend::Ddg => "DuckDuckGo",
         }
     }
@@ -77,10 +91,13 @@ pub struct WebSearchTool {
     // search keys and the gateway injects the credential. See
     // `crate::tools::gateway_route`.
     gateway: Option<crate::tools::GatewayRoute>,
+    // Gateway-locked install: search only through the gateway. A direct
+    // backend (DDG, BYOK You.com/Serply) would send the query outside it.
+    locked: bool,
 }
 
 impl WebSearchTool {
-    /// `engine`: `"auto"` (detect from env), `"tavily"`, `"brave"`, `"serpapi"`, `"duckduckgo"`/`"ddg"`.
+    /// `engine`: `"auto"` (detect from env), `"tavily"`, `"brave"`, `"serpapi"`, `"youcom"`, `"serply"`, `"keenable"`, `"duckduckgo"`/`"ddg"`.
     pub fn new(engine: &str) -> Self {
         // M6.23 BUG WT1: explicit timeout on the shared client; all
         // three backends (Tavily/Brave/DDG) inherit it.
@@ -92,6 +109,7 @@ impl WebSearchTool {
             client,
             engine: engine.to_string(),
             gateway: crate::tools::gateway_route(),
+            locked: crate::shared::gateway_providers_locked(),
         }
     }
 
@@ -101,12 +119,24 @@ impl WebSearchTool {
     /// is the universal floor for any non-`"duckduckgo"`-pinned config.
     ///
     /// Pin behavior:
-    /// - `"auto"` / unset → Tavily (if key) → Brave (if key) → SerpAPI (if key) → DDG
+    /// - `"auto"` / unset → Tavily (if key) → Brave (if key) → SerpAPI (if key) → You.com (if key) → Serply (if key) → Keenable (if key) → DDG
     /// - `"tavily"` → Tavily (if key) → DDG
     /// - `"brave"` → Brave (if key) → DDG
     /// - `"serpapi"` → SerpAPI (if key) → DDG
+    /// - `"youcom"` → You.com (if key) → DDG
+    /// - `"serply"` → Serply (if key) → DDG
+    /// - `"keenable"` → Keenable (keyed if `KEENABLE_API_KEY`, else key-free) → DDG
     /// - `"duckduckgo"` / `"ddg"` → DDG only (no fallback; user explicitly
     ///   chose the bottom of the chain)
+    /// A local search key, never on a gateway-locked install: signed out
+    /// there means no search, not the user's own Tavily/Brave account.
+    fn local_key(&self, var: &str) -> Option<String> {
+        if self.locked {
+            return None;
+        }
+        std::env::var(var).ok().filter(|k| !k.is_empty())
+    }
+
     fn resolve_candidates(&self) -> Vec<Backend> {
         let engine = self.engine.as_str();
         let mut out = Vec::new();
@@ -114,6 +144,10 @@ impl WebSearchTool {
         let try_tavily = matches!(engine, "auto" | "" | "tavily");
         let try_brave = matches!(engine, "auto" | "" | "brave");
         let try_serpapi = matches!(engine, "auto" | "" | "serpapi");
+        let try_youcom = !self.locked && matches!(engine, "auto" | "" | "youcom" | "you.com");
+        let try_serply = !self.locked && matches!(engine, "auto" | "" | "serply");
+        let pin_keenable = engine == "keenable";
+        let try_keenable = !self.locked && (pin_keenable || matches!(engine, "auto" | ""));
         // DDG is the universal fallback for everything except a DDG pin
         // (where it's already the only candidate, no need to fall back to
         // itself) and... well, only that.
@@ -126,62 +160,95 @@ impl WebSearchTool {
         if try_tavily {
             if let Some(gw) = &self.gateway {
                 out.push(Backend::Tavily(gw.token.clone()));
-            } else if let Ok(key) = std::env::var("TAVILY_API_KEY") {
-                if !key.is_empty() {
-                    out.push(Backend::Tavily(key));
-                }
+            } else if let Some(key) = self.local_key("TAVILY_API_KEY") {
+                out.push(Backend::Tavily(key));
             }
         }
         if try_brave {
             if let Some(gw) = &self.gateway {
                 out.push(Backend::Brave(gw.token.clone()));
-            } else if let Ok(key) = std::env::var("BRAVE_SEARCH_API_KEY") {
-                if !key.is_empty() {
-                    out.push(Backend::Brave(key));
-                }
+            } else if let Some(key) = self.local_key("BRAVE_SEARCH_API_KEY") {
+                out.push(Backend::Brave(key));
             }
         }
         if try_serpapi {
             if let Some(gw) = &self.gateway {
                 out.push(Backend::SerpApi(gw.token.clone()));
-            } else if let Ok(key) = std::env::var("SERPAPI_API_KEY") {
+            } else if let Some(key) = self.local_key("SERPAPI_API_KEY") {
+                out.push(Backend::SerpApi(key));
+            }
+        }
+        // You.com is BYOK-only (no gateway route) — same direct-key path
+        // as the keyed backends above; absence simply skips it.
+        if try_youcom {
+            if let Ok(key) = std::env::var("YDC_API_KEY") {
                 if !key.is_empty() {
-                    out.push(Backend::SerpApi(key));
+                    out.push(Backend::YouCom(key));
                 }
+            }
+        }
+        // Serply is BYOK-only as well (no gateway route); absence skips it.
+        if try_serply {
+            if let Ok(key) = std::env::var("SERPLY_API_KEY") {
+                if !key.is_empty() {
+                    out.push(Backend::Serply(key));
+                }
+            }
+        }
+        // Keenable is BYOK (no gateway route). In auto mode it needs a key;
+        // when pinned it falls back to the key-free public endpoint.
+        if try_keenable {
+            match std::env::var("KEENABLE_API_KEY") {
+                Ok(key) if !key.is_empty() => out.push(Backend::Keenable(key)),
+                _ if pin_keenable => out.push(Backend::Keenable(String::new())),
+                _ => {}
             }
         }
         // The DDG pin produces a one-element chain; auto/tavily/brave
         // produce DDG-as-fallback in addition to the keyed entries.
-        if try_ddg || matches!(engine, "duckduckgo" | "ddg") {
+        if !self.locked && (try_ddg || matches!(engine, "duckduckgo" | "ddg")) {
             out.push(Backend::Ddg);
         }
         out
     }
 
-    async fn search_tavily(&self, query: &str, max: usize, key: &str) -> Result<String> {
+    async fn search_tavily(
+        &self,
+        query: &str,
+        max: usize,
+        key: &str,
+        freshness: Option<&str>,
+    ) -> Result<String> {
         // Gateway mode: `key` is the gateway bearer, sent in the
         // Authorization header; the gateway injects the real `api_key`.
         // Direct mode: `key` is the Tavily api_key, sent in the body.
         let resp = if let Some(gw) = &self.gateway {
-            let body = json!({
+            let mut body = json!({
                 "query": query,
                 "max_results": max,
                 "include_answer": true,
             });
-            self.client
-                .post(format!("{}/tavily/search", gw.base))
-                .header("authorization", format!("Bearer {key}"))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| Error::Tool(format!("tavily: {e}")))?
+            if let Some(f) = freshness {
+                body["time_range"] = json!(f);
+            }
+            crate::multi_tenant::attach_member(
+                self.client.post(format!("{}/tavily/search", gw.base)),
+            )
+            .header("authorization", format!("Bearer {key}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("tavily: {e}")))?
         } else {
-            let body = json!({
+            let mut body = json!({
                 "api_key": key,
                 "query": query,
                 "max_results": max,
                 "include_answer": true,
             });
+            if let Some(f) = freshness {
+                body["time_range"] = json!(f);
+            }
             self.client
                 .post("https://api.tavily.com/search")
                 .header("content-type", "application/json")
@@ -226,23 +293,43 @@ impl WebSearchTool {
         }
     }
 
-    async fn search_brave(&self, query: &str, max: usize, key: &str) -> Result<String> {
+    async fn search_brave(
+        &self,
+        query: &str,
+        max: usize,
+        key: &str,
+        freshness: Option<&str>,
+    ) -> Result<String> {
+        // Brave: pd / pw / pm / py = past day / week / month / year.
+        let brave_fresh = freshness.map(|f| match f {
+            "day" => "pd",
+            "week" => "pw",
+            "month" => "pm",
+            _ => "py",
+        });
+        let count = max.to_string();
+        let mut params: Vec<(&str, &str)> = vec![("q", query), ("count", &count)];
+        if let Some(bf) = brave_fresh {
+            params.push(("freshness", bf));
+        }
         // Gateway mode: `key` is the gateway bearer; the gateway injects
         // the real `X-Subscription-Token`. Direct mode: `key` IS the
         // Brave token, sent in that header.
         let resp = if let Some(gw) = &self.gateway {
-            self.client
-                .get(format!("{}/brave/res/v1/web/search", gw.base))
-                .query(&[("q", query), ("count", &max.to_string())])
-                .header("authorization", format!("Bearer {key}"))
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| Error::Tool(format!("brave: {e}")))?
+            crate::multi_tenant::attach_member(
+                self.client
+                    .get(format!("{}/brave/res/v1/web/search", gw.base)),
+            )
+            .query(&params)
+            .header("authorization", format!("Bearer {key}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("brave: {e}")))?
         } else {
             self.client
                 .get("https://api.search.brave.com/res/v1/web/search")
-                .query(&[("q", query), ("count", &max.to_string())])
+                .query(&params)
                 .header("X-Subscription-Token", key)
                 .header("Accept", "application/json")
                 .send()
@@ -290,13 +377,14 @@ impl WebSearchTool {
         let num = max.to_string();
         let base_params = [("engine", "google"), ("q", query), ("num", num.as_str())];
         let resp = if let Some(gw) = &self.gateway {
-            self.client
-                .get(format!("{}/serpapi/search", gw.base))
-                .query(&base_params)
-                .header("authorization", format!("Bearer {key}"))
-                .send()
-                .await
-                .map_err(|e| Error::Tool(format!("serpapi: {e}")))?
+            crate::multi_tenant::attach_member(
+                self.client.get(format!("{}/serpapi/search", gw.base)),
+            )
+            .query(&base_params)
+            .header("authorization", format!("Bearer {key}"))
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("serpapi: {e}")))?
         } else {
             self.client
                 .get("https://serpapi.com/search")
@@ -343,6 +431,188 @@ impl WebSearchTool {
                 let title = r.get("title").and_then(Value::as_str).unwrap_or("");
                 let url = r.get("link").and_then(Value::as_str).unwrap_or("");
                 let snippet = r.get("snippet").and_then(Value::as_str).unwrap_or("");
+                parts.push(format!("{}. {} ({})\n   {}", i + 1, title, url, snippet));
+            }
+        }
+
+        if parts.is_empty() {
+            Ok("No results found.".into())
+        } else {
+            Ok(parts.join("\n\n"))
+        }
+    }
+
+    async fn search_youcom(
+        &self,
+        query: &str,
+        max: usize,
+        key: &str,
+        freshness: Option<&str>,
+    ) -> Result<String> {
+        // You.com Search API: POST /v1/search, X-API-Key header. Endpoint
+        // per the official You.com SDK (ydc-index.io). `freshness` accepts
+        // the same day/week/month/year vocabulary as the other backends.
+        let mut body = json!({
+            "query": query,
+            "count": max,
+        });
+        if let Some(f) = freshness {
+            body["freshness"] = json!(f);
+        }
+        let resp = self
+            .client
+            .post("https://ydc-index.io/v1/search")
+            .header("X-API-Key", key)
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("youcom: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Error::Tool(format!("youcom HTTP {status}: {text}")));
+        }
+
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::Tool(format!("youcom json: {e}")))?;
+
+        let web = v.pointer("/results/web").and_then(Value::as_array);
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(results) = web {
+            for (i, r) in results.iter().take(max).enumerate() {
+                let title = r.get("title").and_then(Value::as_str).unwrap_or("");
+                let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+                let description = r.get("description").and_then(Value::as_str);
+                // `snippets` is an array on You.com results — the first
+                // snippet stands in when the description is empty.
+                let snippet = r
+                    .get("snippets")
+                    .and_then(Value::as_array)
+                    .and_then(|s| s.first())
+                    .and_then(Value::as_str);
+                let desc = description.or(snippet).unwrap_or("");
+                parts.push(format!("{}. {} ({})\n   {}", i + 1, title, url, desc));
+            }
+        }
+
+        if parts.is_empty() {
+            Ok("No results found.".into())
+        } else {
+            Ok(parts.join("\n\n"))
+        }
+    }
+
+    fn keenable_request(&self, query: &str, max: usize, key: &str) -> reqwest::RequestBuilder {
+        // Keenable: POST /v1/search with `X-API-Key`, or the key-free
+        // `/v1/search/public` endpoint identified by `X-Keenable-Title`.
+        let req = if key.is_empty() {
+            self.client
+                .post("https://api.keenable.ai/v1/search/public")
+                .header("X-Keenable-Title", "thClaws")
+        } else {
+            self.client
+                .post("https://api.keenable.ai/v1/search")
+                .header("X-API-Key", key)
+        };
+        req.json(&json!({ "query": query, "max_results": max.clamp(1, 50) }))
+    }
+
+    async fn search_keenable(&self, query: &str, max: usize, key: &str) -> Result<String> {
+        let resp = self
+            .keenable_request(query, max, key)
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("keenable: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Error::Tool(format!("keenable HTTP {status}: {text}")));
+        }
+
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::Tool(format!("keenable json: {e}")))?;
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(results) = v.get("results").and_then(Value::as_array) {
+            for (i, r) in results.iter().take(max).enumerate() {
+                let title = r.get("title").and_then(Value::as_str).unwrap_or("");
+                let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+                let snippet = r
+                    .get("snippet")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| r.get("description").and_then(Value::as_str))
+                    .unwrap_or("");
+                parts.push(format!("{}. {} ({})\n   {}", i + 1, title, url, snippet));
+            }
+        }
+
+        if parts.is_empty() {
+            Ok("No results found.".into())
+        } else {
+            Ok(parts.join("\n\n"))
+        }
+    }
+
+    async fn search_serply(
+        &self,
+        query: &str,
+        max: usize,
+        key: &str,
+        freshness: Option<&str>,
+    ) -> Result<String> {
+        // Serply = real Google results as JSON: GET /v1/search, key in the
+        // `x-api-key` header. `freshness` maps onto Google's `tbs=qdr:*`
+        // recency filter. The API caps `num` at 10, so ask for at most that
+        // and let `take(max)` trim the rest.
+        let num = max.min(10).to_string();
+        let mut params = vec![("q", query), ("num", num.as_str())];
+        let tbs = freshness.and_then(|f| match f {
+            "day" => Some("qdr:d"),
+            "week" => Some("qdr:w"),
+            "month" => Some("qdr:m"),
+            "year" => Some("qdr:y"),
+            _ => None,
+        });
+        if let Some(tbs) = tbs {
+            params.push(("tbs", tbs));
+        }
+        let resp = self
+            .client
+            .get("https://api.serply.io/v1/search")
+            .query(&params)
+            .header("x-api-key", key)
+            .header("accept", "application/json")
+            .header("user-agent", concat!("thclaws/", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .map_err(|e| Error::Tool(format!("serply: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Error::Tool(format!("serply HTTP {status}: {text}")));
+        }
+
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| Error::Tool(format!("serply json: {e}")))?;
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(results) = v.get("results").and_then(Value::as_array) {
+            for (i, r) in results.iter().take(max).enumerate() {
+                let title = r.get("title").and_then(Value::as_str).unwrap_or("");
+                let url = r.get("link").and_then(Value::as_str).unwrap_or("");
+                let snippet = r.get("description").and_then(Value::as_str).unwrap_or("");
                 parts.push(format!("{}. {} ({})\n   {}", i + 1, title, url, snippet));
             }
         }
@@ -415,12 +685,14 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &'static str {
-        "Search the web for information. Auto-selects the best available \
+        const BASE: &str = "Search the web for information. Auto-selects the best available \
          backend: Tavily (TAVILY_API_KEY), Brave (BRAVE_SEARCH_API_KEY), \
-         SerpAPI/Google (SERPAPI_API_KEY), or DuckDuckGo (no key needed). Returns titles, URLs, and snippets. \
+         SerpAPI/Google (SERPAPI_API_KEY), You.com (YDC_API_KEY), Serply/Google (SERPLY_API_KEY), Keenable (KEENABLE_API_KEY), or DuckDuckGo (no key needed). Returns titles, URLs, and snippets. \
          The result begins with a `Source: <engine>` line — when summarizing \
          results to the user, mention which engine answered (e.g. \"via Tavily\" \
-         or \"ผ่าน Tavily\"); cite the source so they understand the result quality."
+         or \"ผ่าน Tavily\"); cite the source so they understand the result quality.";
+        static ON_BOX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        crate::aiserver::web_tool_description(BASE, &ON_BOX)
     }
 
     fn input_schema(&self) -> Value {
@@ -428,7 +700,8 @@ impl Tool for WebSearchTool {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
-                "max_results": {"type": "integer", "description": "Max results (default 5)"}
+                "max_results": {"type": "integer", "description": "Max results (default 5)"},
+                "freshness": {"type": "string", "description": "Only recent results: day | week | month | year (Tavily/Brave/You.com/Serply; ignored elsewhere)"}
             },
             "required": ["query"]
         })
@@ -444,6 +717,11 @@ impl Tool for WebSearchTool {
             .get("max_results")
             .and_then(Value::as_u64)
             .unwrap_or(5) as usize;
+        let freshness = input
+            .get("freshness")
+            .and_then(Value::as_str)
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| matches!(f.as_str(), "day" | "week" | "month" | "year"));
 
         let candidates = self.resolve_candidates();
         debug_assert!(
@@ -451,9 +729,11 @@ impl Tool for WebSearchTool {
             "resolve_candidates() should always return at least one backend"
         );
         if candidates.is_empty() {
-            return Err(Error::Tool(
-                "no search backends available — check engine config".into(),
-            ));
+            return Err(Error::Tool(if self.locked {
+                "web search on this deployment goes through its gateway — sign in first".into()
+            } else {
+                "no search backends available — check engine config".into()
+            }));
         }
 
         // Try each candidate in priority order. First Ok wins; errors
@@ -463,9 +743,24 @@ impl Tool for WebSearchTool {
         let mut errors: Vec<String> = Vec::new();
         for backend in &candidates {
             let result = match backend {
-                Backend::Tavily(key) => self.search_tavily(query, max, key).await,
-                Backend::Brave(key) => self.search_brave(query, max, key).await,
+                Backend::Tavily(key) => {
+                    self.search_tavily(query, max, key, freshness.as_deref())
+                        .await
+                }
+                Backend::Brave(key) => {
+                    self.search_brave(query, max, key, freshness.as_deref())
+                        .await
+                }
                 Backend::SerpApi(key) => self.search_serpapi(query, max, key).await,
+                Backend::YouCom(key) => {
+                    self.search_youcom(query, max, key, freshness.as_deref())
+                        .await
+                }
+                Backend::Serply(key) => {
+                    self.search_serply(query, max, key, freshness.as_deref())
+                        .await
+                }
+                Backend::Keenable(key) => self.search_keenable(query, max, key).await,
                 Backend::Ddg => self.search_ddg(query, max).await,
             };
             match result {
@@ -487,14 +782,21 @@ impl Tool for WebSearchTool {
                     };
                     return Ok(format!("{header}\n\n{body}"));
                 }
+                // Locked: name the backend only — the raw upstream error
+                // (a gateway 403 body) means nothing to the model or user.
+                Err(_) if self.locked => errors.push(format!("{} unavailable", backend.name())),
                 Err(e) => errors.push(format!("{}: {e}", backend.name())),
             }
         }
 
-        Err(Error::Tool(format!(
-            "all WebSearch backends failed: {}",
-            errors.join("; ")
-        )))
+        Err(Error::Tool(if self.locked {
+            format!(
+                "web search is unavailable on this deployment right now ({})",
+                errors.join(", ")
+            )
+        } else {
+            format!("all WebSearch backends failed: {}", errors.join("; "))
+        }))
     }
 }
 
@@ -519,6 +821,9 @@ mod tests {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev_tavily: Option<String>,
         prev_brave: Option<String>,
+        prev_youcom: Option<String>,
+        prev_serply: Option<String>,
+        prev_keenable: Option<String>,
     }
 
     impl Drop for EnvGuard {
@@ -531,15 +836,42 @@ mod tests {
                 Some(v) => std::env::set_var("BRAVE_SEARCH_API_KEY", v),
                 None => std::env::remove_var("BRAVE_SEARCH_API_KEY"),
             }
+            match &self.prev_youcom {
+                Some(v) => std::env::set_var("YDC_API_KEY", v),
+                None => std::env::remove_var("YDC_API_KEY"),
+            }
+            match &self.prev_serply {
+                Some(v) => std::env::set_var("SERPLY_API_KEY", v),
+                None => std::env::remove_var("SERPLY_API_KEY"),
+            }
+            match &self.prev_keenable {
+                Some(v) => std::env::set_var("KEENABLE_API_KEY", v),
+                None => std::env::remove_var("KEENABLE_API_KEY"),
+            }
         }
     }
 
     fn scoped_env() -> EnvGuard {
         let lock = env_lock();
+        // YDC_API_KEY is removed up-front (not just restored) so the
+        // exact-chain assertions below hold even on a dev machine that
+        // happens to export a You.com key; youcom-specific tests set it
+        // explicitly after acquiring the guard.
+        let prev_youcom = std::env::var("YDC_API_KEY").ok();
+        std::env::remove_var("YDC_API_KEY");
+        // Same treatment for SERPLY_API_KEY.
+        let prev_serply = std::env::var("SERPLY_API_KEY").ok();
+        std::env::remove_var("SERPLY_API_KEY");
+        // And KEENABLE_API_KEY.
+        let prev_keenable = std::env::var("KEENABLE_API_KEY").ok();
+        std::env::remove_var("KEENABLE_API_KEY");
         EnvGuard {
             _lock: lock,
             prev_tavily: std::env::var("TAVILY_API_KEY").ok(),
             prev_brave: std::env::var("BRAVE_SEARCH_API_KEY").ok(),
+            prev_youcom,
+            prev_serply,
+            prev_keenable,
         }
     }
 
@@ -571,9 +903,57 @@ mod tests {
                 base: "http://gateway:8080".to_string(),
                 token: "gw_v1_test".to_string(),
             }),
+            locked: false,
         };
         let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
         assert_eq!(chain, vec!["tavily", "brave", "serpapi", "duckduckgo"]);
+    }
+
+    #[test]
+    fn locked_install_never_leaves_the_gateway() {
+        // A gateway-locked install searches only through its gateway: no
+        // DuckDuckGo floor, no BYOK You.com/Serply, and a DDG pin gets nothing.
+        let _e = scoped_env();
+        std::env::set_var("YDC_API_KEY", "y");
+        std::env::set_var("SERPLY_API_KEY", "s");
+        let gw = || {
+            Some(crate::tools::GatewayRoute {
+                base: "http://gateway:8080".to_string(),
+                token: "gw_v1_test".to_string(),
+            })
+        };
+        let tool = |engine: &str| WebSearchTool {
+            client: reqwest::Client::new(),
+            engine: engine.to_string(),
+            gateway: gw(),
+            locked: true,
+        };
+        let chain = |t: WebSearchTool| -> Vec<&'static str> {
+            t.resolve_candidates().iter().map(|b| b.name()).collect()
+        };
+        assert_eq!(chain(tool("auto")), vec!["tavily", "brave", "serpapi"]);
+        assert!(chain(tool("duckduckgo")).is_empty());
+        assert!(chain(tool("youcom")).is_empty());
+        std::env::remove_var("YDC_API_KEY");
+        std::env::remove_var("SERPLY_API_KEY");
+    }
+
+    #[test]
+    fn a_signed_out_locked_install_never_uses_local_search_keys() {
+        let _e = scoped_env();
+        std::env::set_var("TAVILY_API_KEY", "t");
+        std::env::set_var("BRAVE_SEARCH_API_KEY", "b");
+        std::env::set_var("SERPAPI_API_KEY", "s");
+        let tool = WebSearchTool {
+            client: reqwest::Client::new(),
+            engine: "auto".to_string(),
+            gateway: None,
+            locked: true,
+        };
+        assert!(tool.resolve_candidates().is_empty());
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("BRAVE_SEARCH_API_KEY");
+        std::env::remove_var("SERPAPI_API_KEY");
     }
 
     #[test]
@@ -646,6 +1026,143 @@ mod tests {
     }
 
     #[test]
+    fn auto_with_only_youcom_key_places_it_before_ddg() {
+        let _e = scoped_env();
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("BRAVE_SEARCH_API_KEY");
+        std::env::set_var("YDC_API_KEY", "y");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["youcom", "duckduckgo"]);
+    }
+
+    #[test]
+    fn pinned_youcom_with_key_falls_back_to_ddg() {
+        // Same contract as the other keyed pins: "I want You.com first" —
+        // DDG remains the universal floor if You.com errors at runtime.
+        let _e = scoped_env();
+        std::env::set_var("TAVILY_API_KEY", "t");
+        std::env::set_var("YDC_API_KEY", "y");
+        let tool = WebSearchTool::new("youcom");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        // Tavily NOT in chain (user pinned youcom). DDG follows.
+        assert_eq!(chain, vec!["youcom", "duckduckgo"]);
+    }
+
+    #[test]
+    fn pinned_youcom_without_key_uses_only_ddg() {
+        let _e = scoped_env();
+        std::env::remove_var("YDC_API_KEY");
+        let tool = WebSearchTool::new("youcom");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["duckduckgo"]);
+    }
+
+    #[test]
+    fn empty_youcom_key_treated_as_absent() {
+        // Mirrors the Tavily case: an empty YDC_API_KEY must not produce
+        // an authenticated call with an empty key.
+        let _e = scoped_env();
+        std::env::set_var("YDC_API_KEY", "");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["duckduckgo"]);
+    }
+
+    #[test]
+    fn auto_with_only_serply_key_places_it_before_ddg() {
+        let _e = scoped_env();
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("BRAVE_SEARCH_API_KEY");
+        std::env::set_var("SERPLY_API_KEY", "s");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["serply", "duckduckgo"]);
+    }
+
+    #[test]
+    fn auto_orders_serply_after_youcom() {
+        // Chain placement contract: Serply is the last keyed backend,
+        // directly above the DDG floor.
+        let _e = scoped_env();
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("BRAVE_SEARCH_API_KEY");
+        std::env::set_var("YDC_API_KEY", "y");
+        std::env::set_var("SERPLY_API_KEY", "s");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["youcom", "serply", "duckduckgo"]);
+    }
+
+    #[test]
+    fn pinned_serply_with_key_falls_back_to_ddg() {
+        let _e = scoped_env();
+        std::env::set_var("TAVILY_API_KEY", "t");
+        std::env::set_var("SERPLY_API_KEY", "s");
+        let tool = WebSearchTool::new("serply");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        // Tavily NOT in chain (user pinned serply). DDG follows.
+        assert_eq!(chain, vec!["serply", "duckduckgo"]);
+    }
+
+    #[test]
+    fn pinned_serply_without_key_uses_only_ddg() {
+        let _e = scoped_env();
+        std::env::remove_var("SERPLY_API_KEY");
+        let tool = WebSearchTool::new("serply");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["duckduckgo"]);
+    }
+
+    #[test]
+    fn auto_with_keenable_key_chains_keenable_before_ddg() {
+        let _e = scoped_env();
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("BRAVE_SEARCH_API_KEY");
+        std::env::set_var("KEENABLE_API_KEY", "k");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert!(chain.ends_with(&["keenable", "duckduckgo"]), "{chain:?}");
+    }
+
+    #[test]
+    fn auto_without_keenable_key_skips_keenable() {
+        let _e = scoped_env();
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert!(!chain.contains(&"keenable"), "{chain:?}");
+    }
+
+    #[test]
+    fn pinned_keenable_without_key_uses_key_free_endpoint() {
+        let _e = scoped_env();
+        std::env::set_var("TAVILY_API_KEY", "t");
+        let tool = WebSearchTool::new("keenable");
+        let chain = tool.resolve_candidates();
+        let names: Vec<&'static str> = chain.iter().map(|b| b.name()).collect();
+        assert_eq!(names, vec!["keenable", "duckduckgo"]);
+        assert!(matches!(&chain[0], Backend::Keenable(k) if k.is_empty()));
+        let req = tool.keenable_request("q", 5, "").build().unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://api.keenable.ai/v1/search/public"
+        );
+        assert_eq!(req.headers().get("X-Keenable-Title").unwrap(), "thClaws");
+        let req = tool.keenable_request("q", 5, "k").build().unwrap();
+        assert_eq!(req.url().as_str(), "https://api.keenable.ai/v1/search");
+        assert_eq!(req.headers().get("X-API-Key").unwrap(), "k");
+    }
+
+    #[test]
+    fn empty_serply_key_treated_as_absent() {
+        let _e = scoped_env();
+        std::env::set_var("SERPLY_API_KEY", "");
+        let tool = WebSearchTool::new("auto");
+        let chain: Vec<&'static str> = tool.resolve_candidates().iter().map(|b| b.name()).collect();
+        assert_eq!(chain, vec!["duckduckgo"]);
+    }
+
+    #[test]
     fn pinned_ddg_uses_only_ddg_no_fallback() {
         // The user explicitly chose the bottom of the chain. There's
         // nothing to fall back to; respect their pin.
@@ -692,12 +1209,21 @@ mod tests {
     fn backend_display_names_are_human_readable() {
         assert_eq!(Backend::Tavily(String::new()).display_name(), "Tavily");
         assert_eq!(Backend::Brave(String::new()).display_name(), "Brave Search");
+        assert_eq!(Backend::YouCom(String::new()).display_name(), "You.com");
+        assert_eq!(
+            Backend::Serply(String::new()).display_name(),
+            "Serply (Google)"
+        );
+        assert_eq!(Backend::Keenable(String::new()).display_name(), "Keenable");
         assert_eq!(Backend::Ddg.display_name(), "DuckDuckGo");
         // The short `name()` form is what we emit in error chains
         // (e.g. `tavily: HTTP 429`); keep it lowercase + dash-free
         // so it matches existing user-visible error strings.
         assert_eq!(Backend::Tavily(String::new()).name(), "tavily");
         assert_eq!(Backend::Brave(String::new()).name(), "brave");
+        assert_eq!(Backend::YouCom(String::new()).name(), "youcom");
+        assert_eq!(Backend::Serply(String::new()).name(), "serply");
+        assert_eq!(Backend::Keenable(String::new()).name(), "keenable");
         assert_eq!(Backend::Ddg.name(), "duckduckgo");
     }
 }

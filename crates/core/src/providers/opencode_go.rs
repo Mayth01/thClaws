@@ -88,16 +88,20 @@ pub struct OpencodeGoProvider {
     base_url: String,
     list_models_url: Option<String>,
     wire_cache: OnceLock<HashMap<String, WireFormat>>,
+    /// opencode.ai rejects inference POSTs without a stable per-conversation
+    /// `x-opencode-session` (400 MissingSessionID, #228); one id per provider.
+    session: String,
 }
 
 impl OpencodeGoProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key: api_key.into(),
             base_url: DEFAULT_API_URL.to_string(),
             list_models_url: None,
             wire_cache: OnceLock::new(),
+            session: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -515,6 +519,7 @@ impl OpencodeGoProvider {
 
         if let Some(budget) = req.thinking_budget {
             if budget > 0 {
+                let budget = super::anthropic::budget_below_max_tokens(budget, req.max_tokens);
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
             }
         }
@@ -545,7 +550,8 @@ impl OpencodeGoProvider {
         let req = self
             .client
             .post(url)
-            .header("content-type", "application/json");
+            .header("content-type", "application/json")
+            .header("x-opencode-session", &self.session);
         let req = match wire_format {
             WireFormat::Anthropic => req
                 .header("x-api-key", &self.api_key)

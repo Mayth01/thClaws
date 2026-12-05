@@ -1,8 +1,66 @@
 import { useState, useEffect, useRef } from "react";
 import { Plus } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
+import { useBranding } from "../hooks/useBranding";
 import { ModelPickerDropdown } from "./ModelPickerDropdown";
 import { KmsCreateModal, type KmsCreateMode } from "./KmsCreateModal";
+import { CtxMenuItem } from "./CtxMenuItem";
+
+type QuotaPeriod = { used_credits: number; limit_credits: number | null };
+type PlanWindow = { used_pct: number | null; resets_at: string | null };
+/** EE quota mode carries `month`/`day` credits; thclaws.cloud plan mode
+ *  carries `windows` (% of a 5-hour and a 7-day window). */
+type OrgQuota = {
+  month?: QuotaPeriod | null;
+  day?: QuotaPeriod | null;
+  plan?: { label: string } | null;
+  unlimited?: boolean;
+  warn_pct?: number;
+  windows?: { "5h": PlanWindow; "7d": PlanWindow };
+};
+
+const fmtCredits = (n: number) => Math.round(n).toLocaleString("en-US");
+
+/// Plan usage as two thin bars that move after every turn — the user sees
+/// a big model eat the window and picks a lighter one on their own.
+function PlanBars({ q }: { q: OrgQuota }) {
+  if (!q.windows || q.unlimited) return null;
+  if (!q.plan) {
+    return (
+      <div className="ml-3 mt-1" style={{ fontSize: "10px", color: "var(--warning, #d19a66)" }}>
+        No thClaws plan — choose one on thclaws.cloud
+      </div>
+    );
+  }
+  const warn = q.warn_pct ?? 80;
+  return (
+    <div className="ml-3 mt-1" style={{ fontSize: "10px", color: "var(--text-secondary)" }}>
+      {(["5h", "7d"] as const).map((k) => {
+        const w = q.windows![k];
+        const pct = Math.min(100, w.used_pct ?? 0);
+        const color = pct >= 100 ? "var(--danger, #e06c75)" : pct >= warn ? "var(--warning, #d19a66)" : "var(--accent)";
+        const reset = w.resets_at ? `resets ${new Date(w.resets_at).toLocaleString()}` : "starts on next use";
+        return (
+          <div key={k} title={`${k === "5h" ? "5-hour" : "7-day"} limit · ${pct}% used · ${reset}`} style={{ marginTop: 3 }}>
+            <div className="flex justify-between">
+              <span>{k === "5h" ? "5 hr" : "7 days"}</span>
+              <span style={{ color }}>{pct}%</span>
+            </div>
+            <div style={{ height: 3, borderRadius: 2, background: "var(--bg-tertiary)", overflow: "hidden" }}>
+              <div style={{ width: `${pct}%`, height: "100%", background: color }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function quotaLine(p: QuotaPeriod | null | undefined, label: string): string {
+  if (!p) return `no limit ${label}`;
+  const limit = p.limit_credits == null ? "no limit" : fmtCredits(p.limit_credits);
+  return `${fmtCredits(p.used_credits)} / ${limit} ${label}`;
+}
 
 type SessionInfo = { id: string; model: string; messages: number; title?: string | null };
 type KmsInfo = { name: string; scope: "user" | "project"; active: boolean };
@@ -128,9 +186,44 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   const [activeProvider, setActiveProvider] = useState("");
   const [activeModel, setActiveModel] = useState("");
   const [providerReady, setProviderReady] = useState(true);
+  const branding = useBranding();
+  const [orgSignIn, setOrgSignIn] = useState<{ busy: boolean; error?: string }>({ busy: false });
+  const [orgAccount, setOrgAccount] = useState<string | null>(null);
+  const [orgNote, setOrgNote] = useState<string | null>(null);
+  // Credits left on a quota-billed install; null hides the line (not
+  // signed in, or the install doesn't bill by quota).
+  const [orgQuota, setOrgQuota] = useState<OrgQuota | null>(null);
+  const orgCloudUrlRef = useRef(branding.org_cloud_url);
+  useEffect(() => {
+    orgCloudUrlRef.current = branding.org_cloud_url;
+  }, [branding.org_cloud_url]);
+  // Who this org-gateway desktop is signed in as — asked whenever the
+  // provider turns ready (after startup or a sign-in). The account line only
+  // renders while providerReady, and sign-out clears it, so nothing resets
+  // it here.
+  useEffect(() => {
+    if (branding.org_cloud_url && providerReady) {
+      send({ type: "cloud_whoami" });
+      send({ type: "cloud_quota" });
+    }
+  }, [branding.org_cloud_url, providerReady]);
+  // A thclaws.cloud plan's windows move with every model call, from any
+  // device: ask on start and every minute (the engine answers null when not
+  // signed in, without a network call), and after each turn (below).
+  useEffect(() => {
+    send({ type: "cloud_quota" });
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible") send({ type: "cloud_quota" });
+    }, 60_000);
+    return () => clearInterval(t);
+  }, []);
   // Inline model picker dropdown anchored to the Provider section.
   // null means closed; opens on click of the active model row. #49.
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  // Thinking level 0-5, null = auto (provider default). Mirrors
+  // `/thinking`; the engine broadcasts `thinking_update` after either
+  // path persists, so this never drifts from the shell.
+  const [thinkingLevel, setThinkingLevel] = useState<number | null>(null);
   const [mcpServers, setMcpServers] = useState<
     { name: string; tools: number }[]
   >([]);
@@ -141,6 +234,10 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   // OKF import/export context menu on the "Knowledge" section header,
   // anchored to cursor coords; null when closed.
   const [kmsMenu, setKmsMenu] = useState<{ x: number; y: number } | null>(null);
+  // Per-row menu on a KMS entry: rename / export / delete.
+  const [kmsRowMenu, setKmsRowMenu] = useState<{ kms: KmsInfo; x: number; y: number } | null>(null);
+  const [kmsRenameTarget, setKmsRenameTarget] = useState<KmsInfo | null>(null);
+  const kmsRenameInputRef = useRef<HTMLInputElement | null>(null);
   // OKF import modal (collects new KMS name + scope; the backend opens
   // the native folder picker on submit). null = closed.
   const [okfImport, setOkfImport] = useState<{ scope: "user" | "project" } | null>(null);
@@ -194,9 +291,35 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
         if (typeof msg.current_id === "string") {
           setCurrentSessionId(msg.current_id as string);
         }
+      } else if (msg.type === "cloud_quota_result") {
+        setOrgQuota((msg.quota as OrgQuota | null) ?? null);
+      } else if (msg.type === "chat_done") {
+        send({ type: "cloud_quota" });
+      } else if (msg.type === "cloud_whoami_result") {
+        setOrgAccount(typeof msg.email === "string" ? (msg.email as string) : null);
+      } else if (msg.type === "cloud_sign_out_result") {
+        const r = msg as { ok?: boolean; warning?: string | null; error?: string | null };
+        setOrgSignIn({ busy: false });
+        setOrgAccount(null);
+        setOrgQuota(null);
+        setOrgNote(r.ok ? (r.warning ?? null) : (r.error ?? "sign-out failed"));
+        send({ type: "config_poll" });
+      } else if (msg.type === "cloud_browser_login_result") {
+        const r = msg as { ok?: boolean; error?: string | null };
+        setOrgSignIn(r.ok ? { busy: false } : { busy: false, error: r.error ?? "sign-in failed" });
+        if (r.ok) {
+          // A new sign-in supersedes whatever the last sign-out warned about.
+          setOrgNote(null);
+          send({ type: "config_poll" });
+          send({ type: "cloud_quota" });
+        }
       } else if (msg.type === "initial_state" || msg.type === "provider_update") {
         if (msg.provider) setActiveProvider(msg.provider as string);
         if (msg.model) setActiveModel(msg.model as string);
+        if (msg.thinking && typeof msg.thinking === "object") {
+          const lv = (msg.thinking as { level?: number | null }).level;
+          setThinkingLevel(typeof lv === "number" ? lv : null);
+        }
         if (typeof msg.provider_ready === "boolean") {
           setProviderReady(msg.provider_ready);
         }
@@ -209,6 +332,9 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
         if (msg.kmss) {
           setKmss(msg.kmss as KmsInfo[]);
         }
+      } else if (msg.type === "thinking_update") {
+        const lv = (msg.thinking as { level?: number | null } | undefined)?.level;
+        setThinkingLevel(typeof lv === "number" ? lv : null);
       } else if (msg.type === "mcp_update") {
         setMcpServers(msg.servers as { name: string; tools: number }[]);
       } else if (msg.type === "kms_update") {
@@ -263,9 +389,15 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   // before acting so they don't self-dismiss prematurely.
   useEffect(() => {
     if (!sessionMenu) return;
-    const onClick = () => setSessionMenu(null);
+    const onClick = () => {
+      setSessionMenu(null);
+      setKmsRowMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSessionMenu(null);
+      if (e.key === "Escape") {
+        setSessionMenu(null);
+        setKmsRowMenu(null);
+      }
     };
     window.addEventListener("click", onClick);
     window.addEventListener("keydown", onKey);
@@ -308,6 +440,10 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   // Focus + select-all when the rename dialog opens so the user can
   // either replace the whole title or click to keep part of it.
   useEffect(() => {
+    if (kmsRenameTarget && kmsRenameInputRef.current) {
+      kmsRenameInputRef.current.focus();
+      kmsRenameInputRef.current.select();
+    }
     if (renameTarget && renameInputRef.current) {
       renameInputRef.current.focus();
       renameInputRef.current.select();
@@ -394,7 +530,79 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
               {activeModel}
             </div>
           </button>
-          {!providerReady && (
+          {!providerReady && branding.org_cloud_url && (
+            <div className="ml-3 mt-1" style={{ fontSize: "10px" }}>
+              <button
+                type="button"
+                disabled={orgSignIn.busy}
+                onClick={() => {
+                  setOrgSignIn({ busy: true });
+                  setOrgNote(null);
+                  send({ type: "cloud_browser_login" });
+                }}
+                style={{
+                  color: "var(--accent)",
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  cursor: orgSignIn.busy ? "default" : "pointer",
+                  textDecoration: "underline",
+                  fontSize: "10px",
+                }}
+              >
+                {orgSignIn.busy ? "Waiting for your browser…" : `Sign in to ${branding.name}`}
+              </button>
+              {orgSignIn.error && (
+                <div style={{ color: "var(--danger, #e06c75)" }}>{orgSignIn.error}</div>
+              )}
+            </div>
+          )}
+          {providerReady && branding.org_cloud_url && (
+            <div
+              className="ml-3 mt-1"
+              style={{ fontSize: "10px", color: "var(--text-secondary)" }}
+            >
+              {orgAccount ?? "signed in"} ·{" "}
+              <button
+                type="button"
+                disabled={orgSignIn.busy}
+                onClick={() => {
+                  setOrgSignIn({ busy: true });
+                  setOrgNote(null);
+                  send({ type: "cloud_sign_out" });
+                }}
+                style={{
+                  color: "var(--accent)",
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  cursor: "pointer",
+                  textDecoration: "underline",
+                  fontSize: "10px",
+                }}
+              >
+                Sign out
+              </button>
+            </div>
+          )}
+          {orgQuota?.windows && <PlanBars q={orgQuota} />}
+          {providerReady && branding.org_cloud_url && orgQuota?.month && (
+            <div
+              className="ml-3 mt-1"
+              style={{ fontSize: "10px", color: "var(--text-secondary)" }}
+            >
+              Credits: {quotaLine(orgQuota.month, "this month")} · {quotaLine(orgQuota.day, "today")}
+            </div>
+          )}
+          {orgNote && branding.org_cloud_url && (
+            <div
+              className="ml-3 mt-1"
+              style={{ fontSize: "10px", color: "var(--warning, #d19a66)" }}
+            >
+              {orgNote}
+            </div>
+          )}
+          {!providerReady && !branding.org_cloud_url && (
             <div
               className="ml-3 mt-1"
               style={{ color: "var(--danger, #e06c75)", fontSize: "10px" }}
@@ -408,6 +616,13 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
               onClose={() => setModelPickerOpen(false)}
             />
           )}
+          <ThinkingSelector
+            level={thinkingLevel}
+            onChange={(lv) => {
+              setThinkingLevel(lv);
+              send({ type: "thinking_set", level: lv === null ? "auto" : lv });
+            }}
+          />
         </div>
       </Section>
 
@@ -666,7 +881,11 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
             <div
               key={`${k.scope}:${k.name}`}
               className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-white/5"
-              title={`${k.scope} scope — checkbox toggles attach; click name to browse`}
+              title={`${k.scope} scope — checkbox toggles attach; click name to browse; right-click to rename / delete`}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setKmsRowMenu({ kms: k, x: e.clientX, y: e.clientY });
+              }}
             >
               <input
                 type="checkbox"
@@ -774,6 +993,149 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
           >
             Delete
           </CtxMenuItem>
+        </div>
+      )}
+      {kmsRowMenu && (
+        <div
+          className="fixed z-50 rounded border shadow-lg py-1 text-xs"
+          style={{
+            left: kmsRowMenu.x,
+            top: kmsRowMenu.y,
+            background: "var(--bg-primary)",
+            borderColor: "var(--border)",
+            color: "var(--text-primary)",
+            minWidth: 160,
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div
+            className="px-3 py-0.5 truncate"
+            style={{ color: "var(--text-secondary)", fontSize: "9px" }}
+          >
+            {kmsRowMenu.kms.name}
+            {kmsRowMenu.kms.scope === "project" ? " (proj)" : ""}
+          </div>
+          <CtxMenuItem
+            onClick={() => {
+              const k = kmsRowMenu.kms;
+              setKmsRowMenu(null);
+              setKmsRenameTarget(k);
+            }}
+          >
+            Rename…
+          </CtxMenuItem>
+          <CtxMenuItem
+            onClick={() => {
+              const k = kmsRowMenu.kms;
+              setKmsRowMenu(null);
+              send({ type: "kms_export_okf", name: k.name });
+            }}
+          >
+            Export OKF bundle…
+          </CtxMenuItem>
+          <CtxMenuItem
+            danger
+            onClick={async () => {
+              const k = kmsRowMenu.kms;
+              setKmsRowMenu(null);
+              // Same one-frame wait as the session menu: let React close
+              // the menu before the native dialog blocks the webview.
+              await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+              const ok = await platformConfirm({
+                title: "Delete KMS",
+                message: `Delete KMS "${k.name}"? Every page and source in it is removed from disk. This can't be undone.`,
+                yesLabel: "Delete",
+                noLabel: "Cancel",
+              });
+              if (ok) send({ type: "kms_drop", name: k.name });
+            }}
+          >
+            Delete…
+          </CtxMenuItem>
+        </div>
+      )}
+      {kmsRenameTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center"
+          style={{ background: "var(--modal-backdrop, rgba(0,0,0,0.55))" }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setKmsRenameTarget(null);
+          }}
+        >
+          <div
+            className="rounded-lg border shadow-xl w-80 max-w-[92vw]"
+            style={{
+              background: "var(--bg-primary)",
+              borderColor: "var(--border)",
+              color: "var(--text-primary)",
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-4 py-2 border-b text-sm font-semibold"
+              style={{ borderColor: "var(--border)" }}
+            >
+              Rename KMS
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const next = (kmsRenameInputRef.current?.value ?? "").trim();
+                if (next && next !== kmsRenameTarget.name) {
+                  send({ type: "kms_rename", name: kmsRenameTarget.name, new_name: next });
+                }
+                setKmsRenameTarget(null);
+              }}
+            >
+              <div className="px-4 py-3">
+                <input
+                  ref={kmsRenameInputRef}
+                  type="text"
+                  defaultValue={kmsRenameTarget.name}
+                  placeholder="new-name (no spaces or slashes)"
+                  className="w-full rounded border px-2 py-1 text-xs font-mono"
+                  style={{
+                    background: "var(--bg-secondary)",
+                    borderColor: "var(--border)",
+                    color: "var(--text-primary)",
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setKmsRenameTarget(null);
+                    }
+                  }}
+                />
+                <div className="mt-1" style={{ color: "var(--text-secondary)", fontSize: "10px" }}>
+                  Folder is renamed in place; the attachment follows. Wikilinks are unaffected.
+                </div>
+              </div>
+              <div
+                className="px-4 py-3 border-t flex items-center justify-end gap-2"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <button
+                  type="button"
+                  className="text-xs px-3 py-1.5 rounded hover:bg-white/5"
+                  style={{ color: "var(--text-secondary)" }}
+                  onClick={() => setKmsRenameTarget(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="text-xs px-3 py-1.5 rounded"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--accent-fg, #ffffff)",
+                  }}
+                >
+                  Rename
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
       {/* OKF import/export menu for the "Knowledge" header. Export lists
@@ -1066,40 +1428,58 @@ export function Sidebar({ onBrowseKms }: SidebarProps = {}) {
   );
 }
 
-// Context-menu item with a solid accent-colored hover/focus highlight.
-// `hover:bg-white/5` on the raw <button> is barely visible on light
-// themes and under the modal backdrop, so we drive the background
-// from state + pair it with a contrasting foreground colour.
-function CtxMenuItem({
-  onClick,
-  danger,
-  children,
+const THINKING_LEVELS: { level: number | null; label: string; hint: string }[] = [
+  { level: null, label: "auto", hint: "provider default" },
+  { level: 0, label: "0", hint: "off — fastest, no reasoning" },
+  { level: 1, label: "1", hint: "low" },
+  { level: 2, label: "2", hint: "medium" },
+  { level: 3, label: "3", hint: "high" },
+  { level: 4, label: "4", hint: "xhigh — where the model offers it, else high" },
+  { level: 5, label: "5", hint: "max — the deepest this model offers" },
+];
+
+/// Thinking level pills under the model chip. Same knob as `/thinking`,
+/// mapped per provider by the engine (Anthropic budget, OpenAI effort,
+/// DeepSeek/Qwen switch, Gemini budget/level, Ollama think).
+function ThinkingSelector({
+  level,
+  onChange,
 }: {
-  onClick: () => void;
-  danger?: boolean;
-  children: React.ReactNode;
+  level: number | null;
+  onChange: (lv: number | null) => void;
 }) {
-  const [hot, setHot] = useState(false);
-  const activeBg = danger
-    ? "var(--danger, #e06c75)"
-    : "var(--accent)";
-  const activeFg = "var(--accent-fg, #ffffff)";
-  const idleFg = danger ? "var(--danger, #e06c75)" : "var(--text-primary)";
   return (
-    <button
-      className="w-full text-left px-3 py-1 transition-colors"
-      style={{
-        background: hot ? activeBg : "transparent",
-        color: hot ? activeFg : idleFg,
-      }}
-      onMouseEnter={() => setHot(true)}
-      onMouseLeave={() => setHot(false)}
-      onFocus={() => setHot(true)}
-      onBlur={() => setHot(false)}
-      onClick={onClick}
+    <div
+      className="ml-3 mt-1 flex items-center gap-1"
+      style={{ fontSize: "10px", color: "var(--text-secondary)" }}
+      title="Thinking level — how much the model reasons before answering (also: /thinking 0-5)"
     >
-      {children}
-    </button>
+      <span style={{ opacity: 0.7 }}>think</span>
+      {THINKING_LEVELS.map((opt) => {
+        const active = opt.level === level;
+        return (
+          <button
+            key={opt.label}
+            type="button"
+            onClick={() => onChange(opt.level)}
+            title={opt.hint}
+            className="rounded px-1"
+            style={{
+              fontSize: "10px",
+              lineHeight: "14px",
+              cursor: "pointer",
+              border: "1px solid",
+              borderColor: active ? "var(--accent)" : "var(--border)",
+              background: active ? "var(--bg-tertiary)" : "transparent",
+              color: active ? "var(--text-primary)" : "var(--text-secondary)",
+              fontWeight: active ? 600 : 400,
+            }}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

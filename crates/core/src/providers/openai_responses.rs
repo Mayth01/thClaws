@@ -45,7 +45,7 @@ pub struct OpenAIResponsesProvider {
 impl OpenAIResponsesProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key: api_key.into(),
             base_url: DEFAULT_API_URL.to_string(),
             last_response_id: Arc::new(Mutex::new(None)),
@@ -158,6 +158,27 @@ impl OpenAIResponsesProvider {
             "input": input,
             "stream": true,
         });
+        // ThinkingLevel → Responses API `reasoning.effort` (o-series and
+        // gpt-5 only; other models reject the field).
+        if let Some(level) = super::ThinkingLevel::from_budget(req.thinking_budget) {
+            let m = model.to_ascii_lowercase();
+            if m.starts_with('o') || m.starts_with("gpt-5") {
+                use super::ThinkingLevel as L;
+                // A measured model gets a value it accepts (`gpt-5.1`+ take
+                // `none`, not `minimal`; `xhigh` where offered). An
+                // unmeasured one keeps the four values every o*/gpt-5 takes.
+                let effort = match super::openai::accepted_efforts(&m) {
+                    Some(accepted) => super::openai::nearest_effort(level, accepted),
+                    None => match level {
+                        L::Off if m.starts_with("gpt-5") => "minimal",
+                        L::Off | L::Low => "low",
+                        L::Medium => "medium",
+                        L::High | L::XHigh | L::Max => "high",
+                    },
+                };
+                body["reasoning"] = json!({"effort": effort});
+            }
+        }
 
         // ChatGPT-subscription Codex (chatgpt.com/backend-api/codex) requires
         // `store: false` explicitly — server returns 400 "Store must be set to
@@ -265,14 +286,14 @@ impl Provider for OpenAIResponsesProvider {
         let body = self.build_body(&req);
         let resp = self
             .apply_codex_headers(
-                self.client
-                    .post(&self.base_url)
+                crate::multi_tenant::attach_member(self.client.post(&self.base_url))
                     .header("authorization", format!("Bearer {}", self.api_key))
                     .header("content-type", "application/json"),
             )
             .json(&body)
             .send()
             .await
+            .inspect(crate::desktop_update::observe)
             .map_err(|e| Error::Provider(format!("http: {e}")))?;
 
         if !resp.status().is_success() {

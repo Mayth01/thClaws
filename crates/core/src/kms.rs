@@ -4,7 +4,8 @@
 //! contents and a `log.md` change history. Two scopes:
 //!
 //! - **User**: `~/.config/thclaws/kms/<name>/`
-//! - **Project**: `.thclaws/state/kms/<name>/`
+//! - **Project**: `<workspace>/.thclaws/state/kms/<name>/` — shared by every
+//!   agent in the workspace (dev-plan/64 D1)
 //!
 //! Users mark any subset of KMS as "active" in `.thclaws/settings.json`'s
 //! `kms.active` array. When a chat turn runs, each active KMS's
@@ -67,6 +68,10 @@ impl KmsRef {
 
     pub fn pages_dir(&self) -> PathBuf {
         self.root.join("pages")
+    }
+
+    pub fn sources_dir(&self) -> PathBuf {
+        self.root.join("sources")
     }
 
     pub fn schema_path(&self) -> PathBuf {
@@ -151,11 +156,18 @@ impl KmsRef {
                 candidate.display()
             ))
         })?;
-        let canon_scope = scope_root(self.scope)
-            .and_then(|p| std::fs::canonicalize(&p).ok())
-            .ok_or_else(|| Error::Tool("kms scope root not resolvable".into()))?;
-        let canon_kms_root = canon_scope.join(&self.name);
-        if !canon_candidate.starts_with(&canon_kms_root) {
+        let canon_kms_roots: Vec<PathBuf> = scope_roots(self.scope)
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .map(|p| p.join(&self.name))
+            .collect();
+        if canon_kms_roots.is_empty() {
+            return Err(Error::Tool("kms scope root not resolvable".into()));
+        }
+        if !canon_kms_roots
+            .iter()
+            .any(|r| canon_candidate.starts_with(r))
+        {
             return Err(Error::Tool(format!(
                 "page '{page}' resolves outside the KMS directory — symlink escape rejected"
             )));
@@ -187,26 +199,315 @@ pub struct KmsManifest {
     /// `category:` matches a key but is missing one of the listed fields.
     #[serde(default)]
     pub frontmatter_required: std::collections::BTreeMap<String, Vec<String>>,
+    /// The page a reader should land on. Recorded when the KMS's first
+    /// page is created — whatever a vault starts with is what it is
+    /// about — and settable with `/kms entry`. Absent means "infer it"
+    /// (see [`entry_page`]), which is what every KMS did before this
+    /// existed and what a KMS whose entry page was deleted goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 pub const KMS_SCHEMA_VERSION: &str = "1.0";
 
+/// What a new KMS's `SCHEMA.md` says. A schema still equal to this is not
+/// worth a line of system prompt — see [`system_prompt_section`].
+pub const SCHEMA_TEMPLATE: &str = "# Schema\n\n\
+         Describe the shape of pages in this KMS — required sections, naming\n\
+         conventions, cross-link style.\n\
+         \n\
+         ## Canonical page shape\n\
+         \n\
+         Write frontmatter + body. `title:`, `topic:`, and `sources:` are\n\
+         the three keys every page should carry. `KmsWrite` auto-injects\n\
+         a `# {title}` heading between the frontmatter and the body when\n\
+         the body doesn't already start with a `# heading`.\n\
+         \n\
+         ```\n\
+         ---\n\
+         title: Human-readable title\n\
+         topic: One-line description of what this page covers\n\
+         sources: [\"https://…\", \"session-XYZ\", \"memory\"]   # required: provenance\n\
+         category: optional grouping for the index\n\
+         tags: [optional, free-form]\n\
+         ---\n\
+         \n\
+         (body content)\n\
+         ```\n\
+         \n\
+         `sources:` values: external URLs for web-sourced facts,\n\
+         `session-<id>` for facts learned in a chat session, `memory`\n\
+         for stable user-supplied context, or `[]` for opinion /\n\
+         convention pages that genuinely have no external source\n\
+         (still write the empty list — it's an explicit ack, not an\n\
+         omission).\n\
+         \n\
+         Pages with no `verified:` frontmatter pick up a soft warning\n\
+         when read; pages with `verified:` older than 90 days get a\n\
+         staleness banner. The research pipeline stamps `verified:` on\n\
+         every page it writes — manual `KmsWrite` callers can stamp it\n\
+         too when they've checked the source against current reality.\n";
+
+/// dev-plan/64 P3.2: replace a file in one step. `std::fs::write` truncates
+/// and then writes, so a crash, a kill or a full disk between the two leaves
+/// an empty or half-written page where a whole one was — and a reader in
+/// another process (every agent in a workspace shares these files since D1)
+/// can see that half. The bytes go to a sibling temp file, are flushed, and
+/// are renamed over the target: a reader sees the old file or the new one.
+///
+/// The temp name starts with a dot and does not end in `.md`, so nothing
+/// that lists `pages/` or `sources/` mistakes it for content.
+pub(crate) fn write_file<P: AsRef<Path>, C: AsRef<[u8]>>(
+    path: P,
+    contents: C,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = path.as_ref();
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        ".{name}.tmp{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_ref())?;
+        f.sync_all()?;
+        // A page that was read-only, or 0600, stays that way.
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Hold a KMS's advisory lock for the length of `f`.
+///
+/// For the small JSON files that are read, changed and written back —
+/// the source catalogue, the manifest. Since D1 every agent in a workspace
+/// shares one vault, and two ingests finishing together each read the
+/// catalogue, add their own record, and write: the second write silently
+/// drops the first record. [`write_file`] makes each write whole; this
+/// makes the read-change-write one step.
+///
+/// A lock file made with `create_new`, which is atomic on every platform.
+/// A holder that died leaves it behind, so one older than [`LOCK_STALE`]
+/// is taken over. Waiting is bounded: past [`LOCK_WAIT`] the work goes
+/// ahead unlocked, because a lost catalogue row is recoverable
+/// (`/kms reindex` rebuilds it) and a command that hangs is not.
+pub(crate) fn with_kms_lock<T>(kref: &KmsRef, f: impl FnOnce() -> T) -> T {
+    const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+    let path = kref.root.join(".lock");
+    let started = std::time::Instant::now();
+    let mut held = false;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => {
+                held = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if started.elapsed() > LOCK_WAIT {
+                    eprintln!(
+                        "[kms] '{}' stayed locked — going ahead without it",
+                        kref.name
+                    );
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            // No vault folder, read-only media: nothing to serialise against.
+            Err(_) => break,
+        }
+    }
+    let out = f();
+    if held {
+        let _ = std::fs::remove_file(&path);
+    }
+    out
+}
+
+/// Off in a multiuser pod: `$HOME` there is the pod's, so a user-scope vault
+/// would be one vault for every member. Members keep their project scope.
 fn user_root() -> Option<PathBuf> {
-    crate::util::home_dir().map(|h| h.join(".config/thclaws/kms"))
+    if crate::workdir::is_multiuser() {
+        return None;
+    }
+    crate::util::home_dir()
+        .map(|h| h.join(format!(".config/{}/kms", crate::profile::app_dir_name())))
 }
 
-fn project_root() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".thclaws/state/kms")
+const PROJECT_KMS_DIR: &str = ".thclaws/state/kms";
+
+/// dev-plan/64 D1: a project knowledge base belongs to the workspace, not
+/// to the agent that happened to create it. Under a workspace host every
+/// agent runs from its own folder, and the project root used to follow
+/// the process cwd — so a vault built by one agent did not exist for the
+/// next. Outside a host `workspace_root()` IS the cwd, so nothing moves.
+///
+/// In a multiuser pod it is the calling member's own workspace, and `None`
+/// outside a member scope rather than the pod root every member shares.
+fn project_root() -> Option<PathBuf> {
+    if crate::workdir::is_multiuser() {
+        return crate::workdir::scoped_root().map(|r| r.join(PROJECT_KMS_DIR));
+    }
+    Some(crate::workdir::workspace_root().join(PROJECT_KMS_DIR))
 }
 
+/// Where this agent's project vaults lived before D1, when that is a
+/// different place. After [`migrate_legacy_project_kms`] it holds only
+/// what could not move — a vault whose name another agent's vault took
+/// first — and that one stays reachable to the agent that owns it.
+fn legacy_project_root() -> Option<PathBuf> {
+    if crate::workdir::is_multiuser() {
+        return None;
+    }
+    let legacy = std::env::current_dir().ok()?.join(PROJECT_KMS_DIR);
+    let shared = project_root()?;
+    let same = match (legacy.canonicalize(), shared.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => legacy == shared,
+    };
+    (!same && legacy.is_dir()).then_some(legacy)
+}
+
+/// The scope folders a user can create and drop bases in, project first.
+pub fn writable_scope_roots() -> Vec<PathBuf> {
+    [KmsScope::Project, KmsScope::User]
+        .into_iter()
+        .filter_map(scope_root)
+        .collect()
+}
+
+/// Where new vaults in a scope are created.
 fn scope_root(scope: KmsScope) -> Option<PathBuf> {
     match scope {
         KmsScope::User => user_root(),
-        KmsScope::Project => Some(project_root()),
+        KmsScope::Project => project_root(),
         KmsScope::Shared => crate::shared::shared_kms_root(),
     }
+}
+
+/// Every directory a scope's vaults are read from, highest priority
+/// first. Only the project scope has more than one: an agent's own
+/// unmoved vault shadows the workspace's same-named one, which is what
+/// that agent saw before D1 and loses nothing.
+fn scope_roots(scope: KmsScope) -> Vec<PathBuf> {
+    if scope == KmsScope::Project {
+        if !crate::workdir::is_multiuser() {
+            migrate_legacy_project_kms();
+        }
+        let mut roots: Vec<PathBuf> = legacy_project_root().into_iter().collect();
+        roots.extend(project_root());
+        return roots;
+    }
+    scope_root(scope).into_iter().collect()
+}
+
+/// Move every agent's project vaults up to the workspace. Runs once per
+/// workspace per process, from whichever agent touches the KMS first.
+///
+/// Only ever a `rename`, and only onto a name that is free: a collision,
+/// a cross-device move or a permission error leaves the vault exactly
+/// where it was, still served through [`legacy_project_root`]. Agents
+/// starting together may race for one name; `rename` onto a non-empty
+/// directory fails, so the loser lands in the same "left in place" case.
+fn migrate_legacy_project_kms() {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let ws = crate::workdir::workspace_root();
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if done.contains(&ws) {
+            return;
+        }
+        done.push(ws.clone());
+    }
+    for line in migrate_project_kms_in(&ws) {
+        eprintln!("[kms] {line}");
+    }
+}
+
+fn migrate_project_kms_in(ws: &Path) -> Vec<String> {
+    let mut report = Vec::new();
+    let Ok(bots) = std::fs::read_dir(ws.join(".thclaws/bots")) else {
+        return report;
+    };
+    let mut bots: Vec<PathBuf> = bots.flatten().map(|e| e.path()).collect();
+    // `main` is the workspace's own agent from before there were others;
+    // when two agents hold the same name, its vault is the one that moves.
+    bots.sort_by_key(|p| (p.file_name().map(|n| n != "main"), p.clone()));
+    let target_root = ws.join(PROJECT_KMS_DIR);
+    for bot in bots {
+        let slug = bot
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let legacy = bot.join(PROJECT_KMS_DIR);
+        let Ok(vaults) = std::fs::read_dir(&legacy) else {
+            continue;
+        };
+        let mut vaults: Vec<_> = vaults.flatten().collect();
+        vaults.sort_by_key(|e| e.file_name());
+        for v in vaults {
+            let name = v.file_name().to_string_lossy().into_owned();
+            let is_vault = v.file_type().map(|t| t.is_dir() && !t.is_symlink());
+            if name.starts_with('.') || !is_vault.unwrap_or(false) {
+                continue;
+            }
+            let to = target_root.join(&name);
+            if std::fs::symlink_metadata(&to).is_ok() {
+                report.push(format!(
+                    "'{name}' stays with agent '{slug}' — the workspace already has a knowledge base by that name. Rename one of them to share it."
+                ));
+                continue;
+            }
+            if let Err(e) = std::fs::create_dir_all(&target_root) {
+                report.push(format!("'{name}' stays with agent '{slug}': {e}"));
+                continue;
+            }
+            match std::fs::rename(v.path(), &to) {
+                Ok(()) => {
+                    report.push(format!(
+                        "'{name}' moved from agent '{slug}' to the workspace — every agent here can use it now"
+                    ));
+                    let kref = KmsRef {
+                        name,
+                        scope: KmsScope::Project,
+                        root: to,
+                    };
+                    let _ = append_log_header(
+                        &kref,
+                        "moved",
+                        &format!("from agent '{slug}' to the workspace"),
+                    );
+                }
+                Err(e) => report.push(format!("'{name}' stays with agent '{slug}': {e}")),
+            }
+        }
+    }
+    report
 }
 
 /// Enumerate KMS directories under one scope. Silently ignores missing
@@ -214,10 +515,20 @@ fn scope_root(scope: KmsScope) -> Option<PathBuf> {
 /// skipped: a user can't turn a KMS directory into a symlink to `/etc`
 /// and have thClaws enumerate it.
 fn list_in(scope: KmsScope) -> Vec<KmsRef> {
-    let Some(root) = scope_root(scope) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&root) else {
+    let mut out: Vec<KmsRef> = Vec::new();
+    for root in scope_roots(scope) {
+        for kref in list_dir(scope, &root) {
+            if !out.iter().any(|k| k.name == kref.name) {
+                out.push(kref);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn list_dir(scope: KmsScope, root: &Path) -> Vec<KmsRef> {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -245,6 +556,14 @@ fn list_in(scope: KmsScope) -> Vec<KmsRef> {
     out
 }
 
+/// Is there a knowledge base at all, in any scope? Cheaper than
+/// [`list_all`] where it matters — it stops at the first one.
+pub fn any_exists() -> bool {
+    [KmsScope::Project, KmsScope::User, KmsScope::Shared]
+        .into_iter()
+        .any(|scope| !list_in(scope).is_empty())
+}
+
 /// List every KMS visible to this process — project entries first, then
 /// user. If the same name exists in both scopes, both are returned;
 /// callers that need to pick one treat project as higher priority.
@@ -262,9 +581,70 @@ pub fn list_all() -> Vec<KmsRef> {
 /// shadows the company one. Returns `None` when no KMS by that name
 /// exists, or when the matching directory is a symlink (symlinks are
 /// rejected to prevent `ln -s /etc <kms-name>` style exfiltration).
+/// Find a KMS by name: the exact name first, and failing that, the one
+/// KMS whose name reads the same once case, spaces and punctuation are
+/// ignored — so `age-of-abundance`, `age_of_abundance` and
+/// `AgeOfAbundance` all find "Age of Abundance".
+///
+/// A KMS has no slug; its name is its folder, exactly as typed at
+/// creation. That made a name with a space awkward on every command line,
+/// and it is how a model usually asks for one anyway (`kms:
+/// "age-of-abundance"` → "no KMS named"). The returned [`KmsRef::name`]
+/// is always the real folder name, never the spelling that found it, so
+/// nothing downstream records a second name for the same base.
 pub fn resolve(name: &str) -> Option<KmsRef> {
+    resolve_exact(name).or_else(|| resolve_folded(name))
+}
+
+/// Loose lookup. Scope order matches [`resolve_exact`]. Two bases in one
+/// scope that fold to the same key are ambiguous, and an ambiguous name
+/// finds nothing rather than guessing which base to write into.
+fn resolve_folded(name: &str) -> Option<KmsRef> {
+    let want = fold_for_compare(name);
+    if want.is_empty() {
+        return None;
+    }
     for scope in [KmsScope::Project, KmsScope::User, KmsScope::Shared] {
-        if let Some(root) = scope_root(scope) {
+        // One name held in both of a scope's folders is one base, not two.
+        let mut hits: Vec<String> = scope_roots(scope)
+            .iter()
+            .filter_map(|root| std::fs::read_dir(root).ok())
+            .flat_map(|rd| rd.flatten())
+            .filter(|e| {
+                // Same rule as the exact path: a real directory, never a symlink.
+                std::fs::symlink_metadata(e.path())
+                    .map(|m| m.is_dir() && !m.is_symlink())
+                    .unwrap_or(false)
+            })
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.') && fold_for_compare(n) == want)
+            .collect();
+        hits.sort();
+        hits.dedup();
+        match hits.len() {
+            0 => continue,
+            1 => return resolve_exact(&hits.remove(0)),
+            _ => {
+                hits.sort();
+                eprintln!(
+                    "[kms] '{name}' is ambiguous — it matches {} — use the exact name",
+                    hits.join(", ")
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The name exactly as given. For callers that must not be helped — the
+/// slash-command parser uses it to decide where a name ends.
+pub fn resolve_exact(name: &str) -> Option<KmsRef> {
+    // The name is often the model's: `../../skills` would land a "KMS"
+    // in `.thclaws/` or, from user scope, anywhere under `$HOME`.
+    validate_name(name).ok()?;
+    for scope in [KmsScope::Project, KmsScope::User, KmsScope::Shared] {
+        for root in scope_roots(scope) {
             let candidate = root.join(name);
             // symlink_metadata doesn't follow the symlink.
             let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
@@ -273,10 +653,21 @@ pub fn resolve(name: &str) -> Option<KmsRef> {
             if meta.is_symlink() || !meta.is_dir() {
                 continue;
             }
+            // On a case-insensitive disk (macOS by default) this lookup
+            // succeeds for `AGE OF ABUNDANCE` too. Ask the filesystem what
+            // the folder is really called, so the name and the path a
+            // caller gets back are the base's own and not the spelling
+            // that happened to find it — otherwise `/kms use age of
+            // abundance` records a second name for a base already attached.
+            let real = candidate
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| name.to_string());
             return Some(KmsRef {
-                name: name.to_string(),
+                root: candidate.with_file_name(&real),
+                name: real,
                 scope,
-                root: candidate,
             });
         }
     }
@@ -303,7 +694,7 @@ pub fn ensure_default(name: &str) -> Result<KmsRef> {
 /// minimal starter content so the model has something to read on day
 /// one. No-op and returns `Ok(existing)` if a KMS by that name already
 /// exists at the requested scope.
-pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
+fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(Error::Config("kms name must not be empty".into()));
     }
@@ -319,6 +710,109 @@ pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
             "invalid kms name '{name}' — no path separators, '..', control chars, or leading '.'"
         )));
     }
+    Ok(())
+}
+
+/// Viewer "Create page": turn the first plain occurrence of `text` in
+/// `page`'s body into `[[slug|text]]`. Skips frontmatter, headings,
+/// fenced code, and anything already inside a wikilink / markdown link
+/// / inline code. Returns `false` (and leaves the page untouched) when
+/// the phrase is not found in plain prose — the rendered selection may
+/// have crossed a citation or a link.
+pub fn link_phrase(kref: &KmsRef, page: &str, text: &str, slug: &str) -> Result<bool> {
+    use regex::Regex;
+    let path = kref.page_path(page)?;
+    let original = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
+    let (fm_block, body) = split_frontmatter_block(&original);
+    let protect_re = Regex::new(r"(?:\[\[[^\]\n]+\]\]|\[[^\]\n]+\]\([^)\n]+\)|`[^`\n]+`)")
+        .expect("static regex");
+    let restore_re = Regex::new(r"\u{0000}P(\d+)\u{0000}").expect("static regex");
+    let mut out = String::with_capacity(body.len() + 32);
+    let mut in_fence = false;
+    let mut done = false;
+    for line in body.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if done || in_fence || t.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
+        let mut placeholders: Vec<String> = Vec::new();
+        let protected = protect_re.replace_all(line, |caps: &regex::Captures| {
+            let idx = placeholders.len();
+            placeholders.push(caps[0].to_string());
+            format!("\u{0000}P{idx}\u{0000}")
+        });
+        let mut working = protected.into_owned();
+        if let Some(pos) = working.find(text) {
+            working.replace_range(pos..pos + text.len(), &format!("[[{slug}|{text}]]"));
+            done = true;
+        }
+        let restored = restore_re.replace_all(&working, |caps: &regex::Captures| {
+            let n: usize = caps[1].parse().unwrap_or(usize::MAX);
+            placeholders
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| caps[0].to_string())
+        });
+        out.push_str(&restored);
+    }
+    if !done {
+        return Ok(false);
+    }
+    let mut full = String::with_capacity(fm_block.len() + out.len());
+    full.push_str(fm_block);
+    full.push_str(&out);
+    write_page(kref, page, &full)?;
+    Ok(true)
+}
+
+/// Rename a KMS directory in place (same scope). If the old name is
+/// attached in project settings the attachment follows the rename, so
+/// the next config reload resolves the new name instead of a dangling
+/// one. Pages keep their content; wikilinks are slugs, not KMS names,
+/// so nothing inside the KMS changes.
+pub fn rename(old: &str, new: &str) -> Result<KmsRef> {
+    validate_name(new)?;
+    let kref = resolve(old).ok_or_else(|| Error::Tool(format!("KMS '{old}' not found")))?;
+    if old == new {
+        return Ok(kref);
+    }
+    let parent = kref
+        .root
+        .parent()
+        .ok_or_else(|| Error::Tool(format!("KMS '{old}' has no parent directory")))?;
+    let new_root = parent.join(new);
+    if new_root.exists() {
+        return Err(Error::Tool(format!(
+            "a KMS named '{new}' already exists at {}",
+            new_root.display()
+        )));
+    }
+    drop_search_handle(&kref);
+    drop_search_index(&kref);
+    std::fs::rename(&kref.root, &new_root).map_err(|e| {
+        Error::Tool(format!(
+            "rename {} → {}: {e}",
+            kref.root.display(),
+            new_root.display()
+        ))
+    })?;
+    let _ = crate::config::ProjectConfig::rename_attached_kms(old, new);
+    let new_ref = KmsRef {
+        name: new.to_string(),
+        scope: kref.scope,
+        root: new_root,
+    };
+    let _ = append_log_header(&new_ref, "rename", &format!("renamed from '{old}'"));
+    Ok(new_ref)
+}
+
+pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
+    validate_name(name)?;
     let root = scope_root(scope)
         .ok_or_else(|| Error::Config("cannot locate user home directory".into()))?
         .join(name);
@@ -336,15 +830,15 @@ pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
         scope,
         root,
     };
-    std::fs::write(
+    write_file(
         kref.index_path(),
         format!("# {name}\n\nKnowledge base index — list each page with a one-line summary.\n"),
     )?;
-    std::fs::write(
+    write_file(
         kref.log_path(),
         "# Change log\n\nAppend-only list of ingests / edits / lints.\n",
     )?;
-    std::fs::write(
+    write_file(
         kref.schema_path(),
         // Concise schema template (audit finding C): the previous
         // version duplicated the "Final on-disk shape" example, which
@@ -352,48 +846,14 @@ pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
         // write). Showing only the input shape saves ~300 bytes per
         // KMS in the system prompt. Human authors editing this file
         // directly can extend it with project-specific conventions.
-        "# Schema\n\n\
-         Describe the shape of pages in this KMS — required sections, naming\n\
-         conventions, cross-link style.\n\
-         \n\
-         ## Canonical page shape\n\
-         \n\
-         Write frontmatter + body. `title:`, `topic:`, and `sources:` are\n\
-         the three keys every page should carry. `KmsWrite` auto-injects\n\
-         the `# {title}` / `Description: {topic}` / `---` header block\n\
-         between the frontmatter and the body when the body doesn't\n\
-         already start with a `# heading`.\n\
-         \n\
-         ```\n\
-         ---\n\
-         title: Human-readable title\n\
-         topic: One-line description of what this page covers\n\
-         sources: [\"https://…\", \"session-XYZ\", \"memory\"]   # required: provenance\n\
-         category: optional grouping for the index\n\
-         tags: [optional, free-form]\n\
-         ---\n\
-         \n\
-         (body content)\n\
-         ```\n\
-         \n\
-         `sources:` values: external URLs for web-sourced facts,\n\
-         `session-<id>` for facts learned in a chat session, `memory`\n\
-         for stable user-supplied context, or `[]` for opinion /\n\
-         convention pages that genuinely have no external source\n\
-         (still write the empty list — it's an explicit ack, not an\n\
-         omission).\n\
-         \n\
-         Pages with no `verified:` frontmatter pick up a soft warning\n\
-         when read; pages with `verified:` older than 90 days get a\n\
-         staleness banner. The research pipeline stamps `verified:` on\n\
-         every page it writes — manual `KmsWrite` callers can stamp it\n\
-         too when they've checked the source against current reality.\n",
+        SCHEMA_TEMPLATE,
     )?;
     let manifest = KmsManifest {
         schema_version: KMS_SCHEMA_VERSION.into(),
         frontmatter_required: std::collections::BTreeMap::new(),
+        entry: None,
     };
-    std::fs::write(
+    write_file(
         kref.manifest_path(),
         serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into()),
     )?;
@@ -406,7 +866,73 @@ pub fn create(name: &str, scope: KmsScope) -> Result<KmsRef> {
 /// formats (PDF, images, archives) are rejected with a hint to convert
 /// them to markdown first — we'd rather make the user choose the
 /// conversion than silently store a blob the model can't read.
-pub const INGEST_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "log", "json"];
+/// What to do with a document once it is archived (dev-plan/64 P4.9).
+///
+/// These are not four flavours of the same thing — they buy different
+/// guarantees at different prices, and the choice belongs to whoever
+/// knows how much the document matters:
+///
+/// - `Archive`: keep the source, write nothing. It is searchable and
+///   citable by hand. Costs nothing.
+/// - `Summary`: the main agent reads it and writes a page. One turn,
+///   cheap, and the page carries **no claims, no quotes, no `[N]`
+///   citations, no `uncited:` and no `verified:`** — the trust strip
+///   and `/kms verify` have nothing to work with. It looks like a
+///   checkable page and is not one.
+/// - `Cited`: the research pipeline digests it into claims, checks
+///   every quote against the archived text, and writes **one** page
+///   with real citations and every trust key stamped. Several model
+///   calls and minutes rather than one turn.
+/// - `Atomic`: the same pipeline without the one-page cap — a topic
+///   page and a note per idea.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestMode {
+    Archive,
+    Summary,
+    Cited,
+    Atomic,
+}
+
+impl IngestMode {
+    /// Anything unrecognised is `Summary`, which is what every caller
+    /// that predates this meant by sending nothing.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "archive" | "none" | "raw" => IngestMode::Archive,
+            "cited" | "sourced" => IngestMode::Cited,
+            "atomic" | "notes" => IngestMode::Atomic,
+            _ => IngestMode::Summary,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IngestMode::Archive => "archive",
+            IngestMode::Summary => "summary",
+            IngestMode::Cited => "cited",
+            IngestMode::Atomic => "atomic",
+        }
+    }
+
+    /// The cap to put on the research pipeline. Only consulted when
+    /// [`is_research`](Self::is_research); `None` means "leave the run's
+    /// own default", which is what `Atomic` wants.
+    pub fn research_max_notes(self) -> Option<u32> {
+        match self {
+            IngestMode::Cited => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Whether this mode runs the research pipeline at all.
+    pub fn is_research(self) -> bool {
+        matches!(self, IngestMode::Cited | IngestMode::Atomic)
+    }
+}
+
+pub const INGEST_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "rst", "log", "json", "html", "htm", "csv", "yaml", "yml", "toml",
+];
 
 /// Image extensions pulled into `sources/<alias>-assets/` when a
 /// markdown source is ingested (see [`localize_markdown_images`]). A
@@ -426,6 +952,201 @@ const INGEST_IMAGE_MAX_BYTES: u64 = 25 * 1024 * 1024;
 /// would clobber the index with no way back except `--force`.
 const RESERVED_PAGE_STEMS: &[&str] = &["index", "log", "SCHEMA"];
 
+/// True for a page name the KMS keeps for itself. For callers that mint
+/// page names — the research planner titled a note "Index", and the write
+/// that followed took the whole run down with it.
+pub fn is_reserved_page_stem(stem: &str) -> bool {
+    let stem = stem.trim_end_matches(".md");
+    RESERVED_PAGE_STEMS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// sources/ as a first-class layer.
+//
+// Pre-fix `sources/` was a write-only archive: `ingest` copied raw
+// material in, and nothing else ever looked at it. The regex and BM25
+// search paths walked `pages/` only, no tool could read a source, and
+// the GUI browser hard-coded `.md` so every `.txt` / `.json` / `.log`
+// ingest was invisible AND unopenable. That made ingest a no-op in
+// practice — the content landed on disk and left no trace anybody
+// could reach.
+//
+// Sources are now enumerable, resolvable by stem across every
+// supported extension, searchable, and readable through the same
+// surfaces pages use.
+
+/// Extensions a file in `sources/` may carry. Superset of
+/// [`INGEST_EXTENSIONS`] — `html` is produced by URL ingest when the
+/// markdown conversion is declined, and research writes `.md`.
+pub const SOURCE_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "rst", "log", "json", "html", "htm", "csv", "yaml", "yml", "toml",
+];
+
+/// One file in `sources/`. `stem` is the name callers address it by
+/// (no extension); `ext` is what it actually carries on disk.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SourceFile {
+    pub stem: String,
+    pub ext: String,
+    pub bytes: u64,
+}
+
+impl SourceFile {
+    pub fn file_name(&self) -> String {
+        format!("{}.{}", self.stem, self.ext)
+    }
+}
+
+/// Enumerate `sources/`, sorted by stem. Skips symlinks (same
+/// exfiltration concern as `pages/`), dotfiles, the per-alias
+/// `<alias>-assets/` image directories, and any extension outside
+/// [`SOURCE_EXTENSIONS`].
+pub fn list_sources(kref: &KmsRef) -> Vec<SourceFile> {
+    let Ok(entries) = std::fs::read_dir(kref.sources_dir()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SourceFile> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `_`-prefixed files are this layer's own bookkeeping (the
+        // provenance catalogue); aliases are sanitised with leading
+        // underscores trimmed, so no archived source can collide.
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext = ext.to_ascii_lowercase();
+        if !SOURCE_EXTENSIONS.iter().any(|e| *e == ext) {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        out.push(SourceFile {
+            stem: stem.to_string(),
+            ext,
+            bytes: entry.metadata().map(|m| m.len()).unwrap_or(0),
+        });
+    }
+    out.sort_by(|a, b| a.stem.cmp(&b.stem).then(a.ext.cmp(&b.ext)));
+    out
+}
+
+/// An archive name is cut at a fixed length, and a model rebuilding one
+/// from its URL does not know where: it asks for the whole slug and is told
+/// there is no such source. When exactly one archived file's stem is the
+/// start of what was asked for — and long enough that this is a cut and not
+/// a coincidence — that is the file.
+fn truncated_source(sources_dir: &Path, asked: &str) -> Option<PathBuf> {
+    const MIN_STEM: usize = 40;
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(sources_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| stem.len() >= MIN_STEM && asked.starts_with(stem))
+        })
+        .collect();
+    (hits.len() == 1).then(|| hits.remove(0))
+}
+
+/// Resolve a source by stem (or full `stem.ext`) to a path inside
+/// `sources/`. Applies the same name validation + canonical-containment
+/// check `page_path` uses, then picks the on-disk extension: an exact
+/// `stem.ext` match when the caller supplied one, otherwise the first
+/// [`SOURCE_EXTENSIONS`] hit in preference order.
+pub fn source_path(kref: &KmsRef, name: &str) -> Result<PathBuf> {
+    if name.is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(|c| c.is_control())
+        || Path::new(name).is_absolute()
+    {
+        return Err(Error::Tool(format!(
+            "invalid source name '{name}' — no '..', path separators, or control chars"
+        )));
+    }
+    let sources_dir = kref.sources_dir();
+    if let Ok(md) = std::fs::symlink_metadata(&sources_dir) {
+        if md.file_type().is_symlink() {
+            return Err(Error::Tool(format!(
+                "kms '{}' has a symlinked sources/ directory — refusing to read",
+                kref.name
+            )));
+        }
+    }
+
+    // An explicit extension wins when the file exists; otherwise treat
+    // the whole string as a stem (a source legitimately named
+    // "notes.v2" resolves to notes.v2.md).
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if SOURCE_EXTENSIONS
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext))
+            && !stem.is_empty()
+        {
+            candidates.push(name.to_string());
+        }
+    }
+    for ext in SOURCE_EXTENSIONS {
+        candidates.push(format!("{name}.{ext}"));
+    }
+
+    let found = candidates
+        .iter()
+        .map(|c| sources_dir.join(c))
+        .find(|p| p.is_file())
+        .or_else(|| truncated_source(&sources_dir, name))
+        .ok_or_else(|| {
+            Error::Tool(format!(
+                "no source '{name}' in kms '{}' (tried: {})",
+                kref.name,
+                SOURCE_EXTENSIONS
+                    .iter()
+                    .map(|e| format!(".{e}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
+        })?;
+
+    // Symlink escape: canonicalize and require containment.
+    let canon_dir = std::fs::canonicalize(&sources_dir)
+        .map_err(|e| Error::Tool(format!("canonicalize sources dir: {e}")))?;
+    let canon_found = std::fs::canonicalize(&found)
+        .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", found.display())))?;
+    if !canon_found.starts_with(&canon_dir) {
+        return Err(Error::Tool(format!(
+            "source '{name}' resolves outside sources/ — symlink escape rejected"
+        )));
+    }
+    Ok(found)
+}
+
+/// True when any source file shares this stem, whatever its extension.
+/// `ingest` uses it so `notes.txt` and `notes.md` can't both claim the
+/// alias `notes` (they'd map to one page and one search identity).
+pub fn source_stem_taken(kref: &KmsRef, stem: &str) -> Option<String> {
+    list_sources(kref)
+        .into_iter()
+        .find(|s| s.stem == stem)
+        .map(|s| s.file_name())
+}
+
 /// Summary returned by [`remove`] — counts so the dispatcher can
 /// report "deleted N pages, M sources" instead of just "ok".
 #[derive(Debug, Default)]
@@ -433,6 +1154,8 @@ pub struct DropReport {
     pub pages_removed: u32,
     pub sources_removed: u32,
     pub root: PathBuf,
+    /// Where the dropped KMS sits until it is pruned or restored.
+    pub trashed: PathBuf,
 }
 
 /// Delete a KMS from disk. Removes the entire scope-rooted directory
@@ -453,21 +1176,20 @@ pub fn remove(name: &str) -> Result<DropReport> {
                 .count() as u32
         })
         .unwrap_or(0);
-    let sources_removed = std::fs::read_dir(kref.root.join("sources"))
-        .map(|it| {
-            it.filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
-                .count() as u32
-        })
-        .unwrap_or(0);
+    // Counted across every source extension — filtering to `.md` here
+    // under-reported any KMS holding txt/json/log/html archives.
+    let sources_removed = list_sources(&kref).len() as u32;
 
-    std::fs::remove_dir_all(&kref.root)
-        .map_err(|e| Error::Tool(format!("remove {}: {e}", kref.root.display())))?;
+    // Moved, not removed: `/kms restore <name>` brings it back.
+    drop_search_handle(&kref);
+    drop_search_index(&kref);
+    let trashed = crate::kms_trash::drop_kms(&kref)?;
 
     Ok(DropReport {
         pages_removed,
         sources_removed,
         root: kref.root,
+        trashed,
     })
 }
 
@@ -486,6 +1208,26 @@ pub struct IngestResult {
     /// re-linked in the archived source (markdown ingest only; 0 for
     /// text/URL/PDF sources or when the file has no local images).
     pub images_copied: usize,
+    /// Set when an existing source has byte-identical content under a
+    /// different alias. The ingest still completes — the caller may
+    /// legitimately want two entry points — but the duplicate is
+    /// surfaced instead of silently doubling the archive.
+    pub duplicate_of: Option<String>,
+}
+
+impl IngestResult {
+    /// Trailing note for the operator message: content-identical
+    /// archives, and the reminder that the page still needs curating.
+    pub fn notes(&self) -> String {
+        let mut s = String::new();
+        if let Some(dup) = &self.duplicate_of {
+            s.push_str(&format!(
+                " [duplicate content — byte-identical to sources/{dup}]"
+            ));
+        }
+        s.push_str(" — page is `status: derived`; curate it or ask the agent to");
+        s
+    }
 }
 
 /// M6.25 BUG #2: Ingest now SPLITS raw source from wiki page.
@@ -507,6 +1249,36 @@ pub fn ingest(
     source: &Path,
     alias: Option<&str>,
     force: bool,
+) -> Result<IngestResult> {
+    let origin_ref = source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf())
+        .display()
+        .to_string();
+    ingest_with_origin(
+        kms,
+        source,
+        alias,
+        force,
+        crate::kms_sources::Origin::File,
+        &origin_ref,
+        None,
+    )
+}
+
+/// [`ingest`] plus the provenance the caller knows. `origin`/
+/// `origin_ref` land in the source catalogue; `converted_from` records
+/// that the archived copy is a conversion (HTML → Markdown, PDF →
+/// text) rather than the original bytes, so nobody later mistakes the
+/// archive for a faithful copy.
+pub fn ingest_with_origin(
+    kms: &KmsRef,
+    source: &Path,
+    alias: Option<&str>,
+    force: bool,
+    origin: crate::kms_sources::Origin,
+    origin_ref: &str,
+    converted_from: Option<&str>,
 ) -> Result<IngestResult> {
     ensure_writable(kms)?;
     let meta = std::fs::metadata(source)
@@ -556,17 +1328,30 @@ pub fn ingest(
         )));
     }
 
-    // Source path lives under sources/, page stub under pages/.
-    std::fs::create_dir_all(kms.root.join("sources"))
+    // Source path lives under sources/, derived page under pages/.
+    std::fs::create_dir_all(kms.sources_dir())
         .map_err(|e| Error::Tool(format!("ensure sources dir: {e}")))?;
-    let source_target = kms.root.join("sources").join(format!("{alias}.{ext}"));
+    let source_target = kms.sources_dir().join(format!("{alias}.{ext}"));
     let page_target = kms.pages_dir().join(format!("{alias}.md"));
     let page_existed = page_target.exists();
-    let source_existed = source_target.exists();
+    // Same rule as `write_page`: what a vault starts with is what it is
+    // about. Ingest writes its page directly, so it never reached that
+    // hook — a vault seeded by an ingest had no entry page, and every
+    // system-prompt build paid for inferring one from a full scan.
+    let is_first_page = !page_existed && page_count(kms) == 0;
+    // Collision is checked across EVERY source extension, not just the
+    // one being written: `notes.txt` and `notes.md` would both claim
+    // the alias `notes`, mapping two different documents onto one page
+    // and one search identity.
+    let existing_source = source_stem_taken(kms, &alias);
+    let source_existed = existing_source.is_some();
     if (page_existed || source_existed) && !force {
         return Err(Error::Tool(format!(
             "alias '{alias}' already exists ({}{}{}) — re-run with --force to overwrite",
-            if source_existed { "source" } else { "" },
+            existing_source
+                .as_deref()
+                .map(|f| format!("source {f}"))
+                .unwrap_or_default(),
             if source_existed && page_existed {
                 " + "
             } else {
@@ -575,14 +1360,55 @@ pub fn ingest(
             if page_existed { "page" } else { "" },
         )));
     }
+    // A --force re-ingest under a different extension must not leave
+    // the old archive behind as a second document.
+    if let Some(old) = existing_source.filter(|f| *f != format!("{alias}.{ext}")) {
+        let _ = crate::kms_trash::move_to_trash(kms, &format!("sources/{old}"));
+        let _ = crate::kms_sources::forget(kms, &old);
+        fire_source_index_delete(kms, &old);
+    }
 
-    std::fs::copy(source, &source_target).map_err(|e| {
-        Error::Tool(format!(
-            "copy {} → {} failed: {e}",
-            source.display(),
-            source_target.display()
-        ))
-    })?;
+    // A local `.html` file is converted the same way a fetched URL is:
+    // archiving tag soup makes the copy unreadable in the viewer and
+    // worthless as a search document. The archive lands as `.md` with
+    // the conversion recorded, so nobody mistakes it for the original.
+    let (ext, source_target, converted_from) = if matches!(ext.as_str(), "html" | "htm") {
+        let raw = std::fs::read_to_string(source)
+            .map_err(|e| Error::Tool(format!("read {} for conversion: {e}", source.display())))?;
+        let (title, md) = crate::html_md::convert(&raw);
+        let mut fm = std::collections::BTreeMap::new();
+        fm.insert("type".to_string(), "source".to_string());
+        fm.insert("converted_from".to_string(), "text/html".to_string());
+        if !title.is_empty() {
+            fm.insert("title".to_string(), title);
+        }
+        let target = kms.sources_dir().join(format!("{alias}.md"));
+        let converted = write_frontmatter(&fm, &md);
+        crate::kms_trash::keep_before_overwrite(
+            kms,
+            &format!("sources/{alias}.md"),
+            converted.as_bytes(),
+        );
+        write_file(&target, converted.as_bytes())
+            .map_err(|e| Error::Tool(format!("write {}: {e}", target.display())))?;
+        ("md".to_string(), target, Some("text/html"))
+    } else {
+        // `--force` replaces the archive; the one it replaces is kept.
+        if let (Ok(next), Some(file)) = (
+            std::fs::read(source),
+            source_target.file_name().and_then(|n| n.to_str()),
+        ) {
+            crate::kms_trash::keep_before_overwrite(kms, &format!("sources/{file}"), &next);
+        }
+        std::fs::copy(source, &source_target).map_err(|e| {
+            Error::Tool(format!(
+                "copy {} → {} failed: {e}",
+                source.display(),
+                source_target.display()
+            ))
+        })?;
+        (ext, source_target, converted_from)
+    };
 
     // Pull local relative images referenced by a markdown source into
     // sources/<alias>-assets/ and re-link them, so the archived copy is
@@ -596,26 +1422,114 @@ pub fn ingest(
         0
     };
 
-    let summary = first_summary_line(&source_target);
+    // Derive an actual reading surface from the source instead of the
+    // fixed placeholder this used to write. Pre-fix every ingest
+    // produced the same "Stub page — raw source at …" body: the KMS
+    // gained a file and zero knowledge, the index bullet carried the
+    // source's first line (a `<!doctype html>` or a PDF banner), and
+    // the source itself was unreachable from every search path. The
+    // page below is a genuine entry point — title, provenance, lead
+    // paragraph, outline of the source's own structure, and a real
+    // relative link so the graph and backlink views connect it.
+    let file_name = format!("{alias}.{ext}");
+    let outline = outline_source(&source_target, &ext);
+    let summary = ingest_summary(&outline, &alias);
+    let sha256 = crate::kms_sources::hash_file(&source_target);
+    let bytes = std::fs::metadata(&source_target)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let duplicate_of = crate::kms_sources::find_by_hash(kms, &sha256)
+        .filter(|r| r.file != file_name)
+        .map(|r| r.file);
 
-    // Write the page stub with frontmatter pointing at the source.
+    // What is already at `pages/<alias>.md`, if anything. A stub this
+    // function wrote earlier still says `status: derived` and is ours to
+    // regenerate. Anything else has been written over — by a research run
+    // that turned it into the topic page, or by a person — and a re-ingest
+    // used to replace it with a fresh outline stub: a 17,000-character
+    // topic page with its `kind: moc`, its `related:` list and its claim
+    // count, gone behind a generic "Replace?" prompt, while the notes that
+    // link to it stayed.
+    let existing_fm = if page_existed {
+        std::fs::read_to_string(&page_target)
+            .ok()
+            .map(|raw| parse_frontmatter(&raw).0)
+    } else {
+        None
+    };
+    let page_is_ours = existing_fm
+        .as_ref()
+        .map(|fm| fm.get("status").map(|s| s.trim()) == Some("derived"))
+        .unwrap_or(true);
+
     let mut fm = std::collections::BTreeMap::new();
     let today = crate::usage::today_str();
-    if !page_existed {
-        fm.insert("created".into(), today.clone());
-    }
+    // `created` is when the page first appeared, not when it was last
+    // regenerated; it used to be dropped on every re-ingest.
+    let created = existing_fm
+        .as_ref()
+        .and_then(|fm| fm.get("created").cloned())
+        .unwrap_or_else(|| today.clone());
+    fm.insert("created".into(), created);
     fm.insert("updated".into(), today.clone());
     fm.insert("category".into(), "uncategorized".into());
     fm.insert("sources".into(), alias.clone());
-    let body = format!(
-        "# {alias}\n\nStub page — raw source at `sources/{alias}.{ext}`. Summary line: {summary}\n\n\
-         _Replace this stub with a curated summary, key takeaways, cross-references to other pages, etc._\n",
+    // `status: derived` marks a page nobody has curated yet. lint and
+    // `/kms maintain` use it to find the ingest backlog; a KmsWrite
+    // that replaces the body drops the marker naturally.
+    fm.insert("status".into(), "derived".into());
+    if !origin_ref.is_empty() {
+        fm.insert("origin".into(), origin_ref.to_string());
+    }
+    let body = derive_page_body(
+        &alias,
+        &file_name,
+        &outline,
+        origin,
+        origin_ref,
+        converted_from,
+        bytes,
+        &sha256,
+        &today,
     );
-    let serialized = write_frontmatter(&fm, &body);
-    std::fs::write(&page_target, serialized.as_bytes())
-        .map_err(|e| Error::Tool(format!("write page {}: {e}", page_target.display())))?;
+    if page_is_ours {
+        let serialized = write_frontmatter(&fm, &body);
+        if let Some(file) = page_target.file_name().and_then(|n| n.to_str()) {
+            crate::kms_trash::keep_before_overwrite(
+                kms,
+                &format!("pages/{file}"),
+                serialized.as_bytes(),
+            );
+        }
+        write_file(&page_target, serialized.as_bytes())
+            .map_err(|e| Error::Tool(format!("write page {}: {e}", page_target.display())))?;
+    } else {
+        eprintln!(
+            "[kms] re-ingest of '{alias}': the source was replaced, the page was kept — \
+             it is no longer an ingest stub"
+        );
+    }
+    if is_first_page && kms.read_manifest().and_then(|m| m.entry).is_none() {
+        let _ = set_entry_page(kms, Some(&alias));
+    }
+
+    crate::kms_sources::upsert(
+        kms,
+        crate::kms_sources::SourceRecord {
+            file: file_name.clone(),
+            title: outline.title.clone(),
+            origin,
+            origin_ref: origin_ref.to_string(),
+            ingested: today.clone(),
+            bytes,
+            sha256,
+            converted_from: converted_from.map(String::from),
+        },
+    )?;
 
     update_index_for_write(kms, &alias, &summary, Some("uncategorized"), page_existed)?;
+    fire_index_upsert(kms, &alias);
+    fire_source_index_upsert(kms, &file_name);
     append_log_header(
         kms,
         if page_existed {
@@ -642,7 +1556,367 @@ pub fn ingest(
         overwrote: page_existed,
         cascaded: cascade_count,
         images_copied,
+        duplicate_of,
     })
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// Deriving a page from an ingested source.
+
+/// What we could learn about a source's shape without an LLM. Enough
+/// to build a page that is a usable entry point rather than a
+/// placeholder, and to give the index a summary worth reading.
+#[derive(Debug, Default, Clone)]
+pub struct SourceOutline {
+    /// The source's own title — frontmatter `title:`, first ATX
+    /// heading, RST-underlined first line, or the de-slugged stem.
+    pub title: String,
+    /// First substantive paragraph, trimmed for the page lead.
+    pub lead: String,
+    /// `(level, text)` for each heading found, document order.
+    pub headings: Vec<(usize, String)>,
+    /// Total non-blank lines — cheap size signal shown on the page.
+    pub lines: usize,
+}
+
+/// Longest lead paragraph carried onto the derived page.
+const LEAD_MAX_CHARS: usize = 600;
+/// Cap on outline entries so a 300-heading document doesn't produce a
+/// page longer than the source.
+const OUTLINE_MAX: usize = 60;
+
+/// Read a source and describe its structure. Markdown and RST get real
+/// heading extraction; JSON gets its top-level keys; anything else
+/// falls back to a lead paragraph only. Unreadable files yield an empty
+/// outline — never an error, because the archive copy already
+/// succeeded and the page is a convenience on top of it.
+pub fn outline_source(path: &Path, ext: &str) -> SourceOutline {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source")
+        .to_string();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return SourceOutline {
+            title: stem.replace(['-', '_'], " "),
+            ..Default::default()
+        };
+    };
+    let (fm, body) = parse_frontmatter(&raw);
+    let mut out = SourceOutline {
+        lines: body.lines().filter(|l| !l.trim().is_empty()).count(),
+        ..Default::default()
+    };
+    if let Some(t) = fm.get("title").map(|s| s.trim().trim_matches('"')) {
+        if !t.is_empty() {
+            out.title = t.to_string();
+        }
+    }
+
+    // `titled_headings` is false for formats whose "outline" is a key
+    // list rather than a document structure — a JSON file's first key
+    // is not its title.
+    let titled_headings = match ext {
+        "md" | "markdown" => {
+            collect_markdown_headings(&body, &mut out);
+            true
+        }
+        "rst" => {
+            collect_rst_headings(&body, &mut out);
+            true
+        }
+        "json" => {
+            collect_json_keys(&body, &mut out);
+            false
+        }
+        _ => true,
+    };
+
+    if out.title.is_empty() {
+        out.title = out
+            .headings
+            .first()
+            .filter(|_| titled_headings)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| stem.replace(['-', '_'], " "));
+    }
+    out.lead = first_paragraph(&body);
+    out
+}
+
+/// ATX headings, skipping fenced code blocks (a `# comment` inside a
+/// shell snippet is not a section) and HTML comment banners.
+fn collect_markdown_headings(body: &str, out: &mut SourceOutline) {
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || !trimmed.starts_with('#') {
+            continue;
+        }
+        let level = trimmed.chars().take_while(|c| *c == '#').count();
+        if level > 6 {
+            continue;
+        }
+        let text = trimmed[level..].trim().trim_end_matches('#').trim();
+        if text.is_empty() {
+            continue;
+        }
+        if out.title.is_empty() && level == 1 {
+            out.title = text.chars().take(160).collect();
+        }
+        if out.headings.len() < OUTLINE_MAX {
+            out.headings.push((level, text.chars().take(160).collect()));
+        }
+    }
+}
+
+/// RST section headers: a line of text followed by a line of a single
+/// repeated punctuation char at least as long. Level is assigned by
+/// first-seen order of the underline character, matching RST's own
+/// "whatever you use first is level 1" rule.
+fn collect_rst_headings(body: &str, out: &mut SourceOutline) {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut char_levels: Vec<char> = Vec::new();
+    for i in 0..lines.len().saturating_sub(1) {
+        let text = lines[i].trim();
+        let rule = lines[i + 1].trim();
+        if text.is_empty() || rule.len() < text.chars().count() || rule.len() < 3 {
+            continue;
+        }
+        let Some(c) = rule.chars().next() else {
+            continue;
+        };
+        if c.is_alphanumeric() || c.is_whitespace() || !rule.chars().all(|x| x == c) {
+            continue;
+        }
+        let level = match char_levels.iter().position(|x| *x == c) {
+            Some(p) => p + 1,
+            None => {
+                char_levels.push(c);
+                char_levels.len()
+            }
+        };
+        if out.title.is_empty() && level == 1 {
+            out.title = text.chars().take(160).collect();
+        }
+        if out.headings.len() < OUTLINE_MAX {
+            out.headings.push((level, text.chars().take(160).collect()));
+        }
+    }
+}
+
+/// Top-level keys of a JSON document, as a flat outline. An array at
+/// the root reports its length instead — there are no keys to list.
+fn collect_json_keys(body: &str, out: &mut SourceOutline) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return;
+    };
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter().take(OUTLINE_MAX) {
+                let shape = match val {
+                    serde_json::Value::Object(o) => format!("object ({} keys)", o.len()),
+                    serde_json::Value::Array(a) => format!("array ({} items)", a.len()),
+                    serde_json::Value::String(_) => "string".into(),
+                    serde_json::Value::Number(_) => "number".into(),
+                    serde_json::Value::Bool(_) => "bool".into(),
+                    serde_json::Value::Null => "null".into(),
+                };
+                out.headings.push((1, format!("`{k}` — {shape}")));
+            }
+        }
+        serde_json::Value::Array(a) => {
+            out.headings
+                .push((1, format!("array of {} items", a.len())));
+        }
+        _ => {}
+    }
+}
+
+/// First run of prose: skips frontmatter (already stripped), HTML
+/// comment banners, headings, fences, list markers, and blank lines,
+/// then joins the following non-blank lines up to [`LEAD_MAX_CHARS`].
+fn first_paragraph(body: &str) -> String {
+    let mut buf = String::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !buf.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#')
+            || trimmed.starts_with("<!--")
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("===")
+        {
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(trimmed);
+        if buf.chars().count() >= LEAD_MAX_CHARS {
+            break;
+        }
+    }
+    let mut s: String = buf.chars().take(LEAD_MAX_CHARS).collect();
+    if buf.chars().count() > LEAD_MAX_CHARS {
+        s.push('…');
+    }
+    s
+}
+
+/// Index summary for a freshly-ingested source. Prefers the lead
+/// sentence over the title — an index whose every bullet repeats its
+/// own link text tells the model nothing about what is inside.
+fn ingest_summary(outline: &SourceOutline, alias: &str) -> String {
+    let candidate = if !outline.lead.is_empty() {
+        outline.lead.as_str()
+    } else if !outline.title.is_empty() && outline.title != alias {
+        outline.title.as_str()
+    } else if !outline.headings.is_empty() {
+        return format!(
+            "{} section(s): {}",
+            outline.headings.len(),
+            outline
+                .headings
+                .iter()
+                .take(4)
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else {
+        return "(archived source — no extractable summary)".into();
+    };
+    let mut s: String = candidate.chars().take(160).collect();
+    if candidate.chars().count() > 160 {
+        s.push('…');
+    }
+    s
+}
+
+/// Render the page an ingest creates. Every section is derived from
+/// the source, and the `../sources/<file>` link is a real relative
+/// markdown link — the format the graph view and backlink resolution
+/// already understand, which the old stub's inline-code reference was
+/// not.
+#[allow(clippy::too_many_arguments)]
+fn derive_page_body(
+    alias: &str,
+    file_name: &str,
+    outline: &SourceOutline,
+    origin: crate::kms_sources::Origin,
+    origin_ref: &str,
+    converted_from: Option<&str>,
+    bytes: u64,
+    sha256: &str,
+    today: &str,
+) -> String {
+    let title = if outline.title.trim().is_empty() {
+        alias.replace(['-', '_'], " ")
+    } else {
+        outline.title.clone()
+    };
+    let mut out = format!("# {title}\n\n");
+    out.push_str(&format!(
+        "> Derived from [`sources/{file_name}`](../sources/{file_name}) on {today}. \
+         This page has not been curated yet — replace the body with a synthesis \
+         and drop `status: derived` from the frontmatter when you do.\n\n"
+    ));
+
+    if !outline.lead.is_empty() {
+        out.push_str(&outline.lead);
+        out.push_str("\n\n");
+    }
+
+    if !outline.headings.is_empty() {
+        out.push_str("## Outline of the source\n\n");
+        let base = outline.headings.iter().map(|(l, _)| *l).min().unwrap_or(1);
+        for (level, text) in &outline.headings {
+            let indent = "  ".repeat(level.saturating_sub(base).min(4));
+            out.push_str(&format!("{indent}- {text}\n"));
+        }
+        if outline.headings.len() >= OUTLINE_MAX {
+            out.push_str(&format!(
+                "- _… outline truncated at {OUTLINE_MAX} entries_\n"
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Provenance\n\n");
+    let origin_line = match origin {
+        crate::kms_sources::Origin::Url => format!("- Fetched from <{origin_ref}>\n"),
+        crate::kms_sources::Origin::Pdf => format!("- Extracted from PDF `{origin_ref}`\n"),
+        crate::kms_sources::Origin::Session => format!("- Distilled from session `{origin_ref}`\n"),
+        crate::kms_sources::Origin::Research => format!("- Research fetch: {origin_ref}\n"),
+        _ if origin_ref.is_empty() => String::new(),
+        _ => format!("- Copied from `{origin_ref}`\n"),
+    };
+    out.push_str(&origin_line);
+    out.push_str(&format!(
+        "- Archived at [`sources/{file_name}`](../sources/{file_name})"
+    ));
+    if bytes > 0 {
+        out.push_str(&format!(" · {}", crate::kms_sources::human_bytes(bytes)));
+    }
+    if outline.lines > 0 {
+        out.push_str(&format!(" · {} lines", outline.lines));
+    }
+    out.push('\n');
+    if let Some(from) = converted_from {
+        out.push_str(&format!(
+            "- Converted from `{from}` — the archive is a rendering, not the original bytes\n"
+        ));
+    }
+    if !sha256.is_empty() {
+        out.push_str(&format!("- sha256 `{}`\n", &sha256[..sha256.len().min(16)]));
+    }
+    out.push_str(&format!(
+        "\nSearch inside the full source with \
+         `KmsSearch(pattern: \"…\", scope: \"sources\")`, or read it with \
+         `KmsRead(kind: \"source\", page: \"{file_name}\")`.\n"
+    ));
+    out
+}
+
+/// Notify the BM25 index that a source file changed. Mirrors
+/// [`fire_index_upsert`] for the `sources/` layer.
+fn fire_source_index_upsert(kref: &KmsRef, file_name: &str) {
+    #[cfg(feature = "kms_search_index")]
+    crate::kms_search_index::on_source_mutated(
+        &kref.root,
+        file_name,
+        crate::kms_search_index::Op::Upsert,
+    );
+    #[cfg(not(feature = "kms_search_index"))]
+    let _ = (kref, file_name);
+}
+
+fn fire_source_index_delete(kref: &KmsRef, file_name: &str) {
+    #[cfg(feature = "kms_search_index")]
+    crate::kms_search_index::on_source_mutated(
+        &kref.root,
+        file_name,
+        crate::kms_search_index::Op::Delete,
+    );
+    #[cfg(not(feature = "kms_search_index"))]
+    let _ = (kref, file_name);
 }
 
 /// Copy every *local, relative* image an ingested markdown file
@@ -838,6 +2112,15 @@ fn mark_dependent_pages_stale(kref: &KmsRef, changed_alias: &str) -> Result<usiz
         Err(_) => return Ok(0),
     };
     let today = crate::usage::today_str();
+    // A research note cites by registry index (`sources: [3, 7]`), not by
+    // alias, so the alias has to be looked up there too. Without this no
+    // page written by `/research` was ever marked stale.
+    let indices: Vec<String> = crate::research::registry::SourceRegistry::load(kref)
+        .meta()
+        .into_iter()
+        .filter(|(_, _, url)| crate::research::kms_writer::url_to_filename(url) == changed_alias)
+        .map(|(i, _, _)| i.to_string())
+        .collect();
     let mut count = 0usize;
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
@@ -863,13 +2146,17 @@ fn mark_dependent_pages_stale(kref: &KmsRef, changed_alias: &str) -> Result<usiz
             Some(s) => s.clone(),
             None => continue,
         };
-        let mentions = sources_field
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .any(|s| s.trim() == changed_alias);
+        let mentions = sources_entries(&sources_field)
+            .into_iter()
+            .any(|s| s == changed_alias || indices.iter().any(|i| i == s));
         if !mentions {
             continue;
         }
-        fm.insert("updated".into(), today.clone());
+        // Not `updated:` — nothing about the page was updated, and bumping
+        // it made the stalest pages sort as the freshest. `stale_since:`
+        // keeps the first date: that is how long the debt has stood.
+        fm.entry("stale_since".into())
+            .or_insert_with(|| today.clone());
         let mut new_body = body;
         if !new_body.ends_with('\n') {
             new_body.push('\n');
@@ -878,7 +2165,7 @@ fn mark_dependent_pages_stale(kref: &KmsRef, changed_alias: &str) -> Result<usiz
             "\n> ⚠ STALE: source `{changed_alias}` was re-ingested on {today}. Refresh this page.\n"
         ));
         let serialized = write_frontmatter(&fm, &new_body);
-        if std::fs::write(&path, serialized.as_bytes()).is_ok() {
+        if write_file(&path, serialized.as_bytes()).is_ok() {
             count += 1;
         }
     }
@@ -952,6 +2239,17 @@ pub fn scan_stale_markers(kref: &KmsRef) -> Result<Vec<StaleEntry>> {
 /// running `ingest()` against it. The HTML→markdown conversion is
 /// out of scope — we save the raw response. Pages can be cleaned up
 /// by the LLM via KmsWrite.
+/// Whether a fetched body is a PDF (dev-plan/64 P4.8).
+///
+/// The header decides where it says anything useful. The magic bytes
+/// are the fallback, because a good share of servers hand a paper over
+/// as `application/octet-stream` or with no type at all — and getting
+/// this wrong is not a cosmetic miss: the body would be decoded as
+/// UTF-8 and archived as mush no reader or search index can use.
+fn looks_like_pdf(content_type: &str, body: &[u8]) -> bool {
+    content_type.contains("pdf") || body.starts_with(b"%PDF-")
+}
+
 pub async fn ingest_url(
     kref: &KmsRef,
     url: &str,
@@ -976,8 +2274,10 @@ pub async fn ingest_url(
         )));
     }
 
-    let client = reqwest::Client::builder()
+    crate::net_guard::guard(url).await.map_err(Error::Tool)?;
+    let client = crate::net_guard::guarded_client_builder()
         .timeout(std::time::Duration::from_secs(30))
+        .user_agent(crate::version::WEB_USER_AGENT)
         .build()
         .map_err(|e| Error::Tool(format!("http client: {e}")))?;
     let resp = client
@@ -991,24 +2291,227 @@ pub async fn ingest_url(
             resp.status().as_u16()
         )));
     }
-    let body = resp
-        .text()
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    // Bytes, not text: a PDF decoded as UTF-8 is unrecoverable, and the
+    // decision about what this *is* has to come before the decoding.
+    let raw = resp
+        .bytes()
         .await
         .map_err(|e| Error::Tool(format!("read body: {e}")))?;
+
+    // dev-plan/64 P4.8: a URL that serves a PDF is a PDF. This branch
+    // did not exist, so `resp.text()` ran over the binary and archived
+    // lossy mush as `sources/<alias>.md` — reachable from the GUI's URL
+    // field since P5.3, and the commonest shape of a link to a paper.
+    // The header decides, with the magic bytes as the fallback for a
+    // server that says `application/octet-stream`.
+    if looks_like_pdf(&content_type, &raw) {
+        let tmp = std::env::temp_dir().join(format!("kms-url-{alias_clean}.pdf"));
+        std::fs::write(&tmp, &raw)
+            .map_err(|e| Error::Tool(format!("stage {}: {e}", tmp.display())))?;
+        let out = ingest_pdf(kref, &tmp, Some(&alias_clean), force, Some(url)).await;
+        let _ = std::fs::remove_file(&tmp);
+        return out;
+    }
+    let body = String::from_utf8_lossy(&raw).into_owned();
+
+    // Archive readable Markdown, not tag soup. Pre-fix this wrote the
+    // response bytes verbatim into `sources/<alias>.md`, so every web
+    // ingest produced a `<!doctype html>` blob: unreadable in the
+    // viewer, worthless as a search document, and the index summary
+    // became whatever the first line of the HTML happened to be.
+    let is_html = content_type.contains("html")
+        || (content_type.is_empty() && crate::html_md::looks_like_html(&body));
+    let (title, content, converted_from) = if is_html {
+        let (title, md) = crate::html_md::convert(&body);
+        let converted = if content_type.is_empty() {
+            "text/html".to_string()
+        } else {
+            content_type.clone()
+        };
+        (title, md, Some(converted))
+    } else {
+        (String::new(), body, None)
+    };
 
     // Stage to a tempfile with a markdown extension so the existing
     // ingest path accepts it.
     let tmp_dir = std::env::temp_dir();
     let tmp_path = tmp_dir.join(format!("kms-url-{alias_clean}.md"));
-    let banner = format!(
-        "<!-- fetched from {url} on {} -->\n",
-        crate::usage::today_str()
-    );
-    std::fs::write(&tmp_path, format!("{banner}{body}").as_bytes())
+    let mut fm = std::collections::BTreeMap::new();
+    fm.insert("type".to_string(), "source".to_string());
+    fm.insert("source_url".to_string(), url.to_string());
+    fm.insert("fetched".to_string(), crate::usage::today_str());
+    if !title.is_empty() {
+        fm.insert("title".to_string(), title);
+    }
+    if let Some(ct) = &converted_from {
+        fm.insert("converted_from".to_string(), ct.clone());
+    }
+    let staged = write_frontmatter(&fm, &content);
+    std::fs::write(&tmp_path, staged.as_bytes())
         .map_err(|e| Error::Tool(format!("stage {}: {e}", tmp_path.display())))?;
-    let result = ingest(kref, &tmp_path, Some(&alias_clean), force);
+    let result = ingest_with_origin(
+        kref,
+        &tmp_path,
+        Some(&alias_clean),
+        force,
+        crate::kms_sources::Origin::Url,
+        url,
+        converted_from.as_deref(),
+    );
     let _ = std::fs::remove_file(&tmp_path);
     result
+}
+
+/// Outcome of a directory ingest.
+#[derive(Debug, Default)]
+pub struct BulkIngestResult {
+    pub ingested: Vec<String>,
+    /// `(path, reason)` for files that were skipped or failed.
+    pub skipped: Vec<(String, String)>,
+    pub images_copied: usize,
+}
+
+impl BulkIngestResult {
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} file(s) ingested", self.ingested.len());
+        if self.images_copied > 0 {
+            s.push_str(&format!(", {} image(s) localized", self.images_copied));
+        }
+        if !self.skipped.is_empty() {
+            s.push_str(&format!(", {} skipped", self.skipped.len()));
+        }
+        s
+    }
+}
+
+/// Ingest every supported file under a directory.
+///
+/// A KMS is normally seeded from a folder of notes, a docs tree, or an
+/// export — and the only ingest surface was one file per invocation, so
+/// that meant either a shell loop or giving up. Recurses (bounded),
+/// derives each alias from the file's path so `api/auth.md` and
+/// `web/auth.md` don't collide on `auth`, and never aborts the batch
+/// for one bad file.
+pub fn ingest_dir(kms: &KmsRef, dir: &Path, force: bool) -> Result<BulkIngestResult> {
+    ensure_writable(kms)?;
+    let meta = std::fs::metadata(dir)
+        .map_err(|e| Error::Tool(format!("cannot stat '{}': {e}", dir.display())))?;
+    if !meta.is_dir() {
+        return Err(Error::Tool(format!(
+            "'{}' is not a directory — use the single-file ingest",
+            dir.display()
+        )));
+    }
+    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut result = BulkIngestResult::default();
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_ingestable(&root, 0, &mut files, &mut result);
+    files.sort();
+
+    // One index rebuild for the whole batch, not one per file.
+    let _batch = IndexBatch::new(kms);
+    for path in files {
+        let alias = alias_from_relative(&root, &path);
+        match ingest(kms, &path, Some(&alias), force) {
+            Ok(r) => {
+                result.images_copied += r.images_copied;
+                result.ingested.push(r.alias);
+            }
+            Err(e) => result
+                .skipped
+                .push((path.display().to_string(), e.to_string())),
+        }
+    }
+    Ok(result)
+}
+
+/// Depth limit for [`ingest_dir`]. Deep enough for a docs tree,
+/// shallow enough that pointing it at a home directory by accident
+/// doesn't walk the world.
+const INGEST_DIR_MAX_DEPTH: usize = 6;
+/// Ceiling on files per directory ingest, so one command can't fill a
+/// KMS with thousands of derived pages.
+const INGEST_DIR_MAX_FILES: usize = 500;
+
+fn collect_ingestable(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    result: &mut BulkIngestResult,
+) {
+    if depth > INGEST_DIR_MAX_DEPTH || out.len() >= INGEST_DIR_MAX_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= INGEST_DIR_MAX_FILES {
+            result.skipped.push((
+                dir.display().to_string(),
+                format!("file cap {INGEST_DIR_MAX_FILES} reached"),
+            ));
+            return;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_ingestable(&path, depth + 1, out, result);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if INGEST_EXTENSIONS.iter().any(|e| *e == ext) {
+            out.push(path);
+        }
+    }
+}
+
+/// `docs/api/auth.md` under root `docs` → `api-auth`. Path-derived so
+/// same-named files in sibling directories stay distinct instead of
+/// colliding on the bare stem.
+fn alias_from_relative(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts: Vec<String> = rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty() && s != ".")
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(stem) = rel.file_stem().and_then(|s| s.to_str()) {
+        parts.push(stem.to_string());
+    }
+    let joined = parts.join("-");
+    let cleaned = sanitize_alias(&joined);
+    if cleaned.is_empty() {
+        "page".into()
+    } else {
+        cleaned
+    }
 }
 
 /// M6.25 BUG #8: ingest a PDF by extracting text via pdftotext
@@ -1020,6 +2523,11 @@ pub async fn ingest_pdf(
     pdf_path: &Path,
     alias: Option<&str>,
     force: bool,
+    // `origin_url`: where the PDF really came from, when that is not the
+    // path being read. A URL ingest stages the download in a temp file,
+    // and the temp path is of no use to anyone who later asks where a
+    // claim came from (dev-plan/64 P4.8).
+    origin_url: Option<&str>,
 ) -> Result<IngestResult> {
     let resolved_alias = alias.map(String::from).unwrap_or_else(|| {
         pdf_path
@@ -1034,43 +2542,39 @@ pub async fn ingest_pdf(
             "alias derived from PDF is empty — pass --alias"
         )));
     }
-    // Run pdftotext in a blocking task — same shape PdfReadTool uses.
-    let pdf_owned = pdf_path.to_path_buf();
-    let extracted = tokio::task::spawn_blocking(move || -> Result<String> {
-        let output = std::process::Command::new("pdftotext")
-            .args(["-layout", "-enc", "UTF-8"])
-            .arg(&pdf_owned)
-            .arg("-") // stdout
-            .output()
-            .map_err(|e| Error::Tool(format!("pdftotext (is poppler installed?): {e}")))?;
-        if !output.status.success() {
-            return Err(Error::Tool(format!(
-                "pdftotext exited {}: {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    })
-    .await
-    .map_err(|e| Error::Tool(format!("pdftotext join: {e}")))??;
-
-    // Apply the SAME Thai repair PdfReadTool uses — `pdftotext -layout`
-    // orphans Thai vowel/tone marks behind spaces, and without this the
-    // ingested page keeps that fragmentation. (Pre-fix this path copied the
-    // pdftotext call but not the normalization step.)
-    let extracted = crate::tools::pdf_read::normalize_thai_spacing(&extracted);
+    // Extraction and the Thai repair travel together in one function
+    // now. They used to be a copy here that carried the first and not
+    // the second, which is how an ingested Thai paper kept the
+    // vowel/tone fragmentation `-layout` introduces.
+    let extracted = crate::tools::pdf_read::extract_text(pdf_path, None, None).await?;
 
     let tmp_dir = std::env::temp_dir();
     let tmp_path = tmp_dir.join(format!("kms-pdf-{alias_clean}.md"));
-    let banner = format!(
-        "<!-- extracted from PDF '{}' on {} -->\n",
-        pdf_path.display(),
-        crate::usage::today_str(),
-    );
-    std::fs::write(&tmp_path, format!("{banner}{extracted}").as_bytes())
+    let origin_ref = match origin_url {
+        Some(u) => u.to_string(),
+        None => pdf_path
+            .canonicalize()
+            .unwrap_or_else(|_| pdf_path.to_path_buf())
+            .display()
+            .to_string(),
+    };
+    let mut fm = std::collections::BTreeMap::new();
+    fm.insert("type".to_string(), "source".to_string());
+    fm.insert("source_pdf".to_string(), origin_ref.clone());
+    fm.insert("extracted".to_string(), crate::usage::today_str());
+    fm.insert("converted_from".to_string(), "application/pdf".to_string());
+    let staged = write_frontmatter(&fm, &extracted);
+    std::fs::write(&tmp_path, staged.as_bytes())
         .map_err(|e| Error::Tool(format!("stage {}: {e}", tmp_path.display())))?;
-    let result = ingest(kref, &tmp_path, Some(&alias_clean), force);
+    let result = ingest_with_origin(
+        kref,
+        &tmp_path,
+        Some(&alias_clean),
+        force,
+        crate::kms_sources::Origin::Pdf,
+        &origin_ref,
+        Some("application/pdf"),
+    );
     let _ = std::fs::remove_file(&tmp_path);
     result
 }
@@ -1111,31 +2615,6 @@ pub fn sanitize_alias(raw: &str) -> String {
     cleaned.trim_matches('_').to_string()
 }
 
-/// First non-empty line of the just-copied file, trimmed to 80 chars.
-/// Leading markdown `#` / `-` / `*` / `>` markers are stripped so the
-/// summary reads as a snippet, not as heading syntax inside the index
-/// bullet. Returns "(empty)" for empty files.
-fn first_summary_line(target: &Path) -> String {
-    let text = match std::fs::read_to_string(target) {
-        Ok(t) => t,
-        Err(_) => return "(binary or unreadable)".into(),
-    };
-    for line in text.lines() {
-        let stripped = line.trim_start_matches(|c: char| {
-            c == '#' || c == '-' || c == '*' || c == '>' || c.is_whitespace()
-        });
-        let trimmed = stripped.trim();
-        if !trimmed.is_empty() {
-            let mut s: String = trimmed.chars().take(80).collect();
-            if trimmed.chars().count() > 80 {
-                s.push('…');
-            }
-            return s;
-        }
-    }
-    "(empty)".into()
-}
-
 // `append_index_entry` + `append_log_entry` removed in M6.25 — the
 // new `update_index_for_write` and `append_log_header` (defined
 // below in the BUG #1 + #7 sections) replace them with the
@@ -1152,96 +2631,89 @@ fn first_summary_line(target: &Path) -> String {
 /// nothing.
 pub fn system_prompt_section(active: &[String]) -> String {
     let mut parts = Vec::new();
+    let mut traits = VaultTraits::default();
     for name in active {
         let Some(kref) = resolve(name) else { continue };
 
-        // M6.25 BUG #5: pull SCHEMA.md into the prompt. Pre-fix the
-        // schema sat on disk but the LLM never saw it, so the "wiki
-        // maintainer" affordance had no instructions to follow. Cap
-        // by line count to keep prompt bounded.
+        // A schema the owner wrote is an instruction; the one every KMS
+        // is created with is not — what it says about page shape is in
+        // `KmsWrite`'s own description, and it cost 1.3 KB per attached
+        // base on every request. `KmsRead(kind: "schema")` still reads it.
         let schema = read_text_capped(&kref.schema_path(), 100, 5000);
-        // Categorized index — supersedes the raw index.md when pages
-        // have frontmatter. Falls back to raw index.md for legacy
-        // KMSes that haven't adopted frontmatter.
-        let index_section = render_index_section(&kref);
-
         let mut block = format!("## KMS: {name} ({scope})\n", scope = kref.scope.as_str());
-        if !schema.trim().is_empty() {
+        if !schema.trim().is_empty() && schema.trim() != SCHEMA_TEMPLATE.trim() {
             block.push_str(&format!("\n### Schema\n{}\n", schema.trim()));
         }
-        block.push_str(&format!("\n### Index\n{index_section}\n"));
-        // Per-KMS `### Tools` subsection removed (audit finding B): the
-        // tool signatures don't vary by KMS, only the `kms: "<name>"`
-        // argument does — duplicating ~250 bytes per attached KMS was
-        // pure waste. Tool reference is now globalised once near the
-        // top of the section below.
+        let (header, t) = index_header_with(&kref);
+        traits.provenance_pages |= t.provenance_pages;
+        traits.raw_layer |= t.raw_layer;
+        block.push_str(&format!("\n{header}\n"));
         parts.push(block);
     }
     if parts.is_empty() {
-        String::new()
-    } else {
-        // M6.39.5: strong-imperative wording. Pre-fix the prelude said
-        // "consult them before answering when the user's question
-        // overlaps" — soft enough that models routinely answered from
-        // training data even when the index's per-page summaries
-        // clearly matched the user's question. This rewrite uses
-        // numbered MUST procedure + explicit "do not skip" + framing
-        // skipped lookups as a correctness bug. Reader/maintainer
-        // framing kept (still useful) but moved below the consultation
-        // procedure so the directive lands first.
-        //
-        // Audit finding B (globalised KMS tool reference): the per-KMS
-        // tools subsection was identical across every attached KMS
-        // bar the `name` argument. Render once here, point each KMS
-        // block at it — saves ~200 bytes per additional KMS attached.
-        format!(
-            "# Active knowledge bases (CONSULT BEFORE ANSWERING)\n\n\
-             The following KMS are attached to this conversation. They contain \
-             research, notes, and entity pages curated specifically for this project.\n\n\
-             **MANDATORY consultation procedure.** For ANY user message whose subject \
-             could plausibly appear in the index below, your FIRST action MUST be \
-             a tool call sequence — BEFORE composing any prose response:\n\n\
-             1. Call `KmsSearch(kms: \"<name>\", pattern: \"<keyword>\")` with 1-3 keyword \
-             stems from the user's message. KMS uses plain grep, so romanizations or \
-             English keywords work for non-English questions (e.g. user asks in Thai \
-             about \"llm-wiki\" → search `pattern: \"llm-wiki\"` or `\"llm wiki\"`).\n\
-             2. For each matching page, call `KmsRead(kms: \"<name>\", page: \"<page-stem>\")` \
-             to read full content.\n\
-             3. ONLY THEN compose your answer, citing KMS pages inline as `(see KMS: <name>/<page>)`.\n\n\
-             Do NOT skip steps 1-2 because the question seems familiar from training data. \
-             KMS content is authoritative for any topic it covers — the user populated the KMS \
-             specifically to override generic answers. Answering without KMS lookup when the \
-             index suggests relevance is a correctness bug, not a shortcut.\n\n\
-             **Prefer canonical topic pages.** When matches include both a topic page (named for \
-             the subject, e.g. `welsh-corgi`) and a session-digest or audit page (named `sess-…` \
-             or `dream-…`), read the **topic page** — it's the curated, merged answer. Digests \
-             and `dream-…` logs are provenance/audit, not the canonical source; consult them only \
-             to trace where a fact came from.\n\n\
-             If `KmsSearch` returns no hits AND the index lists nothing matching the user's \
-             topic, fall back to training-data knowledge — but say so explicitly (\"the KMS \
-             has nothing on this; answering from general knowledge\").\n\n\
-             **KMS before the web; write back after.** When a question would otherwise send you \
-             to `WebSearch` / `WebFetch`, search the KMS FIRST (steps 1-2) — re-searching the web \
-             for something the KMS already covers wastes the user's effort and ignores knowledge \
-             they deliberately saved. If the KMS lacks it and you do gather it from the web, \
-             **write the findings back** with `KmsWrite` (a canonical page named by topic) before \
-             you finish, so the next session answers from the KMS instead of searching again. \
-             That write-back is how the KMS compounds — skipping it means re-doing the same \
-             research forever.\n\n\
-             You are both reader AND maintainer: file new findings via `KmsWrite`, update \
-             entity pages when sources contradict them, and run `/kms lint <name>` \
-             periodically.\n\n\
-             ## KMS tools (apply to every KMS below — substitute the `kms:` argument)\n\n\
-             - `KmsRead(kms: \"<name>\", page: \"<page>\")` — read one page\n\
-             - `KmsSearch(kms: \"<name>\", pattern: \"...\")` — grep across pages\n\
-             - `KmsWrite(kms: \"<name>\", page: \"<page>\", content: \"...\")` — create or replace a page (the tool auto-injects the `# {{title}}` / `Description:` / `---` block when your body doesn't already start with a `# heading`; just write `title:` + `topic:` in YAML frontmatter and the body)\n\
-             - `KmsAppend(kms: \"<name>\", page: \"<page>\", content: \"...\")` — append to a page\n\
-             - `KmsDelete(kms: \"<name>\", page: \"<page>\")` — remove a page (last resort; prefer `KmsWrite` to merge or supersede)\n\
-             - `KmsCreate(kms: \"<name>\", scope: \"project|user\")` — bootstrap a new KMS (idempotent)\n\n\
-             Page frontmatter conventions per KMS appear in its `### Schema` subsection.\n\n{}",
-            parts.join("\n\n")
-        )
+        return String::new();
     }
+    // M6.39.5: the numbered MUST procedure, "do not skip" and the no-hits
+    // sentence are what stopped models answering from training data with
+    // an on-topic base attached; they are pinned by a test. dev-plan/64
+    // P2.2 cut everything around them that a tool description already
+    // says, and explains a kind of page only to a base that has one.
+    let mut out = String::from(
+        "# Active knowledge bases (CONSULT BEFORE ANSWERING)\n\n\
+         The user curated the knowledge bases below for this project. On any topic \
+         they cover they are authoritative over your training data.\n\n\
+         **MANDATORY procedure.** When a message's subject could plausibly fall under \
+         what a base below covers, your FIRST action is tool calls, before any prose:\n\n\
+         1. `KmsSearch(kms: \"<name>\", query: \"<1-3 keywords>\")` — keywords in the \
+         language the pages are written in; a page matches only words it contains, so a \
+         translated or romanized keyword finds nothing. Thai, Chinese and Japanese work \
+         as written, and any part of a word matches. Slugs are searchable; if a slug or \
+         title below already looks right, read that page directly. `pattern:` is for an \
+         exact shape only (a regex, an identifier).\n\
+         2. `KmsRead(kms: \"<name>\", page: \"<slug>\")` for each page that matches.\n\
+         3. Only then answer, citing pages inline as `(see KMS: <name>/<page>)`.\n\n\
+         Do NOT skip steps 1-2 because the question seems familiar — answering without a \
+         lookup when a base looks relevant is a correctness bug, not a shortcut. A long \
+         base lists only some of its pages, so a missing name proves nothing: search. If \
+         the search finds nothing, fall back to training-data knowledge and say so (\"the \
+         KMS has nothing on this; answering from general knowledge\"). Having searched is \
+         what earns that sentence.\n\n\
+         A `<system-reminder>` on the user's message naming KMS pages is the result of \
+         that search already run for you: read those pages before answering.\n\n\
+         **KMS before the web; write back after.** Search the KMS before `WebSearch` / \
+         `WebFetch`. What you do learn from the web, file with `KmsWrite` (a page named \
+         for its topic) before you finish, so the next session answers from the KMS. You \
+         maintain these bases as well as read them: `KmsEdit` changes part of a page \
+         (prefer it to rewriting one), `KmsAppend` adds to it, `KmsCreate` starts a new base, and `KmsDelete` is a last resort — prefer \
+         `KmsWrite` to merge or supersede. **Never change a base silently:** in the \
+         same reply, tell the user which page you wrote and what changed — and never \
+         say you wrote something until the tool call has returned.\n\n",
+    );
+    if traits.provenance_pages {
+        out.push_str(
+            "**Prefer topic pages.** A page named for its subject is the curated answer. \
+             `sess-…` and `dream-…` pages are provenance and audit: read them only to \
+             trace where a fact came from.\n\n",
+        );
+    }
+    if traits.raw_layer {
+        out.push_str(
+            "**Two layers.** `pages/` are curated; `sources/` are the raw documents they \
+             were built from, and search covers both, labelling each hit. A page marked \
+             _(derived — uncurated)_ has not been written up: read its **source** \
+             (`KmsRead(kind: \"source\")`) and prefer writing the page up over answering \
+             from training data. An **uncited** source in `KmsRead(kind: \"index\")` is \
+             material to mine before searching the web for the same thing.\n\n",
+        );
+    }
+    out.push_str(&parts.join("\n\n"));
+    out
+}
+
+/// A base's `SCHEMA.md`, for `KmsRead(kind: "schema")`. Never follows a
+/// symlink, and is bounded like everything else a tool returns.
+pub fn read_schema(kref: &KmsRef) -> String {
+    read_text_capped(&kref.schema_path(), 200, 8_000)
 }
 
 /// Read a text file, cap by lines and bytes for prompt safety.
@@ -1264,22 +2736,117 @@ fn read_text_capped(path: &Path, max_lines: usize, max_bytes: usize) -> String {
     )
 }
 
-/// M6.25 BUG #6: render index as categorized markdown when pages have
-/// frontmatter `category:`. Falls back to the raw index.md (capped)
-/// when no frontmatter has been adopted yet — preserves backwards
-/// compat with pre-M6.25 KMSes.
-fn render_index_section(kref: &KmsRef) -> String {
-    use std::collections::BTreeMap;
+// `render_index_section` lived here: the categorised page list, rendered
+// straight into the system prompt. `full_index` is the same rendering,
+// reached through `KmsRead(kind: "index")` instead of paid for on every
+// turn. The legacy `raw_index_capped` fallback for KMSes with no
+// frontmatter moved in there too.
 
-    let pages_dir = kref.pages_dir();
-    let entries = match std::fs::read_dir(&pages_dir) {
-        Ok(e) => e,
-        Err(_) => return raw_index_capped(kref),
+/// One row of the index, gathered from a page's own frontmatter+body.
+#[derive(Clone)]
+struct IndexEntry {
+    stem: String,
+    /// Frontmatter `title:`, empty when absent. A research-built vault
+    /// has English slugs and Thai titles, so the title is often the only
+    /// part of a row a reader — or the model — recognises.
+    title: String,
+    category: String,
+    summary: String,
+    derived: bool,
+}
+
+/// What the scanners need from one page, parsed once per version of it.
+struct ParsedPage {
+    entry: IndexEntry,
+    updated: String,
+    /// `status:` when it marks the page as unfinished; empty otherwise.
+    status: String,
+    /// Outbound `[[links]]` and `pages/x.md` links, as `outbound_page_links`
+    /// reports them.
+    links: Vec<String>,
+}
+
+/// dev-plan/64 P3.3: read and parse a page only when it has changed.
+///
+/// Every `KmsRead` builds the backlink map, which read and parsed every
+/// page in the vault to find the few that link here; every system-prompt
+/// build walked them three times for the index header. On a 47-page vault
+/// that is 47 file reads and frontmatter parses per tool call, and it grows
+/// with the vault. A file's (mtime, length) says whether it changed, so a
+/// scan is now one `stat` per page. External edits — Obsidian, git, another
+/// agent — change one of the two and are picked up the same way.
+///
+/// In memory only, shared by every KMS in the process, and emptied when it
+/// outgrows [`PAGE_CACHE_MAX`] rather than tracking what is least used.
+fn parsed_page(path: &Path, stem: &str) -> Option<std::sync::Arc<ParsedPage>> {
+    type Key = (std::time::SystemTime, u64, u64);
+    const PAGE_CACHE_MAX: usize = 20_000;
+    static CACHE: std::sync::Mutex<
+        Option<std::collections::HashMap<PathBuf, (Key, std::sync::Arc<ParsedPage>)>>,
+    > = std::sync::Mutex::new(None);
+
+    let meta = std::fs::metadata(path).ok()?;
+    // Every write here replaces the file (`write_file`), so on unix the
+    // inode changes even when a same-length edit lands inside one tick of a
+    // coarse mtime.
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    let key: Key = (meta.modified().ok()?, meta.len(), ino);
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, page)) = guard.as_ref().and_then(|m| m.get(path)) {
+            if *k == key {
+                return Some(page.clone());
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (fm, body) = parse_frontmatter(&raw);
+    let page = std::sync::Arc::new(ParsedPage {
+        entry: IndexEntry {
+            stem: stem.to_string(),
+            title: fm
+                .get("title")
+                .map(|t| t.trim().trim_matches('"').to_string())
+                .unwrap_or_default(),
+            category: fm
+                .get("category")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "uncategorized".into()),
+            summary: page_summary(&fm, &body, stem),
+            derived: fm.get("status").map(|s| s.trim()) == Some("derived"),
+        },
+        updated: fm.get("updated").cloned().unwrap_or_default(),
+        status: fm
+            .get("status")
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| matches!(s.as_str(), "researching" | "derived" | "failed"))
+            .unwrap_or_default(),
+        links: outbound_page_links(&raw),
+    });
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= PAGE_CACHE_MAX {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (key, page.clone()));
+    Some(page)
+}
+
+/// Walk `pages/` and describe every page. This is the single reader
+/// behind both the on-disk `index.md` and the prompt block — before,
+/// `update_index_for_write` appended bullets to `index.md` in write
+/// order while the prompt rebuilt a categorised list from frontmatter
+/// and ignored `index.md` entirely, so the human and the model were
+/// reading two different, diverging indexes.
+fn scan_index_entries(kref: &KmsRef) -> Vec<IndexEntry> {
+    let Ok(entries) = std::fs::read_dir(kref.pages_dir()) else {
+        return Vec::new();
     };
-
-    let mut by_category: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut any_frontmatter = false;
-    let mut total_pages = 0usize;
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() || !ft.is_file() {
@@ -1289,51 +2856,500 @@ fn render_index_section(kref: &KmsRef) -> String {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        total_pages += 1;
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
         if stem.is_empty() {
             continue;
         }
-        let body = std::fs::read_to_string(&path).unwrap_or_default();
-        let (fm, rest) = parse_frontmatter(&body);
-        let summary = first_meaningful_line(&rest);
-        if let Some(cat) = fm.get("category").cloned() {
-            any_frontmatter = true;
-            by_category.entry(cat).or_default().push((stem, summary));
-        } else {
-            by_category
-                .entry("uncategorized".into())
-                .or_default()
-                .push((stem, summary));
+        if let Some(page) = parsed_page(&path, stem) {
+            out.push(page.entry.clone());
         }
     }
+    out.sort_by(|a, b| a.category.cmp(&b.category).then(a.stem.cmp(&b.stem)));
+    out
+}
 
-    if !any_frontmatter {
-        return raw_index_capped(kref);
-    }
-
-    let mut out = String::new();
-    let mut shown = 0usize;
-    let cap = crate::memory::MEMORY_INDEX_MAX_LINES;
-    for (cat, mut pages) in by_category {
-        pages.sort();
-        out.push_str(&format!("\n**{cat}**\n"));
-        for (stem, summary) in pages {
-            if shown >= cap {
-                out.push_str(&format!(
-                    "\n_… index truncated at {cap} entries (total: {total_pages})_\n"
-                ));
-                return out;
-            }
-            out.push_str(&format!("- [{stem}](pages/{stem}.md) — {summary}\n"));
-            shown += 1;
+/// The whole page list, for `KmsRead(kind: "index")`.
+///
+/// This is what [`index_header`] stopped injecting. Bounded the same way
+/// the injected copy was, so asking for it cannot blow the context
+/// either — a base past the cap says so rather than trailing off.
+pub fn full_index(kref: &KmsRef) -> String {
+    let entries = scan_index_entries(kref);
+    if entries.is_empty() {
+        // A KMS whose pages carry no frontmatter scans to nothing here;
+        // its hand-written `index.md` is all it has.
+        let raw = raw_index_capped(kref);
+        if raw.trim() == "(empty index)" {
+            return format!("KMS '{}' has no pages yet.\n", kref.name);
         }
+        return raw;
+    }
+    let mut out = format!("# {} — {} page(s)\n", kref.name, entries.len());
+    out.push_str(&render_page_index(
+        &entries,
+        crate::memory::MEMORY_INDEX_MAX_LINES,
+    ));
+    out.push_str(&crate::kms_sources::render_index_block(kref, 40));
+    // The entry cap above bounds rows, and a row of Thai is three bytes a
+    // character: 200 pages came to ~80 KB. Bytes are what context costs.
+    if out.len() > FULL_INDEX_MAX_BYTES {
+        let mut cut = FULL_INDEX_MAX_BYTES;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = out[..cut].rfind('\n') {
+            cut = nl;
+        }
+        out.truncate(cut);
+        out.push_str(&format!(
+            "\n… index cut at {} KB — the rest is reachable with KmsSearch.\n",
+            FULL_INDEX_MAX_BYTES / 1024
+        ));
     }
     out
+}
+
+const FULL_INDEX_MAX_BYTES: usize = 16 * 1024;
+
+/// What a KMS announces about itself in the system prompt.
+///
+/// The whole page list used to go in — 15.5 KB for a 39-page base, on
+/// every turn, capped by entry count rather than bytes so a 200-page
+/// base would have injected around 80 KB per attached KMS. It bought
+/// nothing the procedure needs: that procedure is already search-first
+/// (`KmsSearch`, then `KmsRead`), and the list served only to tell the
+/// model whether this base is worth searching at all. A few lines say
+/// that as well as a few hundred, and `KmsRead(kind: "index")` hands
+/// over the full list to a model that decides it wants one.
+///
+/// What must survive the cut is the relevance trigger: how big the base
+/// is, what it is about, and what its categories are. The failure this
+/// guards against is a model answering from training data because it
+/// never realised the base was on topic — which is the failure M6.39.5
+/// was written for, and why the imperative prelude around this stays.
+#[cfg(test)]
+fn index_header(kref: &KmsRef) -> String {
+    index_header_with(kref).0
+}
+
+/// What a base contains that the prelude only needs to explain when it is
+/// there.
+#[derive(Default, Clone, Copy)]
+struct VaultTraits {
+    /// `sess-…` / `dream-…` pages: provenance and audit, not answers.
+    provenance_pages: bool,
+    /// Archived sources, or pages nobody has written up yet.
+    raw_layer: bool,
+}
+
+fn index_header_with(kref: &KmsRef) -> (String, VaultTraits) {
+    let entries = scan_index_entries(kref);
+    let sources = list_sources(kref).len();
+    let derived = entries.iter().filter(|e| e.derived).count();
+    let traits = VaultTraits {
+        provenance_pages: entries
+            .iter()
+            .any(|e| e.stem.starts_with("sess-") || e.stem.starts_with("dream-")),
+        raw_layer: sources > 0 || derived > 0,
+    };
+    let mut out = format!(
+        "{} page(s){}, {sources} archived source(s).\n",
+        entries.len(),
+        if derived > 0 {
+            format!(" ({derived} uncurated)")
+        } else {
+            String::new()
+        }
+    );
+    // The entry page is the one a reader lands on, so its summary is
+    // the closest thing a KMS has to a statement of what it covers.
+    if let Some(entry) = entry_page(kref) {
+        if let Some(e) = entries.iter().find(|e| e.stem == entry) {
+            let about = strip_wikilink_syntax(e.summary.trim());
+            if !about.is_empty() {
+                out.push_str(&format!("About: {about}\n"));
+            }
+        }
+    }
+    let mut cats: Vec<&str> = entries
+        .iter()
+        .map(|e| e.category.as_str())
+        .filter(|c| *c != "uncategorized")
+        .collect();
+    cats.sort_unstable();
+    cats.dedup();
+    if !cats.is_empty() {
+        out.push_str(&format!("Categories: {}\n", cats.join(", ")));
+    }
+
+    // Every page by name, no summaries. Search cannot yet be trusted to
+    // find a Thai page (dev-plan/64 §1: ~35% of pages containing the
+    // query are missed), so until it can, the prompt has to be able to
+    // name each one. Names are roughly a tenth of the bytes the
+    // summaries were, and the list stops at a byte budget — never at a
+    // count, which for Thai titles at three bytes a character is no
+    // bound at all — saying how many it left out.
+    if !entries.is_empty() {
+        out.push_str("Pages (`slug — title`):\n");
+        let mut used = 0usize;
+        let mut shown = 0usize;
+        for e in &entries {
+            let row = if e.title.is_empty() || e.title == e.stem {
+                format!("- {}\n", e.stem)
+            } else {
+                format!("- {} — {}\n", e.stem, e.title)
+            };
+            if used + row.len() > HEADER_PAGE_LIST_BYTES {
+                break;
+            }
+            used += row.len();
+            shown += 1;
+            out.push_str(&row);
+        }
+        if shown < entries.len() {
+            out.push_str(&format!(
+                "… and {} more — not listed is not the same as not there.\n",
+                entries.len() - shown
+            ));
+        }
+    }
+    out.push_str("One-line summaries for all of them: `KmsRead(kms: \"…\", kind: \"index\")`.\n");
+    (out, traits)
+}
+
+/// Byte budget for the page-name list in [`index_header`].
+const HEADER_PAGE_LIST_BYTES: usize = 3_000;
+
+/// `[[slug|shown]]` → `shown`, `[[slug]]` → `slug`. For text that is
+/// about to be read as prose rather than rendered.
+fn strip_wikilink_syntax(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find("[[") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        match after.find("]]") {
+            Some(close) => {
+                let inner = &after[..close];
+                out.push_str(
+                    inner
+                        .rsplit_once('|')
+                        .map(|(_, shown)| shown)
+                        .unwrap_or(inner),
+                );
+                rest = &after[close + 2..];
+            }
+            // A clipped summary can end mid-link; keep what is there.
+            None => {
+                out.push_str(
+                    after
+                        .rsplit_once('|')
+                        .map(|(_, shown)| shown)
+                        .unwrap_or(after),
+                );
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Render the categorised page list. `cap` bounds the entry count so
+/// a large KMS can't crowd out the rest of the system prompt.
+fn render_page_index(entries: &[IndexEntry], cap: usize) -> String {
+    let mut out = String::new();
+    let mut current = "";
+    for (shown, e) in entries.iter().enumerate() {
+        if shown >= cap {
+            out.push_str(&format!(
+                "\n_… index truncated at {cap} entries (total: {})_\n",
+                entries.len()
+            ));
+            break;
+        }
+        if e.category != current {
+            out.push_str(&format!("\n**{}**\n", e.category));
+            current = &e.category;
+        }
+        // A derived page is an ingest nobody has curated yet. Saying
+        // so in the index stops the model citing a machine-generated
+        // outline as a vetted answer, and shows the maintainer where
+        // the backlog is.
+        let mark = if e.derived {
+            " _(derived — uncurated)_"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "- [{}](pages/{}.md) — {}{mark}\n",
+            e.stem, e.stem, e.summary
+        ));
+    }
+    out
+}
+
+thread_local! {
+    /// Depth of the enclosing [`IndexBatch`] guards. Non-zero means a
+    /// bulk operation is running and per-write index regeneration is
+    /// deferred to the guard's drop.
+    static INDEX_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Suppress per-write index regeneration for the duration of a bulk
+/// operation, then rebuild once.
+///
+/// `rebuild_index` reads every page, and it runs after every single
+/// page write. That is right for one write and quadratic for a batch —
+/// a 500-file directory ingest would do 250k page reads. Bulk callers
+/// (directory ingest, merge, OKF import) hold this guard instead.
+pub struct IndexBatch {
+    kref: KmsRef,
+}
+
+impl IndexBatch {
+    pub fn new(kref: &KmsRef) -> Self {
+        INDEX_BATCH.with(|c| c.set(c.get() + 1));
+        Self { kref: kref.clone() }
+    }
+}
+
+impl Drop for IndexBatch {
+    fn drop(&mut self) {
+        let last = INDEX_BATCH.with(|c| {
+            let n = c.get().saturating_sub(1);
+            c.set(n);
+            n == 0
+        });
+        if last && !self.kref.read_only() {
+            // Best-effort: the guard runs on unwind too, and failing to
+            // regenerate an index must not mask the original error.
+            let _ = rebuild_index(&self.kref);
+        }
+    }
+}
+
+fn index_batch_active() -> bool {
+    INDEX_BATCH.with(|c| c.get() > 0)
+}
+
+/// Regenerate `index.md` from what is actually on disk. Called after
+/// every mutating KMS operation so the on-disk index can no longer
+/// drift from the pages, and directly by `/kms reindex`.
+pub fn rebuild_index(kref: &KmsRef) -> Result<usize> {
+    let entries = scan_index_entries(kref);
+    let count = entries.len();
+    let mut out = format!("# {} — index\n", kref.name);
+    out.push_str(
+        "\n_Generated by thClaws on every KMS write — edits here are overwritten. \
+         Change a page's `summary:` frontmatter or its lead paragraph instead._\n",
+    );
+    if entries.is_empty() {
+        out.push_str("\n_No pages yet._\n");
+    } else {
+        out.push_str(&render_page_index(&entries, usize::MAX));
+    }
+    out.push_str(&crate::kms_sources::render_index_block(kref, usize::MAX));
+    let path = kref.index_path();
+    write_file(&path, out.as_bytes())
+        .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
+    Ok(count)
+}
+
+/// What [`reindex`] rebuilt.
+#[derive(Debug, Default)]
+pub struct ReindexReport {
+    pub pages: usize,
+    pub sources: usize,
+    /// Provenance-catalogue changes (backfilled / dropped / refreshed).
+    pub catalog_changes: usize,
+    /// Documents in the BM25 index, `None` when the binary was built
+    /// without the `kms_search_index` feature.
+    pub indexed: Option<usize>,
+}
+
+/// Rebuild everything derived: the source provenance catalogue, the
+/// on-disk `index.md`, and the BM25 index.
+///
+/// `/kms reindex` used to rebuild the BM25 index alone, so the two
+/// other derived artefacts had no repair path at all — a hand-edited
+/// page, a merge, or a source dropped in by hand left `index.md` and
+/// the catalogue permanently wrong with nothing to fix them. All three
+/// are regenerated from disk here, and the catalogue + index halves
+/// work in builds without the search feature.
+pub fn reindex(kref: &KmsRef) -> Result<ReindexReport> {
+    let mut report = ReindexReport::default();
+    if !kref.read_only() {
+        report.catalog_changes = crate::kms_sources::reconcile(kref)?.total();
+        report.pages = rebuild_index(kref)?;
+    } else {
+        report.pages = scan_index_entries(kref).len();
+    }
+    report.sources = list_sources(kref).len();
+    #[cfg(feature = "kms_search_index")]
+    if !kref.read_only() {
+        report.indexed = Some(
+            crate::kms_search_index::full_rebuild(&kref.root)
+                .map_err(|e| Error::Tool(format!("rebuild search index: {e}")))?,
+        );
+    }
+    Ok(report)
+}
+
+impl ReindexReport {
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} page(s), {} source(s)", self.pages, self.sources);
+        if self.catalog_changes > 0 {
+            s.push_str(&format!(", {} catalog fix(es)", self.catalog_changes));
+        }
+        match self.indexed {
+            Some(n) => s.push_str(&format!(", {n} doc(s) indexed")),
+            None => s.push_str(" (no search index — built without `kms_search_index`)"),
+        }
+        s
+    }
+}
+
+/// A page's index summary. Explicit `summary:` / `topic:` frontmatter
+/// wins; otherwise the first line of real prose.
+///
+/// The fallback used to be "first non-blank line of the body", which
+/// `maybe_inject_canonical_header` had just filled with `# <title>` —
+/// so nearly every bullet read `- [welsh-corgi](…) — Welsh Corgi`,
+/// restating its own link text and telling the model nothing about
+/// whether the page was worth opening.
+fn page_summary(fm: &std::collections::BTreeMap<String, String>, body: &str, stem: &str) -> String {
+    for key in ["summary", "topic", "description"] {
+        if let Some(v) = fm.get(key).map(|s| s.trim().trim_matches('"')) {
+            if !v.is_empty() {
+                return clip(v, 120);
+            }
+        }
+    }
+    let title_norm = normalize_for_compare(stem);
+    let mut in_fence = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() {
+            continue;
+        }
+        // Skip the injected canonical header block, rules, callout
+        // blockquotes and table scaffolding — none of them summarise
+        // the page.
+        if t.starts_with('#')
+            || t.starts_with("---")
+            || t.starts_with("===")
+            || t.starts_with('>')
+            || t.starts_with("<!--")
+            || t.starts_with('|')
+        {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Description:") {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return clip(rest, 120);
+            }
+            continue;
+        }
+        let cleaned = t.trim_start_matches(['-', '*', '+']).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        // A first line that only repeats the page name is no summary.
+        if normalize_for_compare(cleaned) == title_norm {
+            continue;
+        }
+        return clip(cleaned, 120);
+    }
+    "(no summary — add `summary:` frontmatter or a lead paragraph)".into()
+}
+
+fn normalize_for_compare(s: &str) -> String {
+    fold_for_compare(s)
+}
+
+/// Scripts written without spaces between words — Thai, Lao, Khmer,
+/// Myanmar, Chinese, Japanese kana. Anything that needs a "word" from
+/// running text has to treat these differently: there is no delimiter to
+/// split on, so the search index matches them by overlapping character
+/// pairs and the autolinker only links them where something else sets
+/// them apart.
+pub fn is_spaceless_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0E7F      // Thai
+            | 0x0E80..=0x0EFF  // Lao
+            | 0x1000..=0x109F  // Myanmar
+            | 0x1780..=0x17FF  // Khmer
+            | 0x3040..=0x30FF  // Hiragana, Katakana
+            | 0x3400..=0x4DBF  // CJK extension A
+            | 0x4E00..=0x9FFF // CJK
+    )
+}
+
+/// Case-, space- and punctuation-insensitive key for deciding whether two
+/// names are the same name.
+///
+/// This was `filter(is_alphanumeric)`, which reads as harmless and is not:
+/// Rust counts Thai vowel signs as alphabetic but not the tone marks
+/// (U+0E48–0E4B) or thanthakhat, so the filter did not skip Thai, it
+/// respelled it. `ก้าว` ("step") and `กาว` ("glue") got one key, as did
+/// `หน้า`/`หนา` and `เสื้อ`/`เสือ` — and the research planner merges notes
+/// on this key. So: ASCII is filtered by class, everything else is kept
+/// unless it is spacing, an invisible format character, or general
+/// punctuation.
+pub fn fold_for_compare(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            if c.is_ascii() {
+                c.is_ascii_alphanumeric()
+            } else {
+                !c.is_whitespace()
+                    && !matches!(*c, '\u{2000}'..='\u{206F}' | '\u{00AD}' | '\u{FEFF}')
+            }
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Shorten an index summary to `max` characters, ending somewhere a
+/// reader would.
+///
+/// `index.md` is injected into the system prompt whenever a KMS is
+/// attached, and `raw_index_capped` truncates it by bytes — so a longer
+/// bullet does not merely cost tokens, it pushes later pages out of the
+/// model's view entirely. The cap stays. What changes is where it lands:
+/// a sentence end inside the budget if there is one, otherwise the last
+/// space. Thai puts spaces between phrases rather than words and often
+/// carries no sentence-ending punctuation at all, so that fallback is the
+/// one that usually does the work, and it beats stopping mid-syllable.
+/// A boundary in the first 60% is ignored — a stray abbreviation should
+/// not cost most of the summary.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    let floor = head.len() * 3 / 5;
+    let cut = head
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'))
+        // Past the terminator, not onto it — and by the character's own
+        // width, because the CJK ones are three bytes wide and `+ 1`
+        // would land inside them.
+        .map(|(i, c)| i + c.len_utf8())
+        .filter(|i| *i >= floor)
+        .next_back()
+        .or_else(|| head.rfind(' ').filter(|i| *i >= floor))
+        .unwrap_or(head.len());
+    format!("{}…", head[..cut].trim_end())
 }
 
 fn raw_index_capped(kref: &KmsRef) -> String {
@@ -1378,10 +3394,115 @@ fn first_meaningful_line(body: &str) -> String {
 // (`category:`, `tags:`, `sources:`, `created:`, `updated:`) — anything
 // fancier should live in the page body, not the metadata.
 
+/// A line that belongs to the key above it: indented, or a list item.
+fn is_fm_continuation(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t') || line == "-" || line.starts_with("- ")
+}
+
+/// `- item` with nothing nested under it and no inline map.
+fn is_plain_list_item(line: &str) -> bool {
+    let t = line.trim();
+    let Some(item) = t.strip_prefix('-') else {
+        return false;
+    };
+    let item = item.trim();
+    let quoted = item.starts_with('"') || item.starts_with('\'');
+    !item.is_empty() && !item.starts_with('-') && (quoted || !item.contains(": "))
+}
+
+/// What the quotes around a scalar mean, undone. The writer escapes `\"`;
+/// the parser used to strip the outer quotes and leave the escapes, so each
+/// round trip added a backslash.
+fn unquote_fm_scalar(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some(n @ ('"' | '\\')) => out.push(n),
+                    Some(n) => {
+                        out.push('\\');
+                        out.push(n);
+                    }
+                    None => out.push('\\'),
+                },
+                c => out.push(c),
+            }
+        }
+        return out;
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return v[1..v.len() - 1].replace("\'\'", "\'");
+    }
+    v.to_string()
+}
+
+fn quote_fm_item(item: &str) -> String {
+    let plain = !item.is_empty()
+        && !item.contains([',', '[', ']', '{', '}', '"', '#', ':', '\''])
+        && item == item.trim();
+    if plain {
+        item.to_string()
+    } else {
+        format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
 /// Parse `(frontmatter, body)` from a page. Frontmatter map preserves
 /// insertion order via Vec under the hood (BTreeMap is fine — keys
 /// are conventional and small). Returns `(empty, original)` when no
 /// frontmatter delimiter present.
+/// The entries of a `sources:` frontmatter value.
+///
+/// One parser, because there were four, and they disagreed. The field
+/// carries three different vocabularies depending on who wrote the page
+/// — registry indices from `/research` (`sources: [3, 7]`), session ids
+/// from `/dream` (`sources: ["sess-abc"]`), and a bare archive alias
+/// from an ingest (`sources: my-paper`) — and each reader hand-rolled a
+/// tokeniser for the shape it expected. `kms_sources` stripped quotes
+/// but not brackets, so the first entry of every flow list reached it as
+/// `["sess-abc` and matched nothing.
+///
+/// Brackets come off the value once, then entries split on commas and
+/// whitespace, then quotes and any stray bracket come off each entry.
+/// Skip what nothing can check with [`source_entry_is_external_provenance`].
+pub fn sources_entries(raw: &str) -> Vec<&str> {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|t| {
+            t.trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']'))
+                .trim()
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Is this `sources:` entry provenance that no archive and no registry
+/// can be expected to know?
+///
+/// A URL, a `session-`/`sess-` id and the literal `memory` are all
+/// legitimate values that name nothing on disk, and reporting them as
+/// missing archives is how `/kms lint` used to cry wolf on a vault
+/// `/dream` had written to.
+///
+/// A citation index is deliberately NOT external: it is checkable, just
+/// against `.research/sources.json` rather than the `sources/` folder,
+/// and the caller does that. Folding "is it a file?" and "should I look
+/// at it at all?" into one predicate is what made lint stop reporting an
+/// index the registry had never heard of.
+pub fn source_entry_is_external_provenance(entry: &str) -> bool {
+    entry.starts_with("http")
+        || entry.starts_with("session-")
+        || entry.starts_with("sess-")
+        || entry == "memory"
+}
+
 pub fn parse_frontmatter(s: &str) -> (std::collections::BTreeMap<String, String>, String) {
     let mut map = std::collections::BTreeMap::new();
     let trimmed = s.trim_start_matches('\u{FEFF}');
@@ -1406,18 +3527,59 @@ pub fn parse_frontmatter(s: &str) -> (std::collections::BTreeMap<String, String>
     } else {
         ""
     };
-    for line in yaml.lines() {
-        let line = line.trim_end();
-        if line.is_empty() || line.starts_with('#') {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_end();
+        i += 1;
+        if line.is_empty() || line.starts_with('#') || is_fm_continuation(line) {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            if !key.is_empty() {
-                map.insert(key, val);
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let first = v.trim();
+        // dev-plan/64 P3.4: a value can run on. A block list, a folded or
+        // literal scalar and a nested map all put their content on the
+        // lines below the key, and this parser read one line: `tags:` came
+        // back empty and the next `write_frontmatter` — any append, edit or
+        // stale mark — wrote it back empty. Obsidian writes lists this way.
+        let opens_block =
+            first.is_empty() || matches!(first, ">" | "|" | ">-" | "|-" | ">+" | "|+");
+        let mut block: Vec<&str> = Vec::new();
+        if opens_block {
+            while i < lines.len() && (lines[i].trim().is_empty() || is_fm_continuation(lines[i])) {
+                block.push(lines[i].trim_end());
+                i += 1;
+            }
+            while block.last().is_some_and(|l| l.trim().is_empty()) {
+                block.pop();
             }
         }
+        let val = if block.is_empty() {
+            unquote_fm_scalar(first)
+        } else if first.is_empty()
+            && block
+                .iter()
+                .all(|l| l.trim().is_empty() || is_plain_list_item(l))
+        {
+            // A plain block list becomes the flow list every reader of
+            // `tags:` / `sources:` / `related:` already understands.
+            let items: Vec<String> = block
+                .iter()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| quote_fm_item(&unquote_fm_scalar(l.trim()[1..].trim())))
+                .collect();
+            format!("[{}]", items.join(", "))
+        } else {
+            // Anything else is kept exactly as written and written back so.
+            format!("{first}\n{}", block.join("\n"))
+        };
+        map.insert(key, val);
     }
     (map, body.to_string())
 }
@@ -1437,6 +3599,19 @@ pub fn write_frontmatter(map: &std::collections::BTreeMap<String, String>, body:
         // consumer that expects `sources:` to be a sequence. Single-line
         // only — a flow value with a newline can't be emitted inline, so
         // fall through to quoting.
+        // A block kept verbatim by the parser (folded/literal scalar,
+        // nested map, list of maps) goes back exactly as it came.
+        let first = v.lines().next().unwrap_or("");
+        if v.contains('\n')
+            && (first.is_empty() || matches!(first, ">" | "|" | ">-" | "|-" | ">+" | "|+"))
+        {
+            if first.is_empty() {
+                out.push_str(&format!("{k}:{v}\n"));
+            } else {
+                out.push_str(&format!("{k}: {v}\n"));
+            }
+            continue;
+        }
         let is_flow_collection = !v.contains('\n')
             && ((v.starts_with('[') && v.ends_with(']'))
                 || (v.starts_with('{') && v.ends_with('}')));
@@ -1450,7 +3625,7 @@ pub fn write_frontmatter(map: &std::collections::BTreeMap<String, String>, body:
                 || v.contains('"')
                 || v.contains('\n'));
         if needs_quote {
-            let escaped = v.replace('"', "\\\"");
+            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!("{k}: \"{escaped}\"\n"));
         } else {
             out.push_str(&format!("{k}: {v}\n"));
@@ -1467,7 +3642,7 @@ pub fn write_frontmatter(map: &std::collections::BTreeMap<String, String>, body:
 // `KmsWrite` / `KmsAppend` tools and the `/kms file-answer` slash
 // command bypass `Sandbox::check_write` to land inside the KMS root
 // (project-scope `.thclaws/state/kms/.../pages/...` is otherwise blocked).
-// Same pattern as TodoWrite's intentional `.thclaws/todos.md` carve-
+// Same pattern as TodoWrite's intentional `.thclaws/state/todos.md` carve-
 // out: the path is computed from a validated KMS name + a validated
 // page name (no `..`, no path separators, no symlinks, must resolve
 // inside the KMS root via `KmsRef::page_path`-style canonicalization).
@@ -1558,6 +3733,27 @@ fn fire_index_upsert(kref: &KmsRef, page_stem: &str) {
     let _ = (kref, page_stem);
 }
 
+/// A dropped or renamed KMS must not leave its index handle — and the
+/// directory lock with it — cached under a path that no longer exists.
+fn drop_search_handle(kref: &KmsRef) {
+    #[cfg(feature = "kms_search_index")]
+    crate::kms_search_index::drop_cached(&kref.root);
+    #[cfg(not(feature = "kms_search_index"))]
+    let _ = kref;
+}
+
+/// The index lives beside the vault (dev-plan/64 D7), so a vault that is
+/// dropped or renamed leaves it behind under the old name. It is a cache:
+/// remove it, and the next search rebuilds one where it belongs.
+fn drop_search_index(kref: &KmsRef) {
+    #[cfg(feature = "kms_search_index")]
+    {
+        let _ = std::fs::remove_dir_all(crate::kms_search_index::index_dir(&kref.root));
+    }
+    #[cfg(not(feature = "kms_search_index"))]
+    let _ = kref;
+}
+
 fn fire_index_delete(kref: &KmsRef, page_stem: &str) {
     #[cfg(feature = "kms_search_index")]
     crate::kms_search_index::on_page_mutated(
@@ -1582,9 +3778,26 @@ fn ensure_writable(kref: &KmsRef) -> Result<()> {
     Ok(())
 }
 
+/// Is the page on disk one an ingest wrote and nobody has touched?
+///
+/// `status: derived` is the ingest's marker for "not curated yet"; a
+/// write that replaces the body drops it. Used to decide whether an
+/// overwrite is worth keeping a copy of.
+fn page_is_uncurated_stub(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|raw| parse_frontmatter(&raw).0.get("status").map(|s| s.trim()) == Some("derived"))
+        .unwrap_or(false)
+}
+
 pub fn write_page(kref: &KmsRef, page_name: &str, content: &str) -> Result<PathBuf> {
     ensure_writable(kref)?;
     let path = writable_page_path(kref, page_name)?;
+    // Whatever a vault starts with is what it is about, so the first
+    // page created becomes its entry page. Recorded once: after this
+    // the manifest holds an answer and nothing overwrites it except
+    // `/kms entry`, a rename, or deleting that page.
+    let is_first_page = page_count(kref) == 0 && !path.exists();
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1598,21 +3811,53 @@ pub fn write_page(kref: &KmsRef, page_name: &str, content: &str) -> Result<PathB
     let (mut fm, body) = parse_frontmatter(content);
     let today = crate::usage::today_str();
     fm.entry("updated".into()).or_insert_with(|| today.clone());
-    if !existed {
+    // A page written without its stale marker has been refreshed; the
+    // debt date goes with the marker, however the caller got its frontmatter.
+    if !body.contains("⚠ STALE:") {
+        fm.remove("stale_since");
+    }
+    if existed {
+        // A rewrite carries no `created:` unless the caller re-supplied
+        // one, and the creation date is not the caller's to forget —
+        // `/research` rewrites a note on every run and used to reset it.
+        if !fm.contains_key("created") {
+            if let Some(prev) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| parse_frontmatter(&raw).0.remove("created"))
+                .filter(|c| !c.trim().is_empty())
+            {
+                fm.insert("created".into(), prev);
+            }
+        }
+    } else {
         fm.entry("created".into()).or_insert(today.clone());
     }
-    // Canonical page header: `# {title}\nDescription: {topic}\n---\n\n`
-    // injected between the frontmatter and the body. Skipped when the
-    // body already starts with its own `# heading` — model gets to
-    // keep an intentional title (e.g. dream's "Dream consolidation —
-    // YYYY-MM-DD"). title falls back to the page stem when frontmatter
-    // `title:` is absent; the Description line is omitted entirely
-    // when `topic:` is missing/blank (instead of rendering an empty
-    // value). Re-writes are idempotent because `body_has_leading_heading`
+    // Canonical page header: `# {title}\n\n` injected between the
+    // frontmatter and the body. Skipped when the body already starts
+    // with its own `# heading` — model gets to keep an intentional
+    // title (e.g. dream's "Dream consolidation — YYYY-MM-DD"). title
+    // falls back to the page stem when frontmatter `title:` is absent.
+    // Re-writes are idempotent because `body_has_leading_heading`
     // detects the previously-injected `# title` and skips re-injection.
     let canonical_body = maybe_inject_canonical_header(&body, &stem, &fm);
     let serialized = write_frontmatter(&fm, &canonical_body);
-    std::fs::write(&path, serialized.as_bytes())
+    // Keep the version being replaced — unless it is an uncurated stub.
+    //
+    // An ingest writes `pages/<alias>.md` with `status: derived` and the
+    // research pipeline then overwrites it with the real page seconds
+    // later, so every ingest used to leave the user a Trash row for a
+    // version they never saw and would never want back. A stub is
+    // derived entirely from a source file that is still archived, so
+    // nothing is lost by not keeping it; and a page a person has edited
+    // drops the marker on that write, so their work is kept as before.
+    if existed && !page_is_uncurated_stub(&path) {
+        crate::kms_trash::keep_before_overwrite(
+            kref,
+            &format!("pages/{stem}.md"),
+            serialized.as_bytes(),
+        );
+    }
+    write_file(&path, serialized.as_bytes())
         .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
 
     // Index summary: prefer the `topic:` frontmatter — it's a purpose-
@@ -1639,33 +3884,40 @@ pub fn write_page(kref: &KmsRef, page_name: &str, content: &str) -> Result<PathB
     update_index_for_write(kref, &stem, &summary, category.as_deref(), existed)?;
     append_log_header(kref, if existed { "edited" } else { "wrote" }, &stem)?;
     fire_index_upsert(kref, &stem);
+    if is_first_page && kref.read_manifest().and_then(|m| m.entry).is_none() {
+        let _ = set_entry_page(kref, Some(&stem));
+    }
     Ok(path)
 }
 
-/// Inject the canonical KMS-page header — `# {title}\nDescription: {topic}\n---\n\n`
-/// — between the frontmatter close and the body, when the body
-/// doesn't already start with its own `# heading`. Lenient by design:
-/// a model that intentionally wrote its own title (e.g. dream's
-/// "Dream consolidation — YYYY-MM-DD" or a research-pipeline page with
-/// a specifically-formatted title line) gets left alone. Pages that
+/// Inject the canonical KMS-page header — `# {title}\n\n` — between
+/// the frontmatter close and the body, when the body doesn't already
+/// start with its own `# heading`. Lenient by design: a model that
+/// intentionally wrote its own title (e.g. dream's "Dream
+/// consolidation — YYYY-MM-DD" or a research-pipeline page with a
+/// specifically-formatted title line) gets left alone. Pages that
 /// arrived as pure body — common when the model treats KmsWrite as a
 /// dump-content sink — get the canonical shape stamped on so the
 /// vault stays readable.
 ///
-/// Fallbacks (matching the user-confirmed lenient policy):
-/// - `title:` missing or empty → use the page stem verbatim (e.g.
-///   `dream-2026-05-11`). Ugly but always present — the alternative
-///   is failing the write, which corrodes UX more than a stem-titled
-///   page corrodes the index.
-/// - `topic:` missing or blank → emit `# {title}\n---\n\n` (omit the
-///   Description line entirely). An empty `Description:` is noise.
+/// `title:` missing or empty → the page stem verbatim (e.g.
+/// `dream-2026-05-11`). Ugly but always present — the alternative is
+/// failing the write, which corrodes UX more than a stem-titled page
+/// corrodes the index.
+///
+/// dev-plan/64 P3.9: the header used to carry a `Description: {topic}`
+/// line and a `---` rule as well. Both were noise — `topic:` is in the
+/// frontmatter, which the index and the trust strip already read, and
+/// the rule rendered as a second horizontal line directly under the
+/// title's own underline. A page written before this still has them;
+/// `strip_legacy_header` takes them off the next time it is written.
 fn maybe_inject_canonical_header(
     body: &str,
     stem: &str,
     fm: &std::collections::BTreeMap<String, String>,
 ) -> String {
     if body_has_leading_heading(body) {
-        return body.to_string();
+        return strip_legacy_header(body);
     }
     let title = fm
         .get("title")
@@ -1673,24 +3925,47 @@ fn maybe_inject_canonical_header(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(stem);
-    let topic = fm
-        .get("topic")
-        .map(String::as_str)
-        .map(str::trim)
-        .unwrap_or("");
 
     let mut out = String::from("\n");
     out.push_str("# ");
     out.push_str(title);
-    out.push('\n');
-    if !topic.is_empty() {
-        out.push_str("Description: ");
-        out.push_str(topic);
-        out.push('\n');
-    }
-    out.push_str("---\n\n");
+    out.push_str("\n\n");
     out.push_str(body.trim_start());
     out
+}
+
+/// Take the pre-P3.9 header remnant off a body that opens with a
+/// heading: the `Description: …` line and the `---` rule that used to
+/// follow it. Blank lines between them are crossed — on a refreshed
+/// page the rule sits a line below the title — but the scan stops at
+/// the first real content, so a rule anywhere else in the page
+/// survives untouched.
+fn strip_legacy_header(body: &str) -> String {
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    let Some(i) = lines.iter().position(|l| !l.trim().is_empty()) else {
+        return body.to_string();
+    };
+    if !lines[i].trim_start().starts_with("# ") {
+        return body.to_string();
+    }
+    let mut j = i + 1;
+    let mut saw_legacy = false;
+    while j < lines.len() {
+        let t = lines[j].trim();
+        if t.is_empty() {
+            j += 1;
+        } else if t == "---" || t.starts_with("Description:") {
+            saw_legacy = true;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_legacy {
+        return body.to_string();
+    }
+    lines.splice(i + 1..j, std::iter::once(""));
+    lines.join("\n")
 }
 
 /// Detect whether the body opens with a `# ` ATX heading — the signal
@@ -1729,7 +4004,7 @@ pub fn append_to_page(kref: &KmsRef, page_name: &str, chunk: &str) -> Result<Pat
             }
             new_body.push_str(chunk);
             let serialized = write_frontmatter(&fm, &new_body);
-            std::fs::write(&path, serialized.as_bytes())
+            write_file(&path, serialized.as_bytes())
                 .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
         } else {
             // No frontmatter — straight append.
@@ -1756,6 +4031,71 @@ pub fn append_to_page(kref: &KmsRef, page_name: &str, chunk: &str) -> Result<Pat
     Ok(path)
 }
 
+/// Replace one exact span of a page's text — frontmatter included — and
+/// leave every other byte as it was.
+///
+/// Until this existed the only way to change a word was `write_page` with
+/// the whole page. A session spent 16.7k output tokens writing one 19 KB
+/// page twice to fix a detail; `/dream` reported a typo and left it because
+/// "it would mean rewriting the whole page"; and every such rewrite is a
+/// chance to write back less than was read. An edit cannot lose what it
+/// does not mention.
+///
+/// `old` must occur exactly once unless `replace_all`: an edit that lands
+/// somewhere other than where the caller was looking is worse than one that
+/// is refused. Returns the path and how many spans were replaced.
+pub fn edit_page(
+    kref: &KmsRef,
+    page_name: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(PathBuf, usize)> {
+    ensure_writable(kref)?;
+    if old.is_empty() {
+        return Err(Error::Tool("`old` is empty — nothing to find".into()));
+    }
+    if old == new {
+        return Err(Error::Tool("`old` and `new` are the same".into()));
+    }
+    let path = kref.page_path(page_name)?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
+    let hits = raw.matches(old).count();
+    match hits {
+        0 => {
+            return Err(Error::Tool(format!(
+                "`old` does not occur in '{page_name}'. It must match the page text exactly, \
+                 including spaces and line breaks — KmsRead the page (or the section) and copy it."
+            )))
+        }
+        n if n > 1 && !replace_all => {
+            return Err(Error::Tool(format!(
+                "`old` occurs {n} times in '{page_name}'. Include more of the surrounding text \
+                 so it is unique, or pass `replace_all: true`."
+            )))
+        }
+        _ => {}
+    }
+    let edited = if replace_all {
+        raw.replace(old, new)
+    } else {
+        raw.replacen(old, new, 1)
+    };
+    // Through `write_page` for everything a write owes the vault — index
+    // row, log line, search index — with `updated:` moved to today, which
+    // `write_page` on its own leaves alone when the page already has one.
+    let (mut fm, body) = parse_frontmatter(&edited);
+    let content = if fm.is_empty() {
+        edited
+    } else {
+        fm.insert("updated".into(), crate::usage::today_str());
+        write_frontmatter(&fm, &body)
+    };
+    let path = write_page(kref, page_name, &content)?;
+    Ok((path, if replace_all { hits } else { 1 }))
+}
+
 /// Delete a KMS page. Validates the name via `writable_page_path`
 /// (same path-safety carve-out as write/append), removes the file,
 /// strips the matching bullet from `index.md`, and appends a
@@ -1771,11 +4111,15 @@ pub fn delete_page(kref: &KmsRef, page_name: &str) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .unwrap_or("page")
         .to_string();
-    std::fs::remove_file(&path)
-        .map_err(|e| Error::Tool(format!("remove {}: {e}", path.display())))?;
+    crate::kms_trash::move_to_trash(kref, &format!("pages/{stem}.md"))?;
     remove_index_bullet(kref, &stem)?;
     append_log_header(kref, "deleted", &stem)?;
     fire_index_delete(kref, &stem);
+    // Clear rather than guess a replacement: with nothing recorded,
+    // `entry_page` infers one from what is left.
+    if kref.read_manifest().and_then(|m| m.entry).as_deref() == Some(stem.as_str()) {
+        let _ = set_entry_page(kref, None);
+    }
     Ok(path)
 }
 
@@ -1790,6 +4134,7 @@ pub fn delete_page(kref: &KmsRef, page_name: &str) -> Result<PathBuf> {
 /// page. Returns the new path.
 pub fn rename_page(kref: &KmsRef, old_name: &str, new_name: &str) -> Result<PathBuf> {
     ensure_writable(kref)?;
+    let entry_before = kref.read_manifest().and_then(|m| m.entry);
     let old_path = writable_page_path(kref, old_name)?;
     if !old_path.exists() {
         return Err(Error::Tool(format!(
@@ -1846,7 +4191,7 @@ pub fn rename_page(kref: &KmsRef, old_name: &str, new_name: &str) -> Result<Path
             };
             let rewritten = rewrite_merge_links(&body, &page_renames, &source_renames);
             if rewritten != body {
-                std::fs::write(&path, rewritten.as_bytes())
+                write_file(&path, rewritten.as_bytes())
                     .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
             }
         }
@@ -1858,7 +4203,7 @@ pub fn rename_page(kref: &KmsRef, old_name: &str, new_name: &str) -> Result<Path
     if !index.is_empty() {
         let rewritten = rewrite_merge_links(&index, &page_renames, &source_renames);
         if rewritten != index {
-            std::fs::write(kref.index_path(), rewritten.as_bytes())
+            write_file(kref.index_path(), rewritten.as_bytes())
                 .map_err(|e| Error::Tool(format!("write {}: {e}", kref.index_path().display())))?;
         }
     }
@@ -1866,6 +4211,10 @@ pub fn rename_page(kref: &KmsRef, old_name: &str, new_name: &str) -> Result<Path
     append_log_header(kref, "renamed", &format!("{old_stem} → {new_slug}"))?;
     fire_index_delete(kref, &old_stem);
     fire_index_upsert(kref, &new_slug);
+    // The entry page is named by slug, so a rename has to follow it.
+    if entry_before.as_deref() == Some(old_stem.as_str()) {
+        let _ = set_entry_page(kref, Some(&new_slug));
+    }
     Ok(new_path)
 }
 
@@ -1881,6 +4230,55 @@ pub fn rename_page(kref: &KmsRef, old_name: &str, new_name: &str) -> Result<Path
 pub struct BrowseFile {
     pub name: String,
     pub bytes: u64,
+    /// On-disk extension without the dot. Always `"md"` for pages;
+    /// sources carry whatever they were ingested as. The GUI shows it
+    /// as a badge and passes `name` back unchanged — the backend
+    /// re-resolves the extension via [`source_path`].
+    pub ext: String,
+    /// What a person calls it (dev-plan/64 P5.7): a page's `title:`, a
+    /// source's catalogued title. A research-built vault has English slugs
+    /// over Thai titles, and the sidebar listed the slugs — a Thai reader
+    /// looked down a column of names that were not the names of anything.
+    /// Empty when there is none, and the GUI falls back to `name`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// `status:` when it says the page is not a finished note —
+    /// `researching`, `derived`, `failed` — so the list can say so.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub status: String,
+}
+
+/// One entry in `runs/` — a research run or a verify run. dev-plan/64
+/// P5.6: the provenance ledger. Everything here is read from the run
+/// log's own frontmatter, which both writers already stamp, so listing
+/// the folder costs one small read per file and never parses a body.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RunEntry {
+    /// File stem, which is also what `read_browse_file` takes back.
+    pub name: String,
+    /// `research` or `verify`, from `type:`. Empty for a log this
+    /// build does not recognise — shown, not hidden.
+    pub kind: String,
+    /// What kind of run: `research`, `refresh`, `ingest`, `selection`
+    /// or `verify`. From the log's `mode:` where it has one; a log
+    /// written before P5.4 stamped it falls back to the `refresh-`
+    /// prefix its name carries, which is all those logs ever recorded.
+    pub mode: String,
+    pub date: String,
+    /// The research query. Verify runs have none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_calls: Option<u64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1888,6 +4286,8 @@ pub struct BrowseListing {
     pub kms: String,
     pub pages: Vec<BrowseFile>,
     pub sources: Vec<BrowseFile>,
+    /// The page a reader should land on — see [`entry_page`].
+    pub entry: Option<String>,
 }
 
 /// List browseable files for a KMS by name. Returns `None` if the
@@ -1897,12 +4297,324 @@ pub struct BrowseListing {
 pub fn browse(name: &str) -> Option<BrowseListing> {
     let kref = resolve(name)?;
     let pages = scan_dir_md(&kref.pages_dir());
-    let sources = scan_dir_md(&kref.root.join("sources"));
+    // Sources are NOT `.md`-only — `/kms ingest` accepts txt/rst/log/
+    // json and URL ingest can archive html. Listing them through
+    // `scan_dir_md` hid every non-markdown source from the browser
+    // (and `read_browse_file` then couldn't open one either).
+    let catalogue = crate::kms_sources::load(&kref);
+    let sources = list_sources(&kref)
+        .into_iter()
+        .map(|s| {
+            let title = catalogue
+                .entries
+                .get(&format!("{}.{}", s.stem, s.ext))
+                .map(|r| r.title.trim().to_string())
+                .filter(|t| !t.is_empty() && *t != s.stem)
+                .unwrap_or_default();
+            BrowseFile {
+                name: s.stem,
+                bytes: s.bytes,
+                ext: s.ext,
+                title,
+                status: String::new(),
+            }
+        })
+        .collect();
+    let entry = entry_page(&kref);
     Some(BrowseListing {
         kms: name.to_string(),
         pages,
         sources,
+        entry,
     })
+}
+
+/// Every run log in `runs/`, newest first. dev-plan/64 P5.6.
+///
+/// A run log is the only record of what a research or audit pass read,
+/// wrote and cost, and until the GUI listed them the folder was
+/// reachable only from a filesystem browser. Sorted by date then name
+/// descending, so same-day runs come back in the order they were
+/// numbered (`-3`, `-2`, then the first).
+pub fn list_runs(kref: &KmsRef) -> Vec<RunEntry> {
+    let dir = kref.root.join("runs");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<RunEntry> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| {
+            let path = e.path();
+            let stem = path.file_stem()?.to_string_lossy().to_string();
+            let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+            // Only the frontmatter is wanted; a verify log's body is
+            // the whole report and can run to hundreds of KB.
+            let head = read_head(&path, 4096);
+            let (fm, _) = parse_frontmatter(&head);
+            let num = |k: &str| fm.get(k).and_then(|v| v.trim().parse::<u64>().ok());
+            let kind: String = match fm.get("type").map(|s| s.trim()) {
+                Some("research-run") => "research".into(),
+                Some("verify-run") => "verify".into(),
+                _ => String::new(),
+            };
+            Some(RunEntry {
+                name: stem.clone(),
+                kind: kind.clone(),
+                mode: fm
+                    .get("mode")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| match kind.as_str() {
+                        "research" if stem.splitn(2, "-refresh-").count() > 1 => "refresh".into(),
+                        other => other.into(),
+                    }),
+                date: fm
+                    .get("date")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                title: fm
+                    .get("query")
+                    .map(|s| s.trim().trim_matches('"').to_string())
+                    .unwrap_or_default(),
+                bytes,
+                cost_usd: fm
+                    .get("cost_usd")
+                    .and_then(|v| v.trim().parse::<f64>().ok()),
+                claims: num("claims"),
+                findings: num("findings"),
+                elapsed_secs: num("elapsed_secs"),
+                llm_calls: num("llm_calls"),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.name.cmp(&a.name)));
+    out
+}
+
+/// What a run of one kind has cost in this vault before (dev-plan/64
+/// P5.4). The median, not the mean: one 40-minute run should not make
+/// every later click look expensive.
+///
+/// Deliberately not a token model. A theoretical estimate is a guess
+/// about a model's behaviour; this is what this vault actually paid,
+/// and `runs` says how much history it rests on — `0` means the honest
+/// answer is "not known yet", which the GUI has to be able to say.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModeCost {
+    /// How many past runs of this kind the numbers come from.
+    pub runs: usize,
+    /// Median USD across those runs, absent when none recorded a cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
+    /// Median pages written. Absent for kinds that write none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claims: Option<u64>,
+}
+
+fn median<T: Copy + PartialOrd>(mut v: Vec<T>) -> Option<T> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(v[v.len() / 2])
+}
+
+/// [`ModeCost`] per run mode, for pricing a click before it is made.
+pub fn cost_by_mode(kref: &KmsRef) -> std::collections::BTreeMap<String, ModeCost> {
+    let mut out: std::collections::BTreeMap<String, Vec<RunEntry>> = Default::default();
+    for r in list_runs(kref) {
+        if r.mode.is_empty() {
+            continue;
+        }
+        out.entry(r.mode.clone()).or_default().push(r);
+    }
+    out.into_iter()
+        .map(|(mode, rs)| {
+            let stats = ModeCost {
+                runs: rs.len(),
+                cost_usd: median(rs.iter().filter_map(|r| r.cost_usd).collect()),
+                elapsed_secs: median(rs.iter().filter_map(|r| r.elapsed_secs).collect()),
+                claims: median(rs.iter().filter_map(|r| r.claims).collect()),
+            };
+            (mode, stats)
+        })
+        .collect()
+}
+
+/// Read at most `cap` bytes of a file, trimmed to a char boundary so
+/// the result is always valid UTF-8 (a run log's `query:` is often
+/// Thai, and a naive cut lands mid-codepoint).
+pub(crate) fn read_head(path: &Path, cap: usize) -> String {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; cap];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            let good = e.utf8_error().valid_up_to();
+            String::from_utf8_lossy(&e.into_bytes()[..good]).into_owned()
+        }
+    }
+}
+
+/// Record `slug` as the KMS's entry page, or clear it with `None`.
+/// Rewrites `manifest.json` through a JSON value so a field this build
+/// does not know about survives.
+pub fn set_entry_page(kref: &KmsRef, slug: Option<&str>) -> Result<()> {
+    ensure_writable(kref)?;
+    with_kms_lock(kref, || set_entry_page_locked(kref, slug))
+}
+
+fn set_entry_page_locked(kref: &KmsRef, slug: Option<&str>) -> Result<()> {
+    let path = kref.manifest_path();
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({"schema_version": KMS_SCHEMA_VERSION}));
+    let obj = doc.as_object_mut().expect("object");
+    match slug {
+        Some(s) => {
+            obj.insert("entry".into(), serde_json::json!(s));
+        }
+        None => {
+            obj.remove("entry");
+        }
+    }
+    write_file(
+        &path,
+        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+    )
+    .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))
+}
+
+/// `/kms entry` for both surfaces: show, set, or clear, and say what
+/// happened. Setting a page that does not exist is refused — a
+/// recorded entry that points nowhere is worse than none, because the
+/// reader is left on an empty pane instead of the inferred page.
+pub fn apply_entry(kms_name: &str, set: Option<&str>, clear: bool) -> Result<String> {
+    let kref =
+        resolve(kms_name).ok_or_else(|| Error::Tool(format!("no KMS named '{kms_name}'")))?;
+    if clear {
+        set_entry_page(&kref, None)?;
+        let inferred = entry_page(&kref);
+        return Ok(match inferred {
+            Some(s) => format!("KMS '{kms_name}': entry page cleared — now inferred as `{s}`."),
+            None => format!("KMS '{kms_name}': entry page cleared; the KMS has no pages."),
+        });
+    }
+    if let Some(slug) = set {
+        let slug = slug.trim().trim_end_matches(".md");
+        if !kref.pages_dir().join(format!("{slug}.md")).is_file() {
+            return Err(Error::Tool(format!("no page '{slug}' in KMS '{kms_name}'")));
+        }
+        set_entry_page(&kref, Some(slug))?;
+        return Ok(format!("KMS '{kms_name}': entry page → `{slug}`."));
+    }
+    let recorded = kref.read_manifest().and_then(|m| m.entry);
+    Ok(match (recorded, entry_page(&kref)) {
+        (Some(r), Some(effective)) if r == effective => {
+            format!("KMS '{kms_name}': entry page is `{r}` (recorded).")
+        }
+        (Some(r), Some(effective)) => format!(
+            "KMS '{kms_name}': recorded entry `{r}` no longer exists; using `{effective}` (inferred)."
+        ),
+        (_, Some(effective)) => {
+            format!("KMS '{kms_name}': entry page is `{effective}` (inferred — `/kms entry {kms_name} --set <slug>` to pin it).")
+        }
+        (_, None) => format!("KMS '{kms_name}': no pages yet."),
+    })
+}
+
+/// Number of pages currently on disk. Used to spot the first one.
+pub(crate) fn page_count(kref: &KmsRef) -> usize {
+    std::fs::read_dir(kref.pages_dir())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.path().extension().and_then(|x| x.to_str()) == Some("md")
+                        && !e.file_name().to_string_lossy().starts_with('.')
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Where a reader should start.
+///
+/// The recorded `entry` in `manifest.json` wins — set when the KMS's
+/// first page was created, or by `/kms entry`. A recording that points
+/// at a page that no longer exists is ignored rather than obeyed.
+///
+/// With nothing recorded it is inferred, in order:
+///
+/// 1. A map of content (`kind: moc`) — `/research` writes exactly one
+///    per query, and it is the page that describes the whole topic.
+/// 2. Otherwise the most linked-to page: in a vault nobody planned,
+///    the hub is whatever everything else points at.
+/// 3. Otherwise the most recently updated page, then the first by name.
+///
+/// Ties inside each rule break the same way, so the answer is stable
+/// between calls on an unchanged KMS.
+pub fn entry_page(kref: &KmsRef) -> Option<String> {
+    if let Some(slug) = kref.read_manifest().and_then(|m| m.entry) {
+        let slug = slug.trim().trim_end_matches(".md").to_string();
+        if !slug.is_empty() && kref.pages_dir().join(format!("{slug}.md")).is_file() {
+            return Some(slug);
+        }
+    }
+    infer_entry_page(kref)
+}
+
+fn infer_entry_page(kref: &KmsRef) -> Option<String> {
+    let backlinks = backlink_map(kref);
+    let mut best: Option<(u8, usize, String, String)> = None; // (rank, backlinks, updated, slug)
+    let rd = std::fs::read_dir(kref.pages_dir()).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with('.') || stem == "_summary" {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let (fm, _) = parse_frontmatter(&raw);
+        let rank = if fm.get("kind").map(|k| k.trim()) == Some("moc") {
+            1
+        } else {
+            0
+        };
+        let inbound = backlinks.get(stem).map(|v| v.len()).unwrap_or(0);
+        let updated = fm.get("updated").cloned().unwrap_or_default();
+        let cand = (rank, inbound, updated, stem.to_string());
+        // Higher rank, then more inbound links, then newer, then the
+        // earlier name — `Ord` on the tuple does the first three; the
+        // slug has to invert so "first by name" wins a full tie.
+        let better = match &best {
+            None => true,
+            Some(b) => {
+                (cand.0, cand.1, &cand.2) > (b.0, b.1, &b.2)
+                    || ((cand.0, cand.1, &cand.2) == (b.0, b.1, &b.2) && cand.3 < b.3)
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, _, _, slug)| slug)
 }
 
 fn scan_dir_md(dir: &Path) -> Vec<BrowseFile> {
@@ -1922,7 +4634,20 @@ fn scan_dir_md(dir: &Path) -> Vec<BrowseFile> {
         }
         let stem = name.trim_end_matches(".md").to_string();
         let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        out.push(BrowseFile { name: stem, bytes });
+        // From the parsed-page cache: one stat per page, not one read.
+        let (title, status) = parsed_page(&entry.path(), &stem)
+            .map(|p| {
+                let t = p.entry.title.trim().to_string();
+                (if t == stem { String::new() } else { t }, p.status.clone())
+            })
+            .unwrap_or_default();
+        out.push(BrowseFile {
+            name: stem,
+            bytes,
+            ext: "md".into(),
+            title,
+            status,
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
@@ -2081,29 +4806,42 @@ pub fn graph(kms_name: &str, include_sources: bool) -> Option<GraphData> {
     // Second pass: scan each body for `[[slug]]` wikilinks (page→page)
     // and `(../sources/<stem>.md)` markdown links (page→source) and
     // emit edges where the target exists in the node set.
+    // One edge per (page, target): a page cites the same source twenty
+    // times and links a note both inline and in its Map — drawing every
+    // repeat inflated a 50-page KMS to 2 000+ springs and stalled the
+    // force layout.
     let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut seen_edges: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for (source, body) in &bodies {
-        for target in extract_wikilink_targets(body) {
+        // `related:` frontmatter counts as an edge too, so a note whose
+        // prose never spelled the link still connects.
+        for target in outbound_page_links(body) {
             if !nodes.contains_key(&target) {
                 continue;
             }
             if &target == source {
                 continue;
             }
-            edges.push(GraphEdge {
-                source: source.clone(),
-                target,
-            });
+            if seen_edges.insert((source.clone(), target.clone())) {
+                edges.push(GraphEdge {
+                    source: source.clone(),
+                    target,
+                });
+            }
         }
         if include_sources {
             for stem in extract_source_link_targets(body) {
                 if !source_stems.contains(&stem) {
                     continue;
                 }
-                edges.push(GraphEdge {
-                    source: source.clone(),
-                    target: format!("source:{stem}"),
-                });
+                let target = format!("source:{stem}");
+                if seen_edges.insert((source.clone(), target.clone())) {
+                    edges.push(GraphEdge {
+                        source: source.clone(),
+                        target,
+                    });
+                }
             }
         }
     }
@@ -2157,6 +4895,130 @@ fn extract_source_link_targets(body: &str) -> Vec<String> {
 /// target as a list. Slug is the part before `|`; display is dropped
 /// (we only need the link target). Multiline / oversized brackets
 /// skipped to avoid pathological inputs.
+/// Every page this body points at: `[[wikilinks]]` in the prose plus
+/// the `related:` frontmatter list. One definition so the graph view,
+/// `/kms lint` and [`backlinks`] agree on what an edge is — they used
+/// to disagree, and a note connected only through `related:` showed as
+/// an orphan in lint while the graph drew it linked.
+pub(crate) fn outbound_page_links(body: &str) -> Vec<String> {
+    let mut out = extract_wikilink_targets(body);
+    // `[text](pages/x.md)` is the other link form a KMS carries: it is
+    // what hand-written pages use and what an OKF bundle round-trips
+    // wikilinks into. The graph and backlinks used to miss it, so an
+    // imported vault drew as a field of unconnected dots.
+    for cap in markdown_page_link_re().captures_iter(body) {
+        let t = cap[1].to_string();
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    let (fm, _) = parse_frontmatter(body);
+    if let Some(rel) = fm.get("related") {
+        for t in rel
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').trim_matches('\''))
+            .filter(|s| !s.is_empty())
+        {
+            if !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Every page that links to each page, newest-updated first: the
+/// reverse of [`outbound_page_links`], built in one pass over `pages/`.
+///
+/// Derived data, never stored. A backlink is a property of the graph —
+/// the fact that A links to B lives in A's file — so writing it into B
+/// would duplicate it, and keeping the duplicate correct would mean
+/// rewriting every target of every edit. That would also bump each
+/// target's `updated:`, which is the signal `/research refresh
+/// --older-than` uses to decide what has gone stale.
+pub fn backlink_map(kref: &KmsRef) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    let mut map: std::collections::BTreeMap<String, Vec<(String, String, String)>> =
+        std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(kref.pages_dir()) else {
+        return std::collections::BTreeMap::new();
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with('.') || stem == "_summary" {
+            continue;
+        }
+        let Some(page) = parsed_page(&path, stem) else {
+            continue;
+        };
+        let title = if page.entry.title.is_empty() {
+            stem.to_string()
+        } else {
+            page.entry.title.clone()
+        };
+        let updated = page.updated.clone();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for target in page.links.iter().cloned() {
+            if target == stem || !seen.insert(target.clone()) {
+                continue;
+            }
+            map.entry(target)
+                .or_default()
+                .push((stem.to_string(), title.clone(), updated.clone()));
+        }
+    }
+    map.into_iter()
+        .map(|(k, mut v)| {
+            v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            (k, v.into_iter().map(|(s, t, _)| (s, t)).collect())
+        })
+        .collect()
+}
+
+fn markdown_page_link_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\((?:\./)?pages/([^)]+?)\.md\)").expect("static regex"))
+}
+
+/// Pages that link to `page`, newest-updated first.
+pub fn backlinks(kms_name: &str, page: &str) -> Vec<(String, String)> {
+    let Some(kref) = resolve(kms_name) else {
+        return Vec::new();
+    };
+    backlink_map(&kref).remove(page).unwrap_or_default()
+}
+
+/// Heading of the backlink block materialised into exported bundles.
+/// Inside a live KMS the block never exists — it is recomputed on read.
+pub const BACKLINK_HEADING: &str = "## Linked from";
+
+/// Remove every `## Linked from` block (through the next `## ` or the
+/// end). Keeps export idempotent and keeps an imported bundle's pages
+/// free of derived data the importing KMS recomputes anyway.
+pub fn strip_backlink_section(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(BACKLINK_HEADING) {
+        let line_start = rest[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        out.push_str(&rest[..line_start]);
+        let after = &rest[at + BACKLINK_HEADING.len()..];
+        rest = match after.find("\n## ") {
+            Some(next) => &after[next + 1..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out.trim_end().to_string()
+}
+
 fn extract_wikilink_targets(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
     let mut out = Vec::new();
@@ -2228,29 +5090,45 @@ pub fn read_browse_file(kms_name: &str, kind: &str, name: &str) -> Result<Browse
     }
     let kref =
         resolve(kms_name).ok_or_else(|| Error::Tool(format!("KMS '{kms_name}' not found")))?;
-    let dir = match kind {
-        "page" => kref.pages_dir(),
-        "source" => kref.root.join("sources"),
+    // Sources resolve across every supported extension — hard-coding
+    // `.md` here made every `.txt` / `.json` / `.log` / `.html` source
+    // unopenable from the viewer even though `/kms ingest` accepts them.
+    let canon_path = match kind {
+        "source" => {
+            let path = source_path(&kref, name)?;
+            std::fs::canonicalize(&path)
+                .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", path.display())))?
+        }
+        // dev-plan/64 P5.6: a run log opens in the same viewer as a
+        // page. Same directory containment check, different folder.
+        "page" | "run" => {
+            let dir = if kind == "run" {
+                kref.root.join("runs")
+            } else {
+                kref.pages_dir()
+            };
+            let stem = name.trim_end_matches(".md");
+            let path = dir.join(format!("{stem}.md"));
+            if !path.exists() {
+                return Err(Error::Tool(format!("not found: {}", path.display())));
+            }
+            // Canonicalize both and confirm path lives inside dir —
+            // defense in depth even though the bare-name validation
+            // above already blocks `..`.
+            let canon_dir = std::fs::canonicalize(&dir)
+                .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", dir.display())))?;
+            let canon_path = std::fs::canonicalize(&path)
+                .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", path.display())))?;
+            if !canon_path.starts_with(&canon_dir) {
+                return Err(Error::Tool(format!(
+                    "path '{}' escaped KMS root",
+                    path.display()
+                )));
+            }
+            canon_path
+        }
         other => return Err(Error::Tool(format!("invalid kind '{other}'"))),
     };
-    let stem = name.trim_end_matches(".md");
-    let path = dir.join(format!("{stem}.md"));
-    if !path.exists() {
-        return Err(Error::Tool(format!("not found: {}", path.display())));
-    }
-    // Canonicalize both and confirm path lives inside dir — defense
-    // in depth even though the bare-name validation above already
-    // blocks `..`.
-    let canon_dir = std::fs::canonicalize(&dir)
-        .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", dir.display())))?;
-    let canon_path = std::fs::canonicalize(&path)
-        .map_err(|e| Error::Tool(format!("canonicalize {}: {e}", path.display())))?;
-    if !canon_path.starts_with(&canon_dir) {
-        return Err(Error::Tool(format!(
-            "path '{}' escaped KMS root",
-            path.display()
-        )));
-    }
     let total_bytes = std::fs::metadata(&canon_path).map(|m| m.len()).unwrap_or(0);
     if total_bytes <= BROWSE_FILE_BYTE_CAP {
         let content = std::fs::read_to_string(&canon_path)
@@ -2507,6 +5385,8 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
         resolve(dst_name).ok_or_else(|| Error::Tool(format!("KMS '{dst_name}' not found")))?;
     ensure_writable(&dst)?;
 
+    // Copies pages in a loop; one index rebuild covers the lot.
+    let _batch = IndexBatch::new(&dst);
     let mut report = MergeReport::default();
     // (original_stem → new_stem) for renamed pages, used to rewrite
     // intra-KMS links inside the copied content.
@@ -2546,7 +5426,7 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
                     .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
                 let (_src_fm_map, src_body_only) = parse_frontmatter(&src_body);
                 let combined = combine_aggregator_bodies(&dst_body, &src_body_only, src_name);
-                std::fs::write(&dst_path, combined.as_bytes())
+                write_file(&dst_path, combined.as_bytes())
                     .map_err(|e| Error::Tool(format!("write {}: {e}", dst_path.display())))?;
                 report.pages_combined += 1;
                 report.combined.push(stem.clone());
@@ -2570,7 +5450,7 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
             let bytes = std::fs::read(&path)
                 .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
             let target = dst_pages.join(format!("{target_stem}.md"));
-            std::fs::write(&target, &bytes)
+            write_file(&target, &bytes)
                 .map_err(|e| Error::Tool(format!("write {}: {e}", target.display())))?;
         }
     }
@@ -2608,7 +5488,7 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
             let bytes = std::fs::read(&path)
                 .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
             let target = dst_sources.join(format!("{target_stem}.md"));
-            std::fs::write(&target, &bytes)
+            write_file(&target, &bytes)
                 .map_err(|e| Error::Tool(format!("write {}: {e}", target.display())))?;
         }
     }
@@ -2636,7 +5516,7 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
                 };
                 let rewritten = rewrite_merge_links(&body, &page_renames, &source_renames);
                 if rewritten != body {
-                    std::fs::write(&path, rewritten.as_bytes())
+                    write_file(&path, rewritten.as_bytes())
                         .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
                 }
             }
@@ -2665,13 +5545,97 @@ pub fn merge_into(src_name: &str, dst_name: &str) -> Result<MergeReport> {
     if !new_index.ends_with('\n') && !new_index.is_empty() {
         new_index.push('\n');
     }
-    std::fs::write(dst.index_path(), new_index.as_bytes())
+    write_file(dst.index_path(), new_index.as_bytes())
         .map_err(|e| Error::Tool(format!("write {}: {e}", dst.index_path().display())))?;
 
     // ── Log the merge on the destination ─────────────────────────
     append_log_header(&dst, "merge", src_name)?;
 
     Ok(report)
+}
+
+/// Frontmatter keys whose values are page slugs.
+const SLUG_KEYS: &[&str] = &[
+    "related",
+    "supersedes",
+    "superseded_by",
+    "parent",
+    "children",
+    "see_also",
+    "links",
+];
+
+/// dev-plan/64 P3.5: follow a rename or a merge into the frontmatter.
+///
+/// Links in the body were rewritten; `related: ["old", …]` was not, and the
+/// graph view, the research planner's neighbour lookup and lint all read
+/// `related:`. After renaming one page, every note that listed it pointed
+/// at nothing — silently, because a dangling `related:` is not a broken
+/// link to anything that checked.
+///
+/// Only a whole value is replaced, in a slug key's flow list, scalar, or
+/// block list — never a substring, so renaming `ai` leaves `ai-slop` alone.
+fn rewrite_slug_keys(text: &str, old: &str, new: &str) -> String {
+    let Some(rest) = text.strip_prefix("---") else {
+        return text.to_string();
+    };
+    let Some(end) = rest.find("\n---") else {
+        return text.to_string();
+    };
+    let (fm, tail) = rest.split_at(end);
+    let swap = |v: &str| -> Option<String> {
+        let t = v.trim();
+        let bare = t.trim_matches(|c| c == '"' || c == '\'');
+        (bare == old).then(|| v.replacen(bare, new, 1))
+    };
+    let mut in_slug_block = false;
+    let mut changed = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in fm.split('\n') {
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            in_slug_block = false;
+            if let Some((key, val)) = line.split_once(':') {
+                if SLUG_KEYS.contains(&key.trim()) {
+                    let v = val.trim();
+                    if v.is_empty() {
+                        in_slug_block = true;
+                    } else if let Some(inner) =
+                        v.strip_prefix('[').and_then(|x| x.strip_suffix(']'))
+                    {
+                        let items: Vec<String> = inner
+                            .split(',')
+                            .map(|it| swap(it).unwrap_or_else(|| it.to_string()))
+                            .collect();
+                        let joined = items.join(",");
+                        if joined != inner {
+                            changed = true;
+                            lines.push(format!("{key}: [{joined}]"));
+                            continue;
+                        }
+                    } else if let Some(sw) = swap(v) {
+                        changed = true;
+                        lines.push(format!("{key}: {}", sw.trim()));
+                        continue;
+                    }
+                }
+            }
+        } else if in_slug_block {
+            if let Some(item) = line.trim_start().strip_prefix("- ") {
+                if let Some(sw) = swap(item) {
+                    let pad = &line[..line.len() - line.trim_start().len()];
+                    changed = true;
+                    lines.push(format!("{pad}- {}", sw.trim()));
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if !changed {
+        return text.to_string();
+    }
+    format!("---{}{tail}", lines.join("\n"))
 }
 
 /// Rewrite the renamed-on-collision link forms inside a body of
@@ -2689,6 +5653,8 @@ fn rewrite_merge_links(
         out = out.replace(&format!("pages/{old}.md"), &format!("pages/{new}.md"));
         out = out.replace(&format!("[[{old}]]"), &format!("[[{new}]]"));
         out = out.replace(&format!("[[{old}|"), &format!("[[{new}|"));
+        out = out.replace(&format!("[[{old}#"), &format!("[[{new}#"));
+        out = rewrite_slug_keys(&out, old, new);
     }
     for (old, new) in source_renames {
         out = out.replace(&format!("sources/{old}.md"), &format!("sources/{new}.md"));
@@ -2791,6 +5757,8 @@ fn wikilinks_to_okf(body: &str) -> String {
 /// `/sources/…`, `/references/…`) into KMS-relative form so `lint` /
 /// `auto_link` / the search index recognise them.
 fn okf_links_to_kms(body: &str) -> String {
+    let body = strip_backlink_section(body);
+    let body = body.as_str();
     body.replace("](/pages/", "](pages/")
         .replace("](/sources/", "](sources/")
         .replace("](/references/", "](sources/")
@@ -3024,6 +5992,7 @@ pub fn export_okf(name: &str, out_dir: &Path) -> Result<OkfExportReport> {
     };
 
     // ── pages → pages/ ────────────────────────────────────────────
+    let backlinks = backlink_map(&kref);
     let okf_pages = out_dir.join("pages");
     std::fs::create_dir_all(&okf_pages)
         .map_err(|e| Error::Tool(format!("mkdir {}: {e}", okf_pages.display())))?;
@@ -3040,6 +6009,17 @@ pub fn export_okf(name: &str, out_dir: &Path) -> Result<OkfExportReport> {
             };
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             let (fm, body) = parse_frontmatter(&raw);
+            // A bundle leaves the KMS behind, so the reverse edges have
+            // to travel with it: nothing outside recomputes them, and a
+            // snapshot cannot go stale.
+            let stem = fname.trim_end_matches(".md");
+            let mut body = strip_backlink_section(&body);
+            if let Some(links) = backlinks.get(stem).filter(|l| !l.is_empty()) {
+                body.push_str(&format!("\n\n{BACKLINK_HEADING}\n\n"));
+                for (slug, title) in links {
+                    body.push_str(&format!("- [{title}](/pages/{slug}.md)\n"));
+                }
+            }
             let okf = write_frontmatter(&kms_fm_to_okf(&fm), &wikilinks_to_okf(&body));
             std::fs::write(okf_pages.join(&fname), okf.as_bytes())
                 .map_err(|e| Error::Tool(format!("write page {fname}: {e}")))?;
@@ -3210,6 +6190,7 @@ fn collect_okf_concepts(bundle: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
 /// pages rather than translated, so the result is always KMS-native.
 /// Errors if a KMS by that name already exists at the target scope.
 pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImportReport> {
+    validate_name(name)?;
     if !bundle.is_dir() {
         return Err(Error::Tool(format!(
             "'{}' is not a directory",
@@ -3262,7 +6243,7 @@ pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImpor
         let (fm, body) = parse_frontmatter(&raw);
         let body = rewrite_okf_concept_links(&body, &rel_to_stem);
         let page = write_frontmatter(&okf_fm_to_kms(&fm), &okf_links_to_kms(&body));
-        std::fs::write(kref.pages_dir().join(format!("{stem}.md")), page.as_bytes())
+        write_file(kref.pages_dir().join(format!("{stem}.md")), page.as_bytes())
             .map_err(|e| Error::Tool(format!("write page {stem}: {e}")))?;
         report.pages += 1;
     }
@@ -3297,7 +6278,7 @@ pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImpor
                     } else {
                         content
                     };
-                    std::fs::write(&dst, restored.as_bytes())
+                    write_file(&dst, restored.as_bytes())
                         .map_err(|e| Error::Tool(format!("write source {fname}: {e}")))?;
                 } else {
                     std::fs::copy(&path, &dst)
@@ -3310,7 +6291,7 @@ pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImpor
 
     // ── log.md (OKF → KMS form), if present ───────────────────────
     if let Ok(log_raw) = std::fs::read_to_string(bundle.join("log.md")) {
-        std::fs::write(kref.log_path(), okf_log_to_kms(&log_raw).as_bytes())
+        write_file(kref.log_path(), okf_log_to_kms(&log_raw).as_bytes())
             .map_err(|e| Error::Tool(format!("write log.md: {e}")))?;
     }
 
@@ -3322,7 +6303,7 @@ pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImpor
         } else {
             schema
         };
-        std::fs::write(kref.schema_path(), restored.as_bytes())
+        write_file(kref.schema_path(), restored.as_bytes())
             .map_err(|e| Error::Tool(format!("write SCHEMA.md: {e}")))?;
     }
 
@@ -3341,43 +6322,11 @@ pub fn import_okf(bundle: &Path, name: &str, scope: KmsScope) -> Result<OkfImpor
 /// per page, summary taken from the page's `topic`/`description`
 /// frontmatter, falling back to its first body line.
 fn rebuild_index_from_pages(kref: &KmsRef) -> Result<()> {
-    let mut stems: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(kref.pages_dir()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                stems.push(stem.to_string());
-            }
-        }
-    }
-    stems.sort();
-    let mut out = format!("# {}\n\n", kref.name);
-    for stem in &stems {
-        let raw = std::fs::read_to_string(kref.pages_dir().join(format!("{stem}.md")))
-            .unwrap_or_default();
-        let (fm, body) = parse_frontmatter(&raw);
-        let summary = fm
-            .get("topic")
-            .or_else(|| fm.get("description"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                body.lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with('#'))
-                    .unwrap_or("")
-                    .chars()
-                    .take(80)
-                    .collect()
-            });
-        out.push_str(&format!("- [{stem}](pages/{stem}.md) — {summary}\n"));
-    }
-    std::fs::write(kref.index_path(), out.as_bytes())
-        .map_err(|e| Error::Tool(format!("write index.md: {e}")))?;
-    Ok(())
+    // Was a third, subtly-different index renderer (topic-only
+    // summaries, no categories, no source block). Folded into the one
+    // generator so an OKF import lands the same index every other
+    // write path produces.
+    rebuild_index(kref).map(|_| ())
 }
 
 /// Knobs for [`auto_link`].
@@ -3521,7 +6470,20 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
     let mut compiled: Vec<(Regex, String, String)> = Vec::new();
     for (key, slug) in &candidates {
         let escaped = regex::escape(key);
-        let re = match Regex::new(&format!(r"(?i)\b{escaped}\b")) {
+        // `\b` only makes sense next to a word character; a key such as
+        // "Alibaba (Qwen)" ends in `)` and would never match with it.
+        let is_word = |c: Option<char>| c.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false);
+        let lead = if is_word(key.chars().next()) {
+            r"\b"
+        } else {
+            ""
+        };
+        let tail = if is_word(key.chars().next_back()) {
+            r"\b"
+        } else {
+            ""
+        };
+        let re = match Regex::new(&format!(r"(?i){lead}{escaped}{tail}")) {
             Ok(r) => r,
             Err(_) => continue, // pathological key; skip rather than abort
         };
@@ -3529,9 +6491,16 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
     }
 
     // Pattern for "protected" inline regions we must not match inside:
-    // existing wikilinks, markdown links, and inline code spans.
-    let protect_re = Regex::new(r"(?:\[\[[^\]\n]+\]\]|\[[^\]\n]+\]\([^)\n]+\)|`[^`\n]+`)")
-        .expect("static regex");
+    // existing wikilinks, markdown links, inline code spans — and bare
+    // URLs. A bare URL is none of the first three, so a vault-wide
+    // `/kms link --apply` used to rewrite a word inside the address
+    // itself: research pages ended up citing
+    // `https://…deepseek-v4-adapted-[[huawei]]-chips…`, which resolves
+    // nowhere. Found by `/kms verify` on an 18-page vault.
+    let protect_re = Regex::new(
+        r"(?:\[\[[^\]\n]+\]\]|\[[^\]\n]+\]\([^)\n]+\)|`[^`\n]+`|<?(?:kms://[^\n]*|[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s)>\]]+)>?)",
+    )
+    .expect("static regex");
 
     let mut report = AutoLinkReport::default();
 
@@ -3551,6 +6520,14 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
             std::collections::HashSet::new();
         // Also seed with self so a page never links to itself.
         linked_in_page.insert(stem.clone());
+        // Bold mentions anywhere in the page win over an earlier plain
+        // mention: reserve their slugs now so the first-occurrence
+        // pass below leaves the plain text alone.
+        for (_re, key, slug) in &compiled {
+            if slug != stem && body.contains(&format!("**{key}**")) {
+                linked_in_page.insert(slug.clone());
+            }
+        }
 
         for line in body.split_inclusive('\n') {
             let trimmed_start = line.trim_start();
@@ -3575,6 +6552,26 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
             });
             let mut working = protected.into_owned();
 
+            // A bold mention (`**Alibaba (Qwen)**`) is the author marking
+            // a key entry: link every one of them, not just the first
+            // plain occurrence, and drop the bold so the link is bare.
+            for (_re, key, slug) in &compiled {
+                if slug == stem {
+                    continue;
+                }
+                let bold = format!("**{key}**");
+                if working.contains(&bold) {
+                    working = working.replace(&bold, &format!("[[{slug}|{key}]]"));
+                    linked_in_page.insert(slug.clone());
+                    report.links_added += 1;
+                    report.hits.push(LinkHit {
+                        page_stem: stem.clone(),
+                        target_slug: slug.clone(),
+                        matched: bold,
+                    });
+                }
+            }
+
             for (re, _key, slug) in &compiled {
                 if linked_in_page.contains(slug) {
                     continue;
@@ -3582,7 +6579,13 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
                 if let Some(m) = re.find(&working) {
                     let matched_text = m.as_str().to_string();
                     let (start, end) = (m.start(), m.end());
-                    let replacement = format!("[[{slug}]]");
+                    // Keep what the author wrote as the display text —
+                    // `[[alibaba]]` would render as "alibaba".
+                    let replacement = if matched_text == *slug {
+                        format!("[[{slug}]]")
+                    } else {
+                        format!("[[{slug}|{matched_text}]]")
+                    };
                     working.replace_range(start..end, &replacement);
                     linked_in_page.insert(slug.clone());
                     report.links_added += 1;
@@ -3615,7 +6618,7 @@ pub fn auto_link(kref: &KmsRef, opts: AutoLinkOptions) -> Result<AutoLinkReport>
                 String::with_capacity(frontmatter_block.len() + rewritten_body.len());
             new_full.push_str(frontmatter_block);
             new_full.push_str(&rewritten_body);
-            std::fs::write(path, new_full.as_bytes())
+            write_file(path, new_full.as_bytes())
                 .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
         }
     }
@@ -3792,7 +6795,7 @@ pub async fn auto_link_llm(
             let mut full = String::with_capacity(page.frontmatter_block.len() + new_body.len());
             full.push_str(&page.frontmatter_block);
             full.push_str(&new_body);
-            std::fs::write(&page.path, full.as_bytes())
+            write_file(&page.path, full.as_bytes())
                 .map_err(|e| Error::Tool(format!("write {}: {e}", page.path.display())))?;
         }
     }
@@ -4027,7 +7030,12 @@ async fn llm_link_oneshot(
         };
         match next {
             Ok(Some(Ok(ProviderEvent::TextDelta(s)))) => text.push_str(&s),
-            Ok(Some(Ok(ProviderEvent::MessageStop { .. }))) => break,
+            Ok(Some(Ok(ProviderEvent::MessageStop { usage, .. }))) => {
+                if let Some(u) = &usage {
+                    crate::usage::note_side_usage(model, u);
+                }
+                break;
+            }
             Ok(Some(Ok(_))) => {}
             Ok(Some(Err(e))) => return Err(e),
             Ok(None) => break,
@@ -4041,61 +7049,40 @@ async fn llm_link_oneshot(
     Ok(text)
 }
 
-fn remove_index_bullet(kref: &KmsRef, stem: &str) -> Result<()> {
-    let path = kref.index_path();
-    let Ok(existing) = std::fs::read_to_string(&path) else {
+/// Index maintenance after a page is removed. `index.md` is fully
+/// regenerated rather than line-edited: the old code filtered out
+/// lines containing `(pages/<stem>.md)`, which also nuked any index
+/// line whose *summary text* happened to mention another page's link.
+fn remove_index_bullet(kref: &KmsRef, _stem: &str) -> Result<()> {
+    if index_batch_active() {
         return Ok(());
-    };
-    let needle = format!("(pages/{stem}.md)");
-    let filtered: Vec<&str> = existing.lines().filter(|l| !l.contains(&needle)).collect();
-    let mut new_body = filtered.join("\n");
-    if !new_body.ends_with('\n') && !new_body.is_empty() {
-        new_body.push('\n');
     }
-    std::fs::write(&path, new_body.as_bytes())
-        .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
-    Ok(())
+    rebuild_index(kref).map(|_| ())
 }
 
-/// Update index.md to reflect a write. Adds a fresh bullet (or
-/// replaces an existing one for the same page). Categorization is a
-/// hint — the actual rendering for the system prompt is built from
-/// per-page frontmatter at read time, so this is just so the on-disk
-/// index.md stays human-readable.
+/// Index maintenance after a page is written.
+///
+/// This used to append a bullet to `index.md` in write order while the
+/// system prompt rebuilt its own categorised list from frontmatter and
+/// ignored `index.md` entirely — two indexes for the same KMS, drifting
+/// apart, with the human reading one and the model the other. Both now
+/// come from [`scan_index_entries`], so `index.md` IS what the model
+/// sees (plus the source catalogue), regenerated on every write.
+///
+/// The `summary` / `category` / `existed` arguments are kept so call
+/// sites read the same; the values are re-derived from the page on
+/// disk, which is authoritative.
 fn update_index_for_write(
     kref: &KmsRef,
-    stem: &str,
-    summary: &str,
+    _stem: &str,
+    _summary: &str,
     _category: Option<&str>,
-    existed: bool,
+    _existed: bool,
 ) -> Result<()> {
-    use std::io::Write;
-    let path = kref.index_path();
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let needle = format!("(pages/{stem}.md)");
-    if existed || existing.contains(&needle) {
-        existing = existing
-            .lines()
-            .filter(|l| !l.contains(&needle))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !existing.ends_with('\n') {
-            existing.push('\n');
-        }
+    if index_batch_active() {
+        return Ok(());
     }
-    if !existing.ends_with('\n') && !existing.is_empty() {
-        existing.push('\n');
-    }
-    existing.push_str(&format!("- [{stem}](pages/{stem}.md) — {summary}\n"));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| Error::Tool(format!("open {}: {e}", path.display())))?;
-    f.write_all(existing.as_bytes())
-        .map_err(|e| Error::Tool(format!("write {}: {e}", path.display())))?;
-    Ok(())
+    rebuild_index(kref).map(|_| ())
 }
 
 /// M6.25 BUG #7: append a header-style log entry for greppability.
@@ -4126,6 +7113,23 @@ pub struct LintReport {
     pub index_orphans: Vec<String>, // index entry but no underlying file
     pub missing_in_index: Vec<String>, // page file but no index entry
     pub missing_frontmatter: Vec<String>, // page has no `---` block
+    /// Archived sources no page cites — ingested material nothing was
+    /// ever built from. Previously invisible: lint looked at `pages/`
+    /// only, so an ingest that produced nothing usable left no trace.
+    pub orphan_sources: Vec<String>,
+    /// `(page, source)` where the page's frontmatter `sources:` names a
+    /// file that isn't in `sources/`.
+    pub dangling_source_refs: Vec<(String, String)>,
+    /// Pages still carrying `status: derived` — an ingest whose page
+    /// nobody has curated yet. Not an error; a work queue.
+    pub derived_pages: Vec<String>,
+    /// `(page, updated)` still carrying `status: researching` — the
+    /// placeholder `/research` writes before it starts and replaces when
+    /// it finishes. One that is still here is a run that died: nothing
+    /// else flagged it, it sat in the index advertising its placeholder
+    /// text, and every later planner read it as a note that already
+    /// covers the subject.
+    pub abandoned_research: Vec<(String, String)>,
     /// (page_stem, source_key, missing_field) — `source_key` is `"global"`
     /// or the page's `category:` value, indicating which manifest rule the
     /// field came from. Empty when no manifest exists or the manifest's
@@ -4141,7 +7145,123 @@ impl LintReport {
             + self.missing_in_index.len()
             + self.missing_frontmatter.len()
             + self.missing_required_fields.len()
+            + self.orphan_sources.len()
+            + self.dangling_source_refs.len()
+            + self.abandoned_research.len()
     }
+}
+
+/// One lint issue, flattened so the GUI can render a list and open
+/// what each row is about (dev-plan/64 P5.6). `/kms lint` prints the
+/// same report grouped by category; a person reading it in a sidebar
+/// wants to click the page, not retype its name.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LintFinding {
+    /// Category slug, for grouping and for a stable key.
+    pub kind: String,
+    /// What is wrong, as a sentence about `target`.
+    pub detail: String,
+    /// `page` | `source` | empty when there is nothing to open.
+    pub target_kind: String,
+    /// The file stem the viewer should open.
+    pub target: String,
+}
+
+/// [`LintReport`] as a flat list, worst first: things that are broken,
+/// then things that are unfinished, then things that are merely
+/// unreferenced.
+pub fn lint_findings(report: &LintReport) -> Vec<LintFinding> {
+    let mut out = Vec::new();
+    let mut push = |kind: &str, detail: String, target_kind: &str, target: &str| {
+        out.push(LintFinding {
+            kind: kind.into(),
+            detail,
+            target_kind: target_kind.into(),
+            target: target.into(),
+        });
+    };
+    for (page, target) in &report.broken_links {
+        push(
+            "broken_link",
+            format!("links to `{target}`, which is not a page"),
+            "page",
+            page,
+        );
+    }
+    for (page, source) in &report.dangling_source_refs {
+        push(
+            "dangling_source",
+            format!("cites `{source}`, which is not archived"),
+            "page",
+            page,
+        );
+    }
+    for page in &report.missing_frontmatter {
+        push(
+            "missing_frontmatter",
+            "has no frontmatter".into(),
+            "page",
+            page,
+        );
+    }
+    for (page, key, field) in &report.missing_required_fields {
+        push(
+            "missing_field",
+            format!("has no `{field}:` (required by {key})"),
+            "page",
+            page,
+        );
+    }
+    for stem in &report.index_orphans {
+        push(
+            "index_orphan",
+            format!("`{stem}` is in the index, but the file is gone"),
+            "",
+            "",
+        );
+    }
+    for (page, updated) in &report.abandoned_research {
+        push(
+            "abandoned_research",
+            format!("still `status: researching` since {updated} — the run died"),
+            "page",
+            page,
+        );
+    }
+    for page in &report.derived_pages {
+        push(
+            "derived",
+            "came from an ingest and has not been written up".into(),
+            "page",
+            page,
+        );
+    }
+    for page in &report.missing_in_index {
+        push(
+            "missing_in_index",
+            "is not in the index".into(),
+            "page",
+            page,
+        );
+    }
+    for page in &report.orphan_pages {
+        push("orphan_page", "nothing links to it".into(), "page", page);
+    }
+    for src in &report.orphan_sources {
+        // The report names the file; the viewer takes the stem, and
+        // re-resolves the extension itself (a source is not always .md).
+        let stem = Path::new(src)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.clone());
+        push(
+            "orphan_source",
+            "is archived and nothing cites it".into(),
+            "source",
+            &stem,
+        );
+    }
+    out
 }
 
 /// Walk a KMS and report common health issues. Pure-read; doesn't
@@ -4188,10 +7308,87 @@ pub fn lint(kref: &KmsRef) -> Result<LintReport> {
         .read_manifest()
         .map(|m| m.frontmatter_required)
         .unwrap_or_default();
-    let link_re = regex::Regex::new(r"\(pages/([^)]+?)\.md\)").unwrap();
     let mut inbound_targets: HashSet<String> = HashSet::new();
+    let source_stems: HashSet<String> = list_sources(kref)
+        .iter()
+        .flat_map(|s| [s.stem.clone(), s.file_name()])
+        .collect();
+    let mut cited_sources: HashSet<String> = HashSet::new();
+    // `/research` writes `sources: [3, 4, 5]` — indices into the KMS's
+    // citation registry, not filenames. Lint read them as filenames, so a
+    // freshly researched vault reported every page as citing missing
+    // archives (99 findings on a 39-page base, all false), which is the
+    // quickest way to teach someone never to run it again.
+    let registry: std::collections::HashMap<u32, String> =
+        crate::research::registry::SourceRegistry::load(kref)
+            .meta()
+            .into_iter()
+            // `meta()` is `(index, title, url)` — the URL is last.
+            .map(|(index, _title, url)| (index, url))
+            .collect();
     for (stem, body) in &page_bodies {
         let (fm, _rest) = parse_frontmatter(body);
+        // Source provenance: `sources:` naming a file that isn't there
+        // is a broken citation, and every named file counts as cited so
+        // the orphan-source pass below can tell dead archives from live
+        // ones.
+        if let Some(raw) = fm.get("sources") {
+            for token in sources_entries(raw) {
+                if source_entry_is_external_provenance(token) {
+                    continue;
+                }
+                // A citation index: good if the registry knows it, and its
+                // archive (when one was written) counts as cited.
+                if let Ok(index) = token.parse::<u32>() {
+                    match registry.get(&index) {
+                        Some(url) => {
+                            let archive = crate::research::kms_writer::url_to_filename(url);
+                            if source_stems.contains(&archive) {
+                                cited_sources.insert(archive);
+                            }
+                        }
+                        None => report.dangling_source_refs.push((
+                            stem.clone(),
+                            format!("[{index}] (not in the citation registry)"),
+                        )),
+                    }
+                    continue;
+                }
+                if source_stems.contains(token) {
+                    cited_sources.insert(
+                        token
+                            .rsplit_once('.')
+                            .map(|(s, _)| s)
+                            .unwrap_or(token)
+                            .to_string(),
+                    );
+                } else {
+                    report
+                        .dangling_source_refs
+                        .push((stem.clone(), token.to_string()));
+                }
+            }
+        }
+        if fm.get("status").map(|s| s.trim()) == Some("derived") {
+            report.derived_pages.push(stem.clone());
+        }
+        if fm.get("status").map(|s| s.trim()) == Some("researching") {
+            report.abandoned_research.push((
+                stem.clone(),
+                fm.get("updated")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            ));
+        }
+        for target in extract_source_link_targets(body) {
+            cited_sources.insert(
+                target
+                    .rsplit_once('.')
+                    .map(|(s, _)| s)
+                    .unwrap_or(&target)
+                    .to_string(),
+            );
+        }
         if fm.is_empty() {
             report.missing_frontmatter.push(stem.clone());
         } else if !required_fields.is_empty() {
@@ -4217,8 +7414,12 @@ pub fn lint(kref: &KmsRef) -> Result<LintReport> {
                 }
             }
         }
-        for cap in link_re.captures_iter(body) {
-            let target = cap[1].to_string();
+        // Markdown links, `[[wikilinks]]` and `related:` all count as
+        // inbound links. Only the first did before — and `auto_link`,
+        // the KMS's own linker, writes wikilinks, so running
+        // `/kms link --apply` linked the whole vault and lint still
+        // reported every page as an orphan.
+        for target in outbound_page_links(body) {
             inbound_targets.insert(target.clone());
             if !all_stems.contains(&target) {
                 report.broken_links.push((stem.clone(), target));
@@ -4230,6 +7431,13 @@ pub fn lint(kref: &KmsRef) -> Result<LintReport> {
     for (stem, _) in &page_bodies {
         if !inbound_targets.contains(stem) {
             report.orphan_pages.push(stem.clone());
+        }
+    }
+
+    // Orphan sources: archived but nothing stands on them.
+    for src in list_sources(kref) {
+        if !cited_sources.contains(&src.stem) {
+            report.orphan_sources.push(src.file_name());
         }
     }
 
@@ -4257,6 +7465,11 @@ pub fn lint(kref: &KmsRef) -> Result<LintReport> {
     report.missing_in_index.sort();
     report.missing_frontmatter.sort();
     report.missing_required_fields.sort();
+    report.orphan_sources.sort();
+    report.dangling_source_refs.sort();
+    report.derived_pages.sort();
+    report.abandoned_research.sort();
+    report.broken_links.dedup();
     Ok(report)
 }
 
@@ -4304,8 +7517,9 @@ fn migrate_0_to_1(kref: &KmsRef, dry_run: bool) -> Result<Vec<String>> {
         let manifest = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: std::collections::BTreeMap::new(),
+            entry: entry_page(kref),
         };
-        std::fs::write(
+        write_file(
             &manifest_path,
             serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into()),
         )
@@ -4459,6 +7673,48 @@ pub fn format_lint_report(name: &str, report: &LintReport) -> String {
             ));
         }
     }
+    if !report.dangling_source_refs.is_empty() {
+        out.push_str(&format!(
+            "\npages citing a source that isn't archived ({}):\n",
+            report.dangling_source_refs.len()
+        ));
+        for (page, src) in &report.dangling_source_refs {
+            out.push_str(&format!("  - {page} → sources/{src} (missing)\n"));
+        }
+    }
+    if !report.orphan_sources.is_empty() {
+        out.push_str(&format!(
+            "\narchived sources no page cites ({}):\n",
+            report.orphan_sources.len()
+        ));
+        for file in &report.orphan_sources {
+            out.push_str(&format!("  - sources/{file}\n"));
+        }
+    }
+    if !report.abandoned_research.is_empty() {
+        out.push_str(&format!(
+            "\n{} page(s) still `status: researching` — a research run that never finished. \
+             Re-run `/research` on the topic, or delete the placeholder:\n",
+            report.abandoned_research.len()
+        ));
+        for (stem, updated) in &report.abandoned_research {
+            if updated.is_empty() {
+                out.push_str(&format!("  - {stem}\n"));
+            } else {
+                out.push_str(&format!("  - {stem} (since {updated})\n"));
+            }
+        }
+    }
+    // Not counted in total_issues — a backlog, not a defect.
+    if !report.derived_pages.is_empty() {
+        out.push_str(&format!(
+            "\nnote: {} page(s) still `status: derived` (ingested, not yet curated):\n",
+            report.derived_pages.len()
+        ));
+        for stem in &report.derived_pages {
+            out.push_str(&format!("  - {stem}\n"));
+        }
+    }
     out
 }
 
@@ -4571,8 +7827,821 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+mod name_traversal_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_refuses_names_that_leave_the_kms_root() {
+        // Re-audit N11: KmsWrite passed the model's `kms` straight in.
+        for bad in ["../../skills", "..", "a/b", "/etc", ".thclaws", "x\\..\\y"] {
+            assert!(resolve_exact(bad).is_none(), "{bad}");
+            assert!(resolve(bad).is_none(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── sources as a first-class layer ───────────────────────────────
+
+    #[test]
+    fn an_uncurated_stub_is_not_kept_in_the_trash() {
+        let _home = scoped_home();
+        let kref = create("stub-trash-rt", KmsScope::Project).unwrap();
+        let before = crate::kms_trash::list_rows(&kref).len();
+
+        // What an ingest writes: a page nobody has curated.
+        write_page(&kref, "paper", "---\nstatus: derived\n---\n\nstub body\n").unwrap();
+        // What the research pipeline writes over it moments later.
+        write_page(
+            &kref,
+            "paper",
+            "---\ntitle: \"Paper\"\n---\n\nthe real page\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::kms_trash::list_rows(&kref).len(),
+            before,
+            "a stub the user never saw must not become a row they have to read"
+        );
+
+        // A page someone has written is kept, as before — an edit drops
+        // the `derived` marker, which is exactly the signal used here.
+        write_page(
+            &kref,
+            "paper",
+            "---\ntitle: \"Paper\"\n---\n\nedited again\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::kms_trash::list_rows(&kref).len(),
+            before + 1,
+            "overwriting a real page still keeps the version it replaced"
+        );
+    }
+
+    #[test]
+    fn one_sources_parser_reads_all_three_vocabularies() {
+        // `/research` writes indices, `/dream` writes session ids, an
+        // ingest writes a bare alias. All three arrive at the same
+        // readers and all three have to survive the same parse.
+        assert_eq!(sources_entries("[3, 7]"), vec!["3", "7"]);
+        assert_eq!(
+            sources_entries(r#"["sess-abc", "sess-def"]"#),
+            vec!["sess-abc", "sess-def"]
+        );
+        assert_eq!(sources_entries("my-paper"), vec!["my-paper"]);
+
+        // The regression this consolidation closes: `kms_sources`
+        // stripped quotes but not brackets, so the FIRST entry of a flow
+        // list reached it as `["sess-abc` and matched nothing.
+        assert_eq!(
+            sources_entries(r#"["sess-abc"]"#).first().copied(),
+            Some("sess-abc"),
+            "the opening bracket must not ride along on the first entry"
+        );
+
+        // Empty and absent both mean "nothing declared", not one entry
+        // of empty string.
+        assert!(sources_entries("[]").is_empty());
+        assert!(sources_entries("").is_empty());
+        assert!(sources_entries("   ").is_empty());
+
+        // Provenance that names nothing checkable is skipped; an alias
+        // and an index are both checkable, against the `sources/` folder
+        // and the citation registry respectively, so neither is
+        // "external" — folding those two together made `/kms lint` stop
+        // reporting an index the registry had never heard of.
+        assert!(source_entry_is_external_provenance("sess-abc"));
+        assert!(source_entry_is_external_provenance("session-abc"));
+        assert!(source_entry_is_external_provenance("memory"));
+        assert!(source_entry_is_external_provenance("https://example.com/x"));
+        assert!(!source_entry_is_external_provenance("my-paper"));
+        assert!(
+            !source_entry_is_external_provenance("3"),
+            "a citation index is checkable against the registry"
+        );
+    }
+
+    #[test]
+    fn source_path_resolves_every_supported_extension() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        for (name, body) in [
+            ("notes.txt", "plain"),
+            ("data.json", "{}"),
+            ("run.log", "line"),
+            ("page.html", "<p>x</p>"),
+        ] {
+            std::fs::write(k.sources_dir().join(name), body).unwrap();
+        }
+        // Bare stem resolves…
+        assert!(source_path(&k, "notes").unwrap().ends_with("notes.txt"));
+        assert!(source_path(&k, "data").unwrap().ends_with("data.json"));
+        assert!(source_path(&k, "run").unwrap().ends_with("run.log"));
+        // …and so does the full filename.
+        assert!(source_path(&k, "page.html").unwrap().ends_with("page.html"));
+        assert!(source_path(&k, "missing").is_err());
+    }
+
+    #[test]
+    fn source_path_rejects_traversal() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        for bad in ["../secret", "a/b", "..", "\0x"] {
+            assert!(source_path(&k, bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn browse_lists_non_markdown_sources() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.sources_dir().join("spec.txt"), "raw text").unwrap();
+        std::fs::write(k.sources_dir().join("cfg.json"), "{}").unwrap();
+
+        let listing = browse("nb").expect("kms browses");
+        let names: Vec<(String, String)> = listing
+            .sources
+            .iter()
+            .map(|f| (f.name.clone(), f.ext.clone()))
+            .collect();
+        assert!(names.contains(&("spec".into(), "txt".into())), "{names:?}");
+        assert!(names.contains(&("cfg".into(), "json".into())), "{names:?}");
+
+        // And the viewer can actually open them — the old code
+        // hard-coded `.md` and reported "not found".
+        let read = read_browse_file("nb", "source", "spec").unwrap();
+        assert_eq!(read.content, "raw text");
+    }
+
+    #[test]
+    fn ingest_cross_extension_alias_collision_is_refused() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("notes.md");
+        let b = dir.path().join("notes.txt");
+        std::fs::write(&a, "# A\n\nfirst").unwrap();
+        std::fs::write(&b, "second").unwrap();
+
+        ingest(&k, &a, None, false).unwrap();
+        let err = ingest(&k, &b, None, false).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "got: {err}");
+        assert!(err.contains("notes.md"), "collision not named: {err}");
+
+        // --force replaces rather than leaving two archives claiming
+        // the same alias.
+        ingest(&k, &b, None, true).unwrap();
+        let files: Vec<String> = list_sources(&k)
+            .into_iter()
+            .map(|s| s.file_name())
+            .collect();
+        assert_eq!(files, vec!["notes.txt".to_string()], "{files:?}");
+    }
+
+    #[test]
+    fn ingest_records_provenance_in_the_catalog() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("spec.md");
+        std::fs::write(&src, "# The Spec\n\nBody text here.\n").unwrap();
+
+        ingest(&k, &src, None, false).unwrap();
+        let cat = crate::kms_sources::load(&k);
+        let rec = cat.entries.get("spec.md").expect("catalog entry written");
+        assert_eq!(rec.origin, crate::kms_sources::Origin::File);
+        assert!(rec.origin_ref.ends_with("spec.md"), "{}", rec.origin_ref);
+        assert_eq!(rec.title, "The Spec");
+        assert!(!rec.sha256.is_empty());
+        assert!(rec.bytes > 0);
+    }
+
+    #[test]
+    fn ingest_detects_byte_identical_duplicate() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("one.md");
+        let b = dir.path().join("two.md");
+        let content = "# Same\n\nIdentical bytes.\n";
+        std::fs::write(&a, content).unwrap();
+        std::fs::write(&b, content).unwrap();
+
+        assert!(ingest(&k, &a, None, false).unwrap().duplicate_of.is_none());
+        let second = ingest(&k, &b, None, false).unwrap();
+        assert_eq!(second.duplicate_of.as_deref(), Some("one.md"));
+    }
+
+    #[test]
+    fn ingest_derives_outline_from_source_headings() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("guide.md");
+        std::fs::write(
+            &src,
+            "# Guide\n\nOpening paragraph.\n\n## Setup\n\ntext\n\n## Usage\n\n\
+             ```\n# not a heading\n```\n\n### Flags\n\nmore\n",
+        )
+        .unwrap();
+
+        let r = ingest(&k, &src, None, false).unwrap();
+        let body = std::fs::read_to_string(&r.target).unwrap();
+        assert!(body.contains("## Outline of the source"), "{body}");
+        assert!(body.contains("- Setup"), "{body}");
+        assert!(body.contains("- Usage"), "{body}");
+        assert!(body.contains("  - Flags"), "nesting lost:\n{body}");
+        assert!(
+            !body.contains("not a heading"),
+            "fenced code treated as heading:\n{body}"
+        );
+        // The index summary is the lead, not a restatement of the name.
+        assert_eq!(r.summary, "Opening paragraph.");
+    }
+
+    #[test]
+    fn ingest_html_file_archives_markdown_not_tag_soup() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("doc.html");
+        std::fs::write(
+            &src,
+            "<html><head><title>The Doc</title><style>p{color:red}</style></head>\
+             <body><nav><a href='/x'>Nav</a></nav><h1>The Doc</h1>\
+             <p>Real prose here.</p><ul><li>one</li></ul></body></html>",
+        )
+        .unwrap();
+
+        let r = ingest(&k, &src, None, false).unwrap();
+        // Archived as markdown, not `.html`.
+        let archive = k.sources_dir().join("doc.md");
+        assert!(archive.exists(), "archive not converted to markdown");
+        assert!(!k.sources_dir().join("doc.html").exists());
+        let raw = std::fs::read_to_string(&archive).unwrap();
+        assert!(raw.contains("# The Doc"), "{raw}");
+        assert!(raw.contains("Real prose here."), "{raw}");
+        assert!(raw.contains("- one"), "{raw}");
+        assert!(!raw.contains("color:red"), "style leaked: {raw}");
+        assert!(!raw.contains("<body"), "tag soup survived: {raw}");
+
+        // Conversion is recorded, so the archive isn't mistaken for the
+        // original bytes.
+        let rec = crate::kms_sources::load(&k)
+            .entries
+            .remove("doc.md")
+            .unwrap();
+        assert_eq!(rec.converted_from.as_deref(), Some("text/html"));
+        assert_eq!(rec.title, "The Doc");
+        let page = std::fs::read_to_string(&r.target).unwrap();
+        assert!(page.contains("Converted from `text/html`"), "{page}");
+    }
+
+    #[test]
+    fn ingest_json_source_outlines_top_level_keys() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cfg.json");
+        std::fs::write(&src, r#"{"name":"x","items":[1,2,3],"nested":{"a":1}}"#).unwrap();
+
+        let r = ingest(&k, &src, None, false).unwrap();
+        let body = std::fs::read_to_string(&r.target).unwrap();
+        assert!(body.contains("`name` — string"), "{body}");
+        assert!(body.contains("`items` — array (3 items)"), "{body}");
+        assert!(body.contains("`nested` — object (1 keys)"), "{body}");
+    }
+
+    // ─── index ────────────────────────────────────────────────────────
+
+    /// The page-name list is bounded by bytes and says what it left out.
+    /// A count cap is no bound for Thai titles at three bytes a character,
+    /// and a silent cut reads to the model as "those pages do not exist".
+    #[test]
+    fn the_prompt_page_list_is_byte_bounded_and_admits_what_it_omits() {
+        let _home = scoped_home();
+        let k = create("big", KmsScope::User).unwrap();
+        let _batch = IndexBatch::new(&k);
+        for i in 0..200 {
+            write_page(
+                &k,
+                &format!("page-{i:03}"),
+                &format!(
+                    "---\ntitle: {}\n---\n\nbody\n",
+                    "มาตรฐานการครองชีพ".repeat(3)
+                ),
+            )
+            .unwrap();
+        }
+        let header = index_header(&k);
+        assert!(
+            header.len() < HEADER_PAGE_LIST_BYTES + 1_000,
+            "header is {} bytes",
+            header.len()
+        );
+        assert!(header.contains("200 page(s)"), "{header}");
+        assert!(header.contains("more — not listed"), "{header}");
+    }
+
+    /// A KMS is found by slug as well as by its exact name — and always
+    /// answers with its real name, so nothing records a second spelling.
+    #[test]
+    fn a_kms_is_found_by_slug_and_answers_with_its_real_name() {
+        let _home = scoped_home();
+        create("Age of Abundance", KmsScope::Project).unwrap();
+        create("คลังความรู้ ไทย", KmsScope::Project).unwrap();
+        for typed in [
+            "Age of Abundance",
+            "age-of-abundance",
+            "age_of_abundance",
+            "AgeOfAbundance",
+            "AGE OF ABUNDANCE",
+        ] {
+            let k = resolve(typed).unwrap_or_else(|| panic!("`{typed}` found nothing"));
+            assert_eq!(k.name, "Age of Abundance", "from `{typed}`");
+            assert!(k.root.ends_with("Age of Abundance"), "{:?}", k.root);
+        }
+        assert_eq!(resolve("คลังความรู้-ไทย").unwrap().name, "คลังความรู้ ไทย");
+        // Tone marks still matter: a different word is a different base.
+        assert!(resolve("คลังความรู-ไทย").is_none());
+
+        assert!(resolve("age-of").is_none(), "a prefix is not a match");
+        assert!(resolve("---").is_none());
+        // The exact lookup stays exact.
+        assert!(resolve_exact("age-of-abundance").is_none());
+    }
+
+    /// Two bases that read the same once folded: the exact name still
+    /// finds each, and the slug finds neither rather than picking one to
+    /// write into.
+    #[test]
+    fn an_ambiguous_slug_finds_nothing() {
+        let _home = scoped_home();
+        create("My Notes", KmsScope::Project).unwrap();
+        create("my-notes", KmsScope::Project).unwrap();
+        assert_eq!(resolve("My Notes").unwrap().name, "My Notes");
+        assert_eq!(resolve("my-notes").unwrap().name, "my-notes");
+        assert!(resolve("my_notes").is_none(), "ambiguous must not guess");
+    }
+
+    /// Two different names must never fold to one key. The old filter
+    /// kept Thai vowels and dropped Thai tone marks, so it turned words
+    /// into other words — and the research planner merges notes on this.
+    #[test]
+    fn folding_a_name_never_makes_two_thai_words_equal() {
+        for (a, b) in [("ก้าว", "กาว"), ("หน้า", "หนา"), ("เสื้อ", "เสือ")]
+        {
+            assert_ne!(fold_for_compare(a), fold_for_compare(b), "{a} vs {b}");
+        }
+        // What it is for still works.
+        assert_eq!(
+            fold_for_compare("Deep-Seek  V4!"),
+            fold_for_compare("deepseek v4")
+        );
+        assert_eq!(
+            fold_for_compare("มาตรฐาน การครองชีพ"),
+            fold_for_compare("มาตรฐาน\u{200B}การครองชีพ")
+        );
+    }
+
+    #[test]
+    fn wikilink_syntax_is_stripped_for_prose() {
+        assert_eq!(
+            strip_wikilink_syntax("ตอบโดย [[herbert-simon|Herbert Simon]] ในปี 1971"),
+            "ตอบโดย Herbert Simon ในปี 1971"
+        );
+        assert_eq!(
+            strip_wikilink_syntax("see [[jevons-paradox]]."),
+            "see jevons-paradox."
+        );
+        // A clipped summary can end inside a link.
+        assert_eq!(
+            strip_wikilink_syntax("see [[herbert-simon|Herbert Si…"),
+            "see Herbert Si…"
+        );
+        assert_eq!(strip_wikilink_syntax("plain"), "plain");
+    }
+
+    /// An index bullet has to stop somewhere a reader would. It used to
+    /// stop at exactly 120 characters, which in Thai lands mid-syllable.
+    #[test]
+    fn an_index_summary_stops_at_a_boundary() {
+        let short = "A small herding breed.";
+        assert_eq!(clip(short, 120), short, "under the cap, untouched");
+
+        // English: the sentence end inside the budget wins.
+        let two = "First sentence here. And then a second one that runs past the budget entirely.";
+        let cut = clip(two, 40);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(cut.starts_with("First sentence here."), "{cut}");
+
+        // Thai: no sentence-ending punctuation at all, so it falls back
+        // to a space — which in Thai separates phrases, not words.
+        let thai = "มาตรฐานการครองชีพ คือระดับความเป็นอยู่ที่วัดจากสินค้าและบริการ ที่ครัวเรือนเข้าถึงได้จริง";
+        let cut = clip(thai, 40);
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(
+            !cut.trim_end_matches('…').ends_with(' '),
+            "trailing space should be trimmed: {cut}"
+        );
+        assert!(
+            thai.starts_with(cut.trim_end_matches('…')),
+            "the kept part must be a real prefix, not a broken one: {cut}"
+        );
+
+        // A boundary in the first 60% is ignored rather than costing
+        // most of the summary.
+        let early =
+            "Dr. Somchai went on to describe the entire programme in considerable detail here";
+        let cut = clip(early, 60);
+        assert!(
+            cut.chars().count() > 40,
+            "early period cost too much: {cut}"
+        );
+    }
+
+    #[test]
+    fn index_summary_is_not_the_page_title_restated() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        // Exactly what KmsWrite produces: injected `# title` heading,
+        // then the body.
+        write_page(
+            &k,
+            "welsh-corgi",
+            "---\ntitle: Welsh Corgi\ncategory: dogs\n---\n\n\
+             A small herding breed from Pembrokeshire.\n",
+        )
+        .unwrap();
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(
+            index.contains("A small herding breed from Pembrokeshire."),
+            "summary is not the lead:\n{index}"
+        );
+        assert!(
+            !index.contains("— Welsh Corgi\n"),
+            "summary restates the title:\n{index}"
+        );
+    }
+
+    #[test]
+    fn on_disk_index_matches_the_prompt_index() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(&k, "alpha", "---\ncategory: one\n---\n\nAlpha body.\n").unwrap();
+        write_page(&k, "beta", "---\ncategory: two\n---\n\nBeta body.\n").unwrap();
+
+        let on_disk = std::fs::read_to_string(k.index_path()).unwrap();
+        // Both readers describe the same pages with the same summaries;
+        // pre-fix index.md was an append-ordered bullet list the prompt
+        // never looked at.
+        for needle in ["**one**", "**two**", "Alpha body.", "Beta body."] {
+            assert!(
+                on_disk.contains(needle),
+                "index.md missing {needle}:\n{on_disk}"
+            );
+        }
+        let on_demand = full_index(&k);
+        for needle in ["**one**", "**two**", "Alpha body.", "Beta body."] {
+            assert!(
+                on_demand.contains(needle),
+                "KmsRead(kind: \"index\") missing {needle}:\n{on_demand}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_marks_uncurated_derived_pages() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("raw.md");
+        std::fs::write(&src, "# Raw\n\nSome ingested prose.\n").unwrap();
+        ingest(&k, &src, None, false).unwrap();
+
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(index.contains("(derived — uncurated)"), "{index}");
+        assert!(index.contains("## Sources"), "no source block:\n{index}");
+        assert!(index.contains("raw.md"), "{index}");
+
+        // Curating the page drops the marker.
+        write_page(&k, "raw", "---\ncategory: notes\n---\n\nCurated now.\n").unwrap();
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(!index.contains("(derived — uncurated)"), "{index}");
+    }
+
+    #[test]
+    fn rebuild_index_drops_entries_for_deleted_pages() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(&k, "keep", "---\ncategory: c\n---\n\nKeep me.\n").unwrap();
+        write_page(&k, "drop", "---\ncategory: c\n---\n\nDrop me.\n").unwrap();
+        std::fs::remove_file(k.pages_dir().join("drop.md")).unwrap();
+        rebuild_index(&k).unwrap();
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(index.contains("keep"), "{index}");
+        assert!(!index.contains("(pages/drop.md)"), "{index}");
+    }
+
+    // ─── lint ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn lint_counts_wikilinks_as_inbound() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("hub.md"),
+            "---\ncategory: c\n---\n\nSee [[spoke]] for detail.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            k.pages_dir().join("spoke.md"),
+            "---\ncategory: c\n---\n\nDetail.\n",
+        )
+        .unwrap();
+
+        let report = lint(&k).unwrap();
+        // `spoke` is wikilinked, so it is NOT an orphan. Pre-fix lint
+        // only saw `(pages/x.md)` links, so `auto_link`'s own output
+        // never counted and every page stayed "orphan" forever.
+        assert!(
+            !report.orphan_pages.contains(&"spoke".to_string()),
+            "wikilink ignored: {:?}",
+            report.orphan_pages
+        );
+        assert!(report.orphan_pages.contains(&"hub".to_string()));
+    }
+
+    #[test]
+    fn lint_findings_name_what_to_open_worst_first() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("hub.md"),
+            "---\ncategory: c\n---\n\nSee [[nowhere]].\n",
+        )
+        .unwrap();
+        let sources = k.root.join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        std::fs::write(sources.join("unused.md"), "nobody cites me").unwrap();
+
+        let out = lint_findings(&lint(&k).unwrap());
+        assert!(!out.is_empty());
+        // A broken link is a thing that is broken; an uncited archive is
+        // only unreferenced. Broken comes first.
+        let pos = |kind: &str| out.iter().position(|f| f.kind == kind);
+        let broken = pos("broken_link").expect("broken link missing");
+        let orphan_src = pos("orphan_source").expect("orphan source missing");
+        assert!(broken < orphan_src, "{out:?}");
+
+        let f = &out[broken];
+        // The row opens the page that has the bad link, not the target,
+        // which by definition is not there to open.
+        assert_eq!(f.target, "hub");
+        assert_eq!(f.target_kind, "page");
+        assert!(f.detail.contains("nowhere"), "{}", f.detail);
+        assert_eq!(out[orphan_src].target_kind, "source");
+        assert_eq!(out[orphan_src].target, "unused");
+        // Every finding either names something to open or names nothing
+        // at all — never a target with no kind to open it as.
+        for f in &out {
+            assert_eq!(
+                f.target.is_empty(),
+                f.target_kind.is_empty(),
+                "half-specified target: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lint_reports_broken_wikilinks() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("hub.md"),
+            "---\ncategory: c\n---\n\nSee [[nowhere]].\n",
+        )
+        .unwrap();
+        let report = lint(&k).unwrap();
+        assert!(
+            report
+                .broken_links
+                .contains(&("hub".to_string(), "nowhere".to_string())),
+            "{:?}",
+            report.broken_links
+        );
+    }
+
+    #[test]
+    fn lint_flags_orphan_and_dangling_sources() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.sources_dir().join("unused.md"), "# Unused").unwrap();
+        std::fs::write(k.sources_dir().join("used.md"), "# Used").unwrap();
+        std::fs::write(
+            k.pages_dir().join("p.md"),
+            "---\ncategory: c\nsources: used, ghost\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        let report = lint(&k).unwrap();
+        assert_eq!(report.orphan_sources, vec!["unused.md".to_string()]);
+        assert_eq!(
+            report.dangling_source_refs,
+            vec![("p".to_string(), "ghost".to_string())]
+        );
+    }
+
+    /// What `/research` actually writes: `sources: [1, 2]`, indices into
+    /// the citation registry. Lint read them as filenames and reported
+    /// every researched page as citing missing archives — 99 findings on
+    /// a clean 39-page vault, all false.
+    #[test]
+    fn lint_reads_research_citation_indices() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let mut reg = crate::research::registry::SourceRegistry::load(&k);
+        let one = reg.index_for("https://example.com/a", "A");
+        let two = reg.index_for("https://example.com/b", "B");
+        reg.save(&k).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        // Only the first was archived; the second is cited but was never
+        // written to disk, which is not a lint matter.
+        std::fs::write(k.sources_dir().join("example-com-a.md"), "# A").unwrap();
+        std::fs::write(
+            k.pages_dir().join("p.md"),
+            format!("---\ntype: note\nsources: [{one}, {two}]\n---\n\nBody.\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            k.pages_dir().join("q.md"),
+            "---\ntype: note\nsources: [99]\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        let report = lint(&k).unwrap();
+        assert_eq!(
+            report.dangling_source_refs,
+            vec![(
+                "q".to_string(),
+                "[99] (not in the citation registry)".to_string()
+            )],
+            "known indices are fine; only an unknown one is a finding"
+        );
+        assert!(
+            report.orphan_sources.is_empty(),
+            "an archive cited by index is not an orphan: {:?}",
+            report.orphan_sources
+        );
+    }
+
+    /// A placeholder left by a research run that died is a finding. It
+    /// used to pass every check: valid frontmatter, an inbound link, a
+    /// fresh date, no numbers to be uncited.
+    #[test]
+    fn lint_flags_a_research_placeholder_nobody_finished() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("herbert-simon.md"),
+            "---\ntitle: Herbert Simon\ntype: note\nstatus: researching\nupdated: 2026-09-18\n---\n\n\
+             Researching \"Herbert Simon\" — this page is being written by `/research`.\n",
+        )
+        .unwrap();
+        let report = lint(&k).unwrap();
+        assert_eq!(
+            report.abandoned_research,
+            vec![("herbert-simon".to_string(), "2026-09-18".to_string())]
+        );
+        assert!(report.total_issues() >= 1);
+        assert!(format_lint_report("nb", &report).contains("never finished"));
+    }
+
+    #[test]
+    fn lint_accepts_non_file_provenance_values() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("p.md"),
+            "---\ncategory: c\nsources: session-abc123 memory https://x.test/a\n---\n\nBody.\n",
+        )
+        .unwrap();
+        let report = lint(&k).unwrap();
+        assert!(
+            report.dangling_source_refs.is_empty(),
+            "{:?}",
+            report.dangling_source_refs
+        );
+    }
+
+    // ─── directory ingest ─────────────────────────────────────────────
+
+    #[test]
+    fn ingest_dir_walks_and_disambiguates_by_path() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("api")).unwrap();
+        std::fs::create_dir_all(dir.path().join("web")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        std::fs::write(dir.path().join("api/auth.md"), "# API auth\n\napi body").unwrap();
+        std::fs::write(dir.path().join("web/auth.md"), "# Web auth\n\nweb body").unwrap();
+        std::fs::write(dir.path().join("top.txt"), "top body").unwrap();
+        std::fs::write(dir.path().join("skip.bin"), "binary").unwrap();
+        std::fs::write(dir.path().join(".hidden/x.md"), "hidden").unwrap();
+
+        let r = ingest_dir(&k, dir.path(), false).unwrap();
+        let mut got = r.ingested.clone();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "api-auth".to_string(),
+                "top".to_string(),
+                "web-auth".to_string()
+            ],
+            "unexpected set: {got:?}"
+        );
+        // Same-named files in sibling dirs did not collide.
+        assert!(k.pages_dir().join("api-auth.md").exists());
+        assert!(k.pages_dir().join("web-auth.md").exists());
+
+        // The batch guard defers per-file index rebuilds; the one at
+        // the end must still cover everything.
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        for stem in ["api-auth", "top", "web-auth"] {
+            assert!(index.contains(&format!("(pages/{stem}.md)")), "{index}");
+        }
+        assert!(index.contains("## Sources"), "{index}");
+    }
+
+    #[test]
+    fn index_batch_defers_then_rebuilds_once() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        {
+            let _batch = IndexBatch::new(&k);
+            write_page(&k, "a", "---\ncategory: c\n---\n\nA body.\n").unwrap();
+            write_page(&k, "b", "---\ncategory: c\n---\n\nB body.\n").unwrap();
+            // Deferred: index.md has not seen either page yet.
+            let mid = std::fs::read_to_string(k.index_path()).unwrap();
+            assert!(!mid.contains("(pages/a.md)"), "not deferred:\n{mid}");
+        }
+        // Rebuilt on drop.
+        let after = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(after.contains("A body."), "{after}");
+        assert!(after.contains("B body."), "{after}");
+    }
+
+    #[test]
+    fn ingest_dir_rejects_a_file() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.md");
+        std::fs::write(&f, "x").unwrap();
+        assert!(ingest_dir(&k, &f, false).is_err());
+    }
+
+    // ─── reindex ──────────────────────────────────────────────────────
+
+    #[test]
+    fn reindex_repairs_hand_edited_state() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(&k, "a", "---\ncategory: c\n---\n\nA body.\n").unwrap();
+        // Simulate everything that bypasses the write hooks: a page
+        // dropped in by hand, a source dropped in by hand, and a
+        // corrupted index.
+        std::fs::write(
+            k.pages_dir().join("b.md"),
+            "---\ncategory: c\n---\n\nB body.\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.sources_dir().join("dropped-in.txt"), "raw").unwrap();
+        std::fs::write(k.index_path(), "garbage\n").unwrap();
+
+        let r = reindex(&k).unwrap();
+        assert_eq!(r.pages, 2);
+        assert_eq!(r.sources, 1);
+        let index = std::fs::read_to_string(k.index_path()).unwrap();
+        assert!(index.contains("A body."), "{index}");
+        assert!(index.contains("B body."), "{index}");
+        assert!(index.contains("dropped-in.txt"), "{index}");
+        assert!(!index.contains("garbage"), "{index}");
+        // The catalogue backfilled the hand-dropped source.
+        assert!(crate::kms_sources::load(&k)
+            .entries
+            .contains_key("dropped-in.txt"));
+    }
 
     #[test]
     fn sanitize_alias_keeps_thai_and_other_unicode() {
@@ -4643,6 +8712,555 @@ mod tests {
             prev_userprofile,
             prev_cwd,
             _home_dir: dir,
+        }
+    }
+
+    /// A workspace with agents, as the host lays it out. Returns the
+    /// workspace root; cwd and `THCLAWS_WORKSPACE_ROOT` are what an agent
+    /// process spawned by the host would see.
+    struct HostGuard {
+        prev_ws: Option<String>,
+        _env: EnvGuard,
+    }
+
+    impl Drop for HostGuard {
+        fn drop(&mut self) {
+            match &self.prev_ws {
+                Some(v) => std::env::set_var("THCLAWS_WORKSPACE_ROOT", v),
+                None => std::env::remove_var("THCLAWS_WORKSPACE_ROOT"),
+            }
+        }
+    }
+
+    fn legacy_vault(ws: &Path, bot: &str, name: &str, page: &str) {
+        let pages = ws
+            .join(".thclaws/bots")
+            .join(bot)
+            .join(PROJECT_KMS_DIR)
+            .join(name)
+            .join("pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(
+            pages.join(format!("{page}.md")),
+            format!("# {page} of {bot}\n"),
+        )
+        .unwrap();
+    }
+
+    fn as_agent(bot: &str) -> (HostGuard, PathBuf) {
+        let env = scoped_home();
+        let ws = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let bot_dir = ws.join(".thclaws/bots").join(bot);
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        let prev_ws = std::env::var("THCLAWS_WORKSPACE_ROOT").ok();
+        std::env::set_var("THCLAWS_WORKSPACE_ROOT", &ws);
+        std::env::set_current_dir(&bot_dir).unwrap();
+        (HostGuard { prev_ws, _env: env }, ws)
+    }
+
+    /// dev-plan/64 P3.10. Six bugs in 48 hours were one bug: a function that
+    /// takes a name assumed the name was ASCII. Every such function goes
+    /// through one fixture here and must keep three promises — it returns
+    /// something, it does not change its own output, and it does not make
+    /// two different names the same.
+    #[test]
+    fn every_name_function_keeps_its_promises_on_every_script() {
+        const NAMES: &[&str] = &[
+            "ยุคที่ความฉลาดล้นเหลือ",
+            "ก้าว",
+            "กาว",
+            "ก้าวหน้า",
+            "กาวหนา",
+            "มาตรฐานการครองชีพ",
+            "知識管理",
+            "知识管理",
+            "ナレッジ",
+            "إدارة المعرفة",
+            "Ζήνων",
+            "naïve café",
+            "naive cafe",
+            "Age of Abundance",
+            "claude-code",
+            "claude code hooks",
+            "🧠 second brain",
+            "v2.0 — final (draft)",
+            "a/b\\c:d*e?f",
+        ];
+        type NameFn = (&'static str, fn(&str) -> String);
+        let fns: &[NameFn] = &[
+            ("kms::sanitize_alias", sanitize_alias),
+            (
+                "research::sanitize_slug",
+                crate::research::digest::sanitize_slug,
+            ),
+        ];
+        for (label, f) in fns {
+            let mut seen: std::collections::HashMap<String, &str> = Default::default();
+            for name in NAMES {
+                let out = f(name);
+                assert!(!out.is_empty(), "{label}({name:?}) is empty");
+                assert_eq!(f(&out), out, "{label} is not idempotent on {name:?}");
+                assert!(
+                    !out.contains(['/', '\\', '\0']) && !out.contains(".."),
+                    "{label}({name:?}) = {out:?} is not a safe file name"
+                );
+                assert!(
+                    !out.chars().any(|c| c.is_control()) && !Path::new(&out).is_absolute(),
+                    "{label}({name:?}) = {out:?} would be refused as a page name"
+                );
+                if let Some(other) = seen.insert(out.clone(), name) {
+                    panic!("{label} makes {other:?} and {name:?} the same: {out:?}");
+                }
+            }
+        }
+        // Loose matching may merge spellings of ONE name; never two names.
+        let mut folded: std::collections::HashMap<String, &str> = Default::default();
+        for name in NAMES {
+            let out = fold_for_compare(name);
+            assert!(!out.is_empty(), "fold_for_compare({name:?}) is empty");
+            assert_eq!(
+                fold_for_compare(&out),
+                out,
+                "fold is not idempotent on {name:?}"
+            );
+            if let Some(other) = folded.insert(out.clone(), name) {
+                let same_name = matches!(
+                    (other, *name),
+                    ("naïve café", "naive cafe") | ("naive cafe", "naïve café")
+                );
+                assert!(
+                    same_name,
+                    "fold makes {other:?} and {name:?} the same: {out:?}"
+                );
+            }
+        }
+        // Archive names: a Thai URL and its neighbour stay apart.
+        let urls = [
+            "https://th.wikipedia.org/wiki/ก้าว",
+            "https://th.wikipedia.org/wiki/กาว",
+            "https://example.com/a?x=1",
+            "https://example.com/a?x=2",
+            "https://example.com/a#frag",
+        ];
+        let names: Vec<String> = urls
+            .iter()
+            .map(|u| crate::research::kms_writer::url_to_filename(u))
+            .collect();
+        for (u, n) in urls.iter().zip(&names) {
+            assert!(!n.is_empty() && !n.contains('/'), "{u} → {n:?}");
+        }
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[2], names[3]);
+    }
+
+    /// dev-plan/64 P3.4. Every append, edit and stale mark parses a page's
+    /// frontmatter and writes it back. What the parser does not understand
+    /// it must carry, not drop: a block list (how Obsidian writes `tags:`)
+    /// came back empty and was written back empty.
+    #[test]
+    fn frontmatter_survives_a_round_trip() {
+        let src = "---\n# a comment\ntitle: \"He said \\\"hi\\\": ok\"\ntags:\n  - alpha\n  - \"b, c\"\naliases: [\"x\", y]\nsummary: >\n  folded line one\n  folded line two\nnested:\n  key: value\n  other: 2\nempty:\nurl: https://example.com/a#b\n---\nbody\n";
+        let (fm, body) = parse_frontmatter(src);
+        assert_eq!(fm.get("title").unwrap(), "He said \"hi\": ok");
+        assert_eq!(fm.get("tags").unwrap(), "[alpha, \"b, c\"]");
+        assert_eq!(fm.get("aliases").unwrap(), "[\"x\", y]");
+        assert_eq!(
+            fm.get("summary").unwrap(),
+            ">\n  folded line one\n  folded line two"
+        );
+        assert_eq!(fm.get("nested").unwrap(), "\n  key: value\n  other: 2");
+        assert!(
+            !fm.contains_key("key"),
+            "a nested key is not a top-level key"
+        );
+        assert_eq!(fm.get("empty").unwrap(), "");
+        assert_eq!(fm.get("url").unwrap(), "https://example.com/a#b");
+        assert_eq!(body, "body\n");
+
+        let once = write_frontmatter(&fm, &body);
+        assert!(
+            once.contains("summary: >\n  folded line one\n  folded line two\n"),
+            "{once}"
+        );
+        assert!(
+            once.contains("nested:\n  key: value\n  other: 2\n"),
+            "{once}"
+        );
+        assert!(once.contains("tags: [alpha, \"b, c\"]\n"), "{once}");
+        let (fm2, body2) = parse_frontmatter(&once);
+        assert_eq!(fm, fm2, "parse ∘ write is the identity");
+        assert_eq!(write_frontmatter(&fm2, &body2), once, "and stays so");
+
+        // The path that lost data: an append to a page Obsidian wrote.
+        let _g = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(k.pages_dir().join("p.md"), src).unwrap();
+        append_to_page(&k, "p", "more\n").unwrap();
+        let after = std::fs::read_to_string(k.pages_dir().join("p.md")).unwrap();
+        assert!(after.contains("alpha") && after.contains("b, c"), "{after}");
+        assert!(
+            after.contains("folded line two") && after.contains("other: 2"),
+            "{after}"
+        );
+    }
+
+    /// Not a test: a sweep. Every page of a real vault must parse to the
+    /// same map after a write, and keep every top-level key it has.
+    /// `KMS_BENCH_VAULT=<kms folder> cargo test --lib sweep_frontmatter -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sweep_frontmatter_on_a_real_vault() {
+        let Ok(root) = std::env::var("KMS_BENCH_VAULT") else {
+            return;
+        };
+        let (mut pages, mut bad) = (0, 0);
+        for dir in ["pages", "sources"] {
+            let Ok(rd) = std::fs::read_dir(PathBuf::from(&root).join(dir)) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let Ok(raw) = std::fs::read_to_string(e.path()) else {
+                    continue;
+                };
+                let (fm, body) = parse_frontmatter(&raw);
+                if fm.is_empty() {
+                    continue;
+                }
+                pages += 1;
+                let out = write_frontmatter(&fm, &body);
+                let (fm2, body2) = parse_frontmatter(&out);
+                let head = raw.split("\n---\n").next().unwrap_or("");
+                let keys = head
+                    .lines()
+                    .skip(1)
+                    .filter(|l| !l.starts_with([' ', '\t', '-', '#']) && l.contains(':'))
+                    .count();
+                if fm != fm2 || body != body2 || keys != fm.len() {
+                    bad += 1;
+                    eprintln!("UNSTABLE {:?}: keys {keys} vs {}", e.file_name(), fm.len());
+                }
+            }
+        }
+        eprintln!("swept {pages} files with frontmatter, {bad} unstable");
+        assert_eq!(bad, 0);
+    }
+
+    /// Not a test: a stopwatch. `KMS_BENCH_VAULT=<path to a KMS folder>
+    /// cargo test --lib bench_page_scans -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_page_scans_on_a_real_vault() {
+        let Ok(root) = std::env::var("KMS_BENCH_VAULT") else {
+            return;
+        };
+        let k = KmsRef {
+            name: "bench".into(),
+            scope: KmsScope::User,
+            root: PathBuf::from(root),
+        };
+        let time = |label: &str| {
+            let t = std::time::Instant::now();
+            let n = backlink_map(&k).len() + scan_index_entries(&k).len();
+            eprintln!("{label}: {:?} ({n} rows)", t.elapsed());
+        };
+        time("cold (read + parse every page)");
+        time("warm (one stat per page)");
+        time("warm again");
+    }
+
+    /// dev-plan/64 P5.7: the sidebar is given what a person calls each file.
+    #[test]
+    fn a_listing_carries_titles_and_unfinished_status() {
+        let _g = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(
+            &k,
+            "hidden-poverty-households",
+            "---\ntitle: ครัวเรือนยากจนแฝง\n---\nbody\n",
+        )
+        .unwrap();
+        write_page(&k, "plain", "---\ntitle: plain\n---\nbody\n").unwrap();
+        std::fs::write(
+            k.pages_dir().join("stub.md"),
+            "---\ntitle: Stub\nstatus: researching\n---\nplaceholder\n",
+        )
+        .unwrap();
+        crate::research::kms_writer::write_source(
+            "nb",
+            "q",
+            "2026-09-20",
+            1,
+            "OECD — Foundations for Growth",
+            "https://www.oecd.org/x",
+            "body",
+        )
+        .unwrap();
+
+        let listing = browse("nb").unwrap();
+        let page = |n: &str| listing.pages.iter().find(|p| p.name == n).unwrap().clone();
+        assert_eq!(page("hidden-poverty-households").title, "ครัวเรือนยากจนแฝง");
+        assert_eq!(
+            page("plain").title,
+            "",
+            "a title equal to the slug adds nothing"
+        );
+        assert_eq!(page("stub").status, "researching");
+        assert_eq!(page("plain").status, "");
+        assert_eq!(listing.sources[0].title, "OECD — Foundations for Growth");
+
+        let json = serde_json::to_value(&page("plain")).unwrap();
+        assert!(
+            json.get("title").is_none() && json.get("status").is_none(),
+            "{json}"
+        );
+    }
+
+    /// dev-plan/64 P3.3: the cache never serves a page that has changed —
+    /// by our own writer, or by something else editing the file in place.
+    #[test]
+    fn the_page_cache_follows_every_kind_of_edit() {
+        let _g = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(&k, "a", "---\ntitle: One\n---\n\nlinks [[b]]\n").unwrap();
+        write_page(&k, "b", "---\ntitle: B\n---\n\nbody\n").unwrap();
+        let title = |k: &KmsRef| {
+            scan_index_entries(k)
+                .into_iter()
+                .find(|e| e.stem == "a")
+                .unwrap()
+                .title
+        };
+        assert_eq!(title(&k), "One");
+        assert_eq!(backlink_map(&k).get("b").unwrap()[0].0, "a");
+
+        // Same length, straight after: a coarse mtime alone would miss it.
+        write_page(&k, "a", "---\ntitle: Two\n---\n\nlinks [[b]]\n").unwrap();
+        assert_eq!(title(&k), "Two");
+
+        // An outside editor writing in place, as Obsidian does.
+        let path = k.pages_dir().join("a.md");
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("title: Two", "title: Three and longer")
+            .replace("[[b]]", "nothing");
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(title(&k), "Three and longer");
+        assert!(backlink_map(&k).get("b").is_none(), "the link is gone");
+
+        delete_page(&k, "a").unwrap();
+        assert!(scan_index_entries(&k).iter().all(|e| e.stem != "a"));
+    }
+
+    /// dev-plan/64 P3.8. A re-ingested source marks the pages built on it,
+    /// however they name it — bare, in a flow list, or by research index —
+    /// and records when the debt began without pretending the page changed.
+    #[test]
+    fn a_reingested_source_marks_every_page_that_cites_it() {
+        let _g = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let mut reg = crate::research::registry::SourceRegistry::load(&k);
+        let idx = reg.index_for("kms://nb/sources/report", "Report");
+        reg.index_for("https://example.com/other", "Other");
+        reg.save(&k).unwrap();
+        let page = |sources: &str| {
+            format!("---\ntitle: T\nsources: {sources}\nupdated: 2026-01-01\n---\n\nbody\n")
+        };
+        std::fs::write(k.pages_dir().join("bare.md"), page("report")).unwrap();
+        std::fs::write(k.pages_dir().join("flow.md"), page("[\"report\", \"x\"]")).unwrap();
+        std::fs::write(
+            k.pages_dir().join("research.md"),
+            page(&format!("[{idx}, 99]")),
+        )
+        .unwrap();
+        std::fs::write(k.pages_dir().join("other.md"), page("[\"reporting\", 2]")).unwrap();
+
+        assert_eq!(mark_dependent_pages_stale(&k, "report").unwrap(), 3);
+        for stem in ["bare", "flow", "research"] {
+            let raw = std::fs::read_to_string(k.pages_dir().join(format!("{stem}.md"))).unwrap();
+            assert!(raw.contains("⚠ STALE: source `report`"), "{stem}: {raw}");
+            assert!(raw.contains("stale_since:"), "{stem}: {raw}");
+            assert!(
+                raw.contains("updated: 2026-01-01"),
+                "{stem} was not updated: {raw}"
+            );
+        }
+        let other = std::fs::read_to_string(k.pages_dir().join("other.md")).unwrap();
+        assert!(!other.contains("STALE"), "{other}");
+
+        // A second re-ingest keeps the first date; a refresh clears it.
+        let first = std::fs::read_to_string(k.pages_dir().join("bare.md")).unwrap();
+        mark_dependent_pages_stale(&k, "report").unwrap();
+        let (fm1, _) = parse_frontmatter(&first);
+        let (fm2, _) =
+            parse_frontmatter(&std::fs::read_to_string(k.pages_dir().join("bare.md")).unwrap());
+        assert_eq!(fm1.get("stale_since"), fm2.get("stale_since"));
+        write_page(
+            &k,
+            "bare",
+            "---\ntitle: T\nsources: report\nstale_since: 2026-09-01\n---\n\nrefreshed\n",
+        )
+        .unwrap();
+        let fresh = std::fs::read_to_string(k.pages_dir().join("bare.md")).unwrap();
+        assert!(!fresh.contains("stale_since"), "{fresh}");
+    }
+
+    /// dev-plan/64 P3.5: a rename reaches `related:` in every form it is
+    /// written in, and never a slug that merely starts the same.
+    #[test]
+    fn a_rename_follows_the_page_into_frontmatter() {
+        let _g = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        write_page(&k, "claude-code", "---\ntitle: Claude Code\n---\nbody\n").unwrap();
+        write_page(&k, "claude-code-hooks", "---\ntitle: Hooks\n---\nbody\n").unwrap();
+        let flow = "---\ntitle: A\nrelated: [\"claude-code\", \"claude-code-hooks\", jevons]\nsupersedes: claude-code\n---\n\nSee [[claude-code#Spawning|spawn]] and [[claude-code-hooks]].\n";
+        let block = "---\ntitle: B\nrelated:\n  - claude-code\n  - \"claude-code-hooks\"\ntags: [claude-code]\n---\n\nbody mentions claude-code in prose\n";
+        std::fs::write(k.pages_dir().join("a.md"), flow).unwrap();
+        std::fs::write(k.pages_dir().join("b.md"), block).unwrap();
+
+        rename_page(&k, "claude-code", "claude-code-subagent-spawning").unwrap();
+
+        let a = std::fs::read_to_string(k.pages_dir().join("a.md")).unwrap();
+        assert!(
+            a.contains(
+                "related: [\"claude-code-subagent-spawning\", \"claude-code-hooks\", jevons]"
+            ),
+            "{a}"
+        );
+        assert!(
+            a.contains("supersedes: claude-code-subagent-spawning"),
+            "{a}"
+        );
+        assert!(
+            a.contains("[[claude-code-subagent-spawning#Spawning|spawn]]"),
+            "{a}"
+        );
+        assert!(a.contains("[[claude-code-hooks]]"), "{a}");
+        let b = std::fs::read_to_string(k.pages_dir().join("b.md")).unwrap();
+        assert!(
+            b.contains("  - claude-code-subagent-spawning\n  - \"claude-code-hooks\""),
+            "{b}"
+        );
+        assert!(
+            b.contains("tags: [claude-code]"),
+            "a tag is not a slug: {b}"
+        );
+        assert!(b.contains("mentions claude-code in prose"), "{b}");
+    }
+
+    /// dev-plan/64 P3.2. A write replaces the file whole or not at all, and
+    /// leaves nothing behind that a page lister would count.
+    #[test]
+    fn a_write_replaces_the_file_in_one_step() {
+        let td = tempfile::tempdir().unwrap();
+        let page = td.path().join("ยุค.md");
+        write_file(&page, "v1").unwrap();
+        write_file(&page, "ฉบับที่สอง").unwrap();
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), "ฉบับที่สอง");
+        let names: Vec<String> = std::fs::read_dir(td.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["ยุค.md"], "no temp file left");
+
+        // A write that cannot complete leaves the old bytes and no temp.
+        let gone = td.path().join("no-such-dir").join("x.md");
+        assert!(write_file(&gone, "x").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o600)).unwrap();
+            write_file(&page, "v3").unwrap();
+            let mode = std::fs::metadata(&page).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "permissions survive the replace");
+        }
+    }
+
+    /// dev-plan/64 D1. The vault one agent built is the workspace's: a
+    /// second agent in the same workspace resolves it, and it sits at the
+    /// workspace root with every file it had.
+    #[test]
+    fn a_project_kms_is_shared_by_every_agent_in_the_workspace() {
+        let (_g, ws) = as_agent("writer");
+        legacy_vault(&ws, "main", "Age of Abundance", "ยุคที่ความฉลาดล้นเหลือ");
+
+        let kref = resolve("age-of-abundance").expect("the writer sees main's vault");
+        assert_eq!(kref.name, "Age of Abundance");
+        assert_eq!(kref.root, ws.join(PROJECT_KMS_DIR).join("Age of Abundance"));
+        assert!(kref.page_path("ยุคที่ความฉลาดล้นเหลือ").is_ok());
+        assert!(!ws
+            .join(".thclaws/bots/main")
+            .join(PROJECT_KMS_DIR)
+            .join("Age of Abundance")
+            .exists());
+        let log = std::fs::read_to_string(kref.root.join("log.md")).unwrap_or_default();
+        assert!(
+            log.contains("moved"),
+            "the move is on the vault's own log: {log}"
+        );
+
+        let made = create("notes", KmsScope::Project).unwrap();
+        assert_eq!(made.root, ws.join(PROJECT_KMS_DIR).join("notes"));
+    }
+
+    /// Two agents each hold a vault called `notes`. One moves; the other
+    /// must not be overwritten, merged, or lost — it stays where it is
+    /// and its own agent still reads ITS pages, not the workspace's.
+    #[test]
+    fn a_name_two_agents_both_use_moves_once_and_loses_nothing() {
+        let (_g, ws) = as_agent("writer");
+        legacy_vault(&ws, "main", "notes", "from-main");
+        legacy_vault(&ws, "writer", "notes", "from-writer");
+        legacy_vault(&ws, "writer", "drafts", "ch1");
+
+        let report = migrate_project_kms_in(&ws);
+        assert_eq!(report.len(), 3, "{report:?}");
+        assert!(report
+            .iter()
+            .any(|l| l.contains("stays with agent 'writer'")));
+
+        let shared = ws.join(PROJECT_KMS_DIR);
+        assert!(shared.join("notes/pages/from-main.md").is_file());
+        assert!(!shared.join("notes/pages/from-writer.md").exists());
+        assert!(shared.join("drafts/pages/ch1.md").is_file());
+        let kept = ws
+            .join(".thclaws/bots/writer")
+            .join(PROJECT_KMS_DIR)
+            .join("notes");
+        assert!(kept.join("pages/from-writer.md").is_file());
+
+        let mine = resolve("notes").unwrap();
+        assert_eq!(
+            mine.root.canonicalize().unwrap(),
+            kept.canonicalize().unwrap()
+        );
+        assert!(mine.page_path("from-writer").is_ok());
+        let names: Vec<String> = list_all().into_iter().map(|k| k.name).collect();
+        assert_eq!(names, vec!["drafts", "notes"], "one row per name");
+
+        assert!(migrate_project_kms_in(&ws)
+            .iter()
+            .all(|l| l.contains("stays")));
+        assert!(
+            kept.join("pages/from-writer.md").is_file(),
+            "a second run moves nothing"
+        );
+    }
+
+    /// No host, no variable: the workspace root is the cwd and a project
+    /// vault is exactly where it has always been.
+    #[test]
+    fn outside_a_host_a_project_kms_stays_under_the_cwd() {
+        let _g = scoped_home();
+        let prev = std::env::var("THCLAWS_WORKSPACE_ROOT").ok();
+        std::env::remove_var("THCLAWS_WORKSPACE_ROOT");
+        let made = create("solo", KmsScope::Project).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(made.root, cwd.join(PROJECT_KMS_DIR).join("solo"));
+        assert!(legacy_project_root().is_none());
+        assert!(resolve("solo").is_some());
+        if let Some(v) = prev {
+            std::env::set_var("THCLAWS_WORKSPACE_ROOT", v);
         }
     }
 
@@ -4726,15 +9344,49 @@ mod tests {
         assert_eq!(system_prompt_section(&[]), "");
     }
 
+    /// The prompt announces a base; it does not list it.
+    ///
+    /// The whole page list used to be injected on every turn — 15.5 KB
+    /// for 39 pages, and capped by entry count rather than bytes, so a
+    /// large base could have taken ~80 KB per turn. The procedure was
+    /// already search-first, so the list only ever answered "is this
+    /// base worth searching", which the header answers far cheaper.
     #[test]
-    fn system_prompt_section_includes_index_text() {
+    fn the_prompt_announces_a_base_rather_than_listing_it() {
         let _home = scoped_home();
         let k = create("nb", KmsScope::User).unwrap();
-        std::fs::write(k.index_path(), "# nb\n- [foo](pages/foo.md) — foo page\n").unwrap();
+        // `foo` is written first, so it is the entry page.
+        write_page(&k, "foo", "---\ntitle: Foo\n---\n\nA page about foo.\n").unwrap();
+        write_page(&k, "bar", "---\ntitle: Bar\n---\n\nA page about bar.\n").unwrap();
         let out = system_prompt_section(&["nb".into()]);
-        assert!(out.contains("## KMS: nb"));
-        assert!(out.contains("foo page"));
-        assert!(out.contains("KmsRead"));
+
+        assert!(out.contains("## KMS: nb"), "{out}");
+        assert!(
+            out.contains("2 page(s)"),
+            "size is the relevance cue: {out}"
+        );
+        assert!(
+            out.contains("KmsRead") && out.contains("\"index\""),
+            "must point at the on-demand list: {out}"
+        );
+        // Names, yes — search cannot yet be relied on to find a Thai page,
+        // so every page has to be nameable from the prompt. Summaries, no:
+        // they were nine tenths of the bytes.
+        assert!(out.contains("- foo — Foo"), "page names are listed: {out}");
+        assert!(out.contains("- bar — Bar"), "page names are listed: {out}");
+        // The entry page's summary IS the base's `About:` line, so that one
+        // belongs here. No other page's summary does.
+        assert!(out.contains("About: A page about foo."), "{out}");
+        assert!(
+            !out.contains("A page about bar."),
+            "summaries must NOT be injected:\n{out}"
+        );
+        assert!(!out.contains("pages/foo.md"), "{out}");
+
+        // And the list is still reachable, with the summary in it.
+        let full = full_index(&k);
+        assert!(full.contains("pages/foo.md"), "{full}");
+        assert!(full.contains("A page about foo."), "{full}");
     }
 
     /// M6.39.5: pin the strong-imperative wording of the prelude.
@@ -4776,6 +9428,29 @@ mod tests {
         );
     }
 
+    /// dev-plan/64 P2.2. The section is paid for on every request, so it
+    /// has a budget, and it explains a kind of page only to a base that
+    /// has one: the two-layer and provenance paragraphs were 1.3 KB sent
+    /// to every conversation whether or not they described anything.
+    #[test]
+    fn the_prelude_fits_its_budget_and_explains_only_what_is_there() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        std::fs::write(k.pages_dir().join("foo.md"), "---\ntitle: Foo\n---\nbody\n").unwrap();
+        let out = system_prompt_section(&["nb".into()]);
+        assert!(out.len() <= 2_500, "{} bytes:\n{out}", out.len());
+        assert!(!out.contains("Two layers"), "{out}");
+        assert!(!out.contains("Prefer topic pages"), "{out}");
+        assert!(out.contains("<system-reminder>"), "{out}");
+
+        std::fs::write(k.pages_dir().join("sess-1.md"), "---\ntitle: S\n---\nx\n").unwrap();
+        std::fs::create_dir_all(k.root.join("sources")).unwrap();
+        std::fs::write(k.root.join("sources/raw.txt"), "raw").unwrap();
+        let out = system_prompt_section(&["nb".into()]);
+        assert!(out.contains("Two layers"), "{out}");
+        assert!(out.contains("Prefer topic pages"), "{out}");
+    }
+
     #[test]
     fn system_prompt_section_skips_missing() {
         let _home = scoped_home();
@@ -4799,12 +9474,12 @@ mod tests {
 
         let out = system_prompt_section(&["alpha".into(), "beta".into()]);
 
-        // The globalised header should appear exactly once.
-        let header_count = out.matches("## KMS tools").count();
-        assert_eq!(
-            header_count, 1,
-            "tools reference must appear exactly once for any number of KMSes, got {header_count}:\n{out}"
-        );
+        // dev-plan/64 P2.2: the tools block is gone altogether — it
+        // repeated the tool definitions the request already carries. The
+        // write tools are still named, once, where the prelude says when
+        // to use them.
+        assert!(!out.contains("## KMS tools"), "{out}");
+        assert_eq!(out.matches("`KmsDelete`").count(), 1, "{out}");
         // Each KMS still has its own block (Schema + Index).
         assert!(out.contains("## KMS: alpha"));
         assert!(out.contains("## KMS: beta"));
@@ -4922,7 +9597,7 @@ mod tests {
         assert_eq!(result.alias, "intro");
         assert!(!result.overwrote);
         assert!(result.target.exists());
-        // The target is the page stub, not the raw source.
+        // The target is the derived page, not the raw source.
         assert!(result.target.ends_with("pages/intro.md"));
 
         // Raw source lives under sources/ — verbatim.
@@ -4930,7 +9605,10 @@ mod tests {
         let raw = std::fs::read_to_string(&source_copy).unwrap();
         assert!(raw.contains("First real line"));
 
-        // Page is a stub with frontmatter pointing back at the source.
+        // The page is DERIVED from the source, not a fixed placeholder:
+        // it carries the source's own title and lead, is marked
+        // uncurated, and links the archive with a real relative link so
+        // the graph/backlink views connect the two.
         let page_body = std::fs::read_to_string(&result.target).unwrap();
         let (fm, body) = parse_frontmatter(&page_body);
         assert_eq!(fm.get("sources").map(String::as_str), Some("intro"));
@@ -4938,10 +9616,20 @@ mod tests {
             fm.get("category").map(String::as_str),
             Some("uncategorized")
         );
+        assert_eq!(fm.get("status").map(String::as_str), Some("derived"));
         assert!(fm.contains_key("created"));
         assert!(fm.contains_key("updated"));
-        assert!(body.contains("Stub page"));
-        assert!(body.contains("sources/intro.md"));
+        assert!(body.contains("# Intro"), "title not derived:\n{body}");
+        assert!(
+            body.contains("First real line of content."),
+            "lead not carried:\n{body}"
+        );
+        assert!(
+            body.contains("(../sources/intro.md)"),
+            "no relative source link (graph/backlinks depend on it):\n{body}"
+        );
+        assert!(body.contains("## Provenance"), "{body}");
+        assert!(!body.contains("Stub page"), "placeholder survived:\n{body}");
 
         // Index.md now has a bullet pointing at the page.
         let index = std::fs::read_to_string(k.index_path()).unwrap();
@@ -5055,6 +9743,58 @@ mod tests {
         assert!(format!("{err}").contains("not supported"));
     }
 
+    /// Re-ingesting a document refreshes its source and regenerates its
+    /// stub — but only while the page still IS a stub. Once a research
+    /// run or a person has written it, `--force` must not put the outline
+    /// back over their work.
+    #[test]
+    fn a_forced_reingest_keeps_a_page_that_is_no_longer_a_stub() {
+        let _home = scoped_home();
+        let k = create("notes", KmsScope::Project).unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("ยุคใหม่.md");
+        std::fs::write(&src, "# ยุคใหม่\n\nversion one\n").unwrap();
+        let first = ingest(&k, &src, None, false).unwrap();
+        let page = k.pages_dir().join(format!("{}.md", first.alias));
+        assert!(std::fs::read_to_string(&page)
+            .unwrap()
+            .contains("status: derived"));
+
+        // A stub is ours to regenerate, and keeps its birthday.
+        let stamped = std::fs::read_to_string(&page).unwrap().replace(
+            &format!("created: {}", crate::usage::today_str()),
+            "created: 2020-01-01",
+        );
+        std::fs::write(&page, stamped).unwrap();
+        ingest(&k, &src, None, true).unwrap();
+        assert!(
+            std::fs::read_to_string(&page)
+                .unwrap()
+                .contains("created: 2020-01-01"),
+            "`created:` was dropped on re-ingest"
+        );
+
+        // The research run turns the stub into the topic page…
+        std::fs::write(
+            &page,
+            "---\ncreated: 2020-01-01\nkind: moc\nrelated: [\"a\", \"b\"]\ntitle: ยุคใหม่\ntype: note\n---\n\nthe written topic page\n",
+        )
+        .unwrap();
+        // …and a later re-ingest of an edited document must leave it alone
+        // while still replacing the archived source.
+        std::fs::write(&src, "# ยุคใหม่\n\nversion two\n").unwrap();
+        ingest(&k, &src, None, true).unwrap();
+        let after = std::fs::read_to_string(&page).unwrap();
+        assert!(
+            after.contains("the written topic page"),
+            "page overwritten:\n{after}"
+        );
+        assert!(after.contains("kind: moc"), "{after}");
+        let archived =
+            std::fs::read_to_string(k.sources_dir().join(format!("{}.md", first.alias))).unwrap();
+        assert!(archived.contains("version two"), "source not refreshed");
+    }
+
     #[test]
     fn ingest_rejects_reserved_alias() {
         let _home = scoped_home();
@@ -5097,13 +9837,230 @@ mod tests {
     }
 
     #[test]
+    fn link_phrase_links_first_plain_mention_only() {
+        let _home = scoped_home();
+        let k = create("lp", KmsScope::User).unwrap();
+        write_page(
+            &k,
+            "topic",
+            "---\ntitle: \"Topic\"\n---\n\n# Hunyuan Hy4 heading\n\nSee [[x|Hunyuan Hy4]] and `Hunyuan Hy4` first; then Hunyuan Hy4 in prose. Hunyuan Hy4 again.\n",
+        )
+        .unwrap();
+        assert!(link_phrase(&k, "topic", "Hunyuan Hy4", "hunyuan-hy4").unwrap());
+        let on_disk = std::fs::read_to_string(k.pages_dir().join("topic.md")).unwrap();
+        assert!(on_disk.contains("# Hunyuan Hy4 heading"), "{on_disk}");
+        assert!(on_disk.contains("[[x|Hunyuan Hy4]] and `Hunyuan Hy4` first; then [[hunyuan-hy4|Hunyuan Hy4]] in prose. Hunyuan Hy4 again."), "{on_disk}");
+        assert!(on_disk.starts_with("---\n"), "frontmatter kept: {on_disk}");
+        assert!(!link_phrase(&k, "topic", "not in the page", "nope").unwrap());
+    }
+
+    #[test]
+    fn rename_moves_the_directory_and_refuses_collisions() {
+        let _home = scoped_home();
+        let k = create("old-name", KmsScope::User).unwrap();
+        write_page(&k, "alpha", "---\ntitle: \"Alpha\"\n---\n\nbody\n").unwrap();
+        let _other = create("taken", KmsScope::User).unwrap();
+        assert!(rename("old-name", "taken").is_err(), "collision refused");
+        assert!(rename("old-name", "../evil").is_err(), "bad name refused");
+        let r = rename("old-name", "new-name").unwrap();
+        assert_eq!(r.name, "new-name");
+        assert!(r.pages_dir().join("alpha.md").is_file());
+        assert!(resolve("old-name").is_none());
+        assert!(resolve("new-name").is_some());
+    }
+
+    #[test]
+    fn write_page_keeps_the_creation_date_across_a_rewrite() {
+        let _home = scoped_home();
+        let k = create("created-rt", KmsScope::User).unwrap();
+        write_page(&k, "p", "---\ntitle: \"P\"\n---\n\nfirst\n").unwrap();
+        let first = std::fs::read_to_string(k.pages_dir().join("p.md")).unwrap();
+        let created = parse_frontmatter(&first).0.remove("created").unwrap();
+        // A rewrite that supplies no `created:` — what /research does on
+        // every run over a note it already wrote.
+        write_page(&k, "p", "---\ntitle: \"P\"\nkind: concept\n---\n\nsecond\n").unwrap();
+        let again = std::fs::read_to_string(k.pages_dir().join("p.md")).unwrap();
+        assert_eq!(
+            parse_frontmatter(&again).0.remove("created").as_deref(),
+            Some(created.as_str()),
+            "{again}"
+        );
+        assert!(again.contains("second"));
+    }
+
+    #[test]
+    fn the_first_page_created_becomes_the_recorded_entry() {
+        let _home = scoped_home();
+        let k = create("first-rt", KmsScope::User).unwrap();
+        assert_eq!(k.read_manifest().and_then(|m| m.entry), None);
+
+        write_page(&k, "opening", "---\ntitle: O\n---\n\nfirst thing here\n").unwrap();
+        assert_eq!(
+            k.read_manifest().and_then(|m| m.entry).as_deref(),
+            Some("opening")
+        );
+        // A later page does not steal it, and neither does rewriting
+        // the first one.
+        write_page(&k, "second", "---\ntitle: S\nkind: moc\n---\n\nx\n").unwrap();
+        write_page(&k, "opening", "---\ntitle: O\n---\n\nedited\n").unwrap();
+        assert_eq!(entry_page(&k).as_deref(), Some("opening"));
+
+        // A rename carries it; the inference would have said `second`
+        // (it is the only moc), so this proves the record wins.
+        rename_page(&k, "opening", "the-opening").unwrap();
+        assert_eq!(entry_page(&k).as_deref(), Some("the-opening"));
+
+        // Deleting it falls back to inference.
+        delete_page(&k, "the-opening").unwrap();
+        assert_eq!(k.read_manifest().and_then(|m| m.entry), None);
+        assert_eq!(entry_page(&k).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn apply_entry_shows_sets_clears_and_refuses_a_missing_page() {
+        let _home = scoped_home();
+        let k = create("apply-rt", KmsScope::User).unwrap();
+        write_page(&k, "a", "---\ntitle: A\n---\n\nx\n").unwrap();
+        write_page(&k, "b", "---\ntitle: B\n---\n\nx\n").unwrap();
+        assert!(apply_entry("apply-rt", None, false)
+            .unwrap()
+            .contains("`a`"));
+        assert!(apply_entry("apply-rt", Some("nope"), false).is_err());
+        assert!(apply_entry("apply-rt", Some("b.md"), false)
+            .unwrap()
+            .contains("`b`"));
+        assert_eq!(entry_page(&k).as_deref(), Some("b"));
+        let cleared = apply_entry("apply-rt", None, true).unwrap();
+        assert!(cleared.contains("cleared"), "{cleared}");
+        assert_eq!(k.read_manifest().and_then(|m| m.entry), None);
+        assert!(apply_entry("nosuch", None, false).is_err());
+    }
+
+    #[test]
+    fn entry_page_prefers_the_map_of_content_then_the_hub() {
+        let _home = scoped_home();
+        let k = create("entry-rt", KmsScope::User).unwrap();
+        // The inference chain, tested directly: `entry_page` would
+        // short-circuit on the record the first write leaves behind.
+        assert_eq!(infer_entry_page(&k), None);
+
+        // Nothing linked: the most recently updated wins.
+        write_page(&k, "old", "---\ntitle: O\nupdated: 2026-01-01\n---\n\nx\n").unwrap();
+        write_page(&k, "new", "---\ntitle: N\nupdated: 2026-09-01\n---\n\nx\n").unwrap();
+        assert_eq!(infer_entry_page(&k).as_deref(), Some("new"));
+
+        // A hub outranks a merely-recent page.
+        write_page(&k, "hub", "---\ntitle: H\nupdated: 2026-02-01\n---\n\nx\n").unwrap();
+        write_page(&k, "a", "---\ntitle: A\n---\n\n[[hub]]\n").unwrap();
+        write_page(&k, "b", "---\ntitle: B\n---\n\n[[hub]]\n").unwrap();
+        assert_eq!(infer_entry_page(&k).as_deref(), Some("hub"));
+
+        // A map of content outranks the hub even with fewer backlinks.
+        write_page(
+            &k,
+            "topic",
+            "---\ntitle: T\nkind: moc\nupdated: 2026-03-01\n---\n\n[[hub]]\n",
+        )
+        .unwrap();
+        assert_eq!(infer_entry_page(&k).as_deref(), Some("topic"));
+
+        // The record the first write left behind still wins overall.
+        assert_eq!(entry_page(&k).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn backlink_map_builds_the_whole_reverse_index_in_one_pass() {
+        let _home = scoped_home();
+        let k = create("bmap-rt", KmsScope::User).unwrap();
+        write_page(&k, "hub", "---\ntitle: \"Hub\"\n---\n\nnothing\n").unwrap();
+        write_page(
+            &k,
+            "a",
+            "---\ntitle: \"A\"\nrelated: [\"hub\"]\n---\n\n[[hub]] twice: [[hub|Hub]]\n",
+        )
+        .unwrap();
+        write_page(&k, "b", "---\ntitle: \"B\"\n---\n\nsee [[a]] and [[hub]]\n").unwrap();
+        write_page(&k, "self", "---\ntitle: \"S\"\n---\n\n[[self]]\n").unwrap();
+        let map = backlink_map(&k);
+        assert_eq!(
+            map.get("hub").map(|v| v.len()),
+            Some(2),
+            "one edge per linking page, not per mention: {map:?}"
+        );
+        assert_eq!(
+            map.get("a")
+                .map(|v| v.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>()),
+            Some(vec!["b"])
+        );
+        assert!(!map.contains_key("self"), "a page is not its own backlink");
+        // The markdown link form counts too — it is what a hand-written
+        // page uses and what an OKF round trip leaves behind.
+        write_page(&k, "md", "---\ntitle: \"MD\"\n---\n\n[Hub](pages/hub.md)\n").unwrap();
+        assert!(
+            backlink_map(&k)["hub"].iter().any(|(s, _)| s == "md"),
+            "markdown page links are edges"
+        );
+    }
+
+    #[test]
+    fn strip_backlink_section_removes_the_block_and_nothing_else() {
+        let body = "intro\n\n## Linked from\n\n- [A](/pages/a.md)\n\n## Sources\n\n1. x\n";
+        let out = strip_backlink_section(body);
+        assert!(out.starts_with("intro"), "{out}");
+        assert!(out.contains("## Sources"), "{out}");
+        assert!(!out.contains("Linked from"), "{out}");
+        // Trailing block, and a body with no block at all.
+        assert_eq!(
+            strip_backlink_section("body\n\n## Linked from\n\n- [A](/pages/a.md)\n"),
+            "body"
+        );
+        assert_eq!(strip_backlink_section("plain body\n"), "plain body");
+    }
+
+    #[test]
+    fn backlinks_read_wikilinks_and_related_frontmatter() {
+        let _home = scoped_home();
+        let k = create("backlink-rt", KmsScope::User).unwrap();
+        write_page(&k, "target", "---\ntitle: \"Target\"\n---\n\nthe note\n").unwrap();
+        write_page(
+            &k,
+            "prose",
+            "---\ntitle: \"Prose\"\nupdated: 2026-09-02\n---\n\nsee [[target|Target]]\n",
+        )
+        .unwrap();
+        write_page(
+            &k,
+            "frontmatter-only",
+            "---\ntitle: \"FM only\"\nrelated: [\"target\"]\nupdated: 2026-09-05\n---\n\nno inline link\n",
+        )
+        .unwrap();
+        write_page(&k, "unrelated", "---\ntitle: \"Other\"\n---\n\nnothing\n").unwrap();
+        let b = backlinks("backlink-rt", "target");
+        let slugs: Vec<&str> = b.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec!["frontmatter-only", "prose"],
+            "newest first: {b:?}"
+        );
+        assert_eq!(b[0].1, "FM only");
+        assert!(backlinks("backlink-rt", "unrelated").is_empty());
+        // A page linked only through `related:` is not an orphan.
+        let report = lint(&k).unwrap();
+        assert!(
+            !report.orphan_pages.contains(&"target".to_string()),
+            "{:?}",
+            report.orphan_pages
+        );
+    }
+
+    #[test]
     fn graph_skips_dangling_and_self_links() {
         let _home = scoped_home();
         let k = create("nb", KmsScope::User).unwrap();
         write_page(
             &k,
             "alpha",
-            "---\ntitle: \"Alpha\"\n---\n\nlinks to [[beta]] and [[ghost]] and self [[alpha]]\n",
+            "---\ntitle: \"Alpha\"\nrelated: [\"beta\"]\n---\n\nlinks to [[beta]] and [[ghost]] and self [[alpha]], and [[beta|Beta]] again\n",
         )
         .unwrap();
         write_page(
@@ -5118,8 +10075,9 @@ mod tests {
         assert!(ids.contains(&"beta".to_string()));
         assert!(!ids.contains(&"ghost".to_string()));
         // alpha → beta + beta → alpha; alpha → ghost dropped (dangling);
-        // alpha → alpha dropped (self-link).
-        assert_eq!(g.edges.len(), 2);
+        // alpha → alpha dropped (self-link); alpha → beta counted ONCE
+        // although it appears inline twice and in `related:`.
+        assert_eq!(g.edges.len(), 2, "{:?}", g.edges);
         let alpha = g.nodes.iter().find(|n| n.id == "alpha").unwrap();
         assert_eq!(alpha.label, "Alpha");
         assert_eq!(alpha.kind, GraphNodeKind::Page);
@@ -5325,11 +10283,45 @@ mod tests {
             body.contains("# Auth tokens"),
             "title heading missing: {body}"
         );
+        // dev-plan/64 P3.9: the title stands alone. `topic:` is in the
+        // frontmatter, and a bare `---` under the title rendered as a
+        // second rule right below the heading's own underline.
         assert!(
-            body.contains("Description: how the API stores session tokens"),
-            "Description line missing: {body}"
+            !body.contains("Description:"),
+            "Description line should no longer be injected: {body}"
+        );
+        assert!(
+            !body.contains("\n---"),
+            "the rule under the title should be gone: {body}"
         );
         assert!(body.contains("We rotate JWTs nightly."));
+    }
+
+    #[test]
+    fn write_page_strips_the_pre_p39_header_from_an_older_page() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        // Exactly what a page written before P3.9 looks like when it is
+        // read back and re-written (an edit, a refresh, Mark reviewed).
+        let path = write_page(
+            &k,
+            "legacy",
+            "---\ntitle: Legacy\n---\n\n# Legacy\n\nDescription: the old topic line\n---\n\nFirst paragraph.\n\n---\n\nA rule the writer meant to keep.\n",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let (_, body) = parse_frontmatter(&raw);
+        assert!(
+            !body.contains("Description:"),
+            "legacy Description line survived: {body}"
+        );
+        assert_eq!(
+            body.matches("\n---\n").count(),
+            1,
+            "only the rule further down should remain: {body}"
+        );
+        assert!(body.contains("A rule the writer meant to keep."));
+        assert!(body.contains("# Legacy"));
     }
 
     #[test]
@@ -5349,7 +10341,7 @@ mod tests {
             body.contains("# dream-2026-05-11"),
             "stem fallback missing: {body}"
         );
-        assert!(body.contains("Description: KMS audit log"));
+        assert!(body.contains("Some dream content."));
     }
 
     #[test]
@@ -5393,11 +10385,11 @@ mod tests {
 
     #[test]
     fn write_page_re_write_is_idempotent_on_canonical_pages() {
-        // A page that's been through write_page once will have the
-        // canonical `# title\nDescription:\n---` block at the top of
-        // its body. Reading it back and re-writing should not pile on
-        // a second copy of the header — `body_has_leading_heading`
-        // detects the prior `# heading` and skips re-injection.
+        // A page that's been through write_page once carries a
+        // `# title` heading at the top of its body. Reading it back and
+        // re-writing should not pile on a second copy of the header —
+        // `body_has_leading_heading` detects the prior `# heading` and
+        // skips re-injection.
         let _home = scoped_home();
         let k = create("nb", KmsScope::User).unwrap();
         let path = write_page(
@@ -5414,11 +10406,6 @@ mod tests {
         assert_eq!(
             heading_count, 1,
             "canonical heading should appear exactly once after a round-trip re-write; got {heading_count}:\n{raw2}"
-        );
-        let desc_count = raw2.matches("Description: jwt storage").count();
-        assert_eq!(
-            desc_count, 1,
-            "Description should appear exactly once after a round-trip re-write; got {desc_count}:\n{raw2}"
         );
     }
 
@@ -5517,6 +10504,14 @@ mod tests {
         let out = system_prompt_section(&["nb".into()]);
         assert!(out.contains("### Schema"));
         assert!(out.contains("Pages must have category"));
+
+        // dev-plan/64 P2.3: the schema every KMS is born with is not an
+        // instruction from its owner, and is not worth 1.3 KB a request.
+        let plain = create("plain", KmsScope::User).unwrap();
+        assert_eq!(read_schema(&plain).trim(), SCHEMA_TEMPLATE.trim());
+        let out = system_prompt_section(&["plain".into()]);
+        assert!(!out.contains("### Schema"), "{out}");
+        assert!(!out.contains("Canonical page shape"), "{out}");
         assert!(out.contains("KmsWrite")); // tool affordance listed
         assert!(out.contains("KmsAppend"));
     }
@@ -5536,10 +10531,6 @@ mod tests {
         // top-level `## KMS tools` h2 instead of a per-KMS `### Tools`
         // h3 subsection. The substantive assertions (every tool
         // listed + "last resort" framing) are unchanged.
-        assert!(
-            out.contains("## KMS tools"),
-            "expected globalised KMS-tools header; got:\n{out}"
-        );
         assert!(out.contains("KmsRead"));
         assert!(out.contains("KmsSearch"));
         assert!(out.contains("KmsWrite"));
@@ -5577,15 +10568,27 @@ mod tests {
             "---\ncategory: research\n---\n# Paper B\n",
         )
         .unwrap();
+        // dev-plan/64: the prompt names the categories and the pages; the
+        // categorised list itself moved behind `KmsRead(kind: "index")`.
         let out = system_prompt_section(&["nb".into()]);
         assert!(
-            out.contains("**research**"),
-            "missing research section: {out}"
+            out.contains("Categories: api, research"),
+            "categories must still reach the model: {out}"
         );
-        assert!(out.contains("**api**"), "missing api section: {out}");
         assert!(out.contains("paper-a"));
         assert!(out.contains("paper-b"));
         assert!(out.contains("api-x"));
+        assert!(
+            !out.contains("**research**"),
+            "sections are on demand: {out}"
+        );
+
+        let full = full_index(&k);
+        assert!(
+            full.contains("**research**"),
+            "missing research section: {full}"
+        );
+        assert!(full.contains("**api**"), "missing api section: {full}");
     }
 
     // ─── M6.25: re-ingest cascade (BUG #10) ───────────────────────────────
@@ -5658,6 +10661,7 @@ mod tests {
         let m = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: required,
+            entry: None,
         };
         std::fs::write(k.manifest_path(), serde_json::to_string_pretty(&m).unwrap()).unwrap();
         let read = k.read_manifest().unwrap();
@@ -5702,6 +10706,7 @@ mod tests {
         let m = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: required,
+            entry: None,
         };
         std::fs::write(k.manifest_path(), serde_json::to_string_pretty(&m).unwrap()).unwrap();
         std::fs::write(k.pages_dir().join("a.md"), "---\ncategory: x\n---\nbody\n").unwrap();
@@ -5730,6 +10735,7 @@ mod tests {
         let m = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: required,
+            entry: None,
         };
         std::fs::write(k.manifest_path(), serde_json::to_string_pretty(&m).unwrap()).unwrap();
         // Research page without `sources:` → flagged.
@@ -5773,6 +10779,7 @@ mod tests {
         let m = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: required,
+            entry: None,
         };
         std::fs::write(k.manifest_path(), serde_json::to_string_pretty(&m).unwrap()).unwrap();
         std::fs::write(k.pages_dir().join("bare.md"), "no frontmatter\n").unwrap();
@@ -5977,6 +10984,7 @@ mod tests {
         let m = KmsManifest {
             schema_version: "1.0".into(),
             frontmatter_required: required,
+            entry: None,
         };
         std::fs::write(k.manifest_path(), serde_json::to_string_pretty(&m).unwrap()).unwrap();
         // Self-linked pages so we don't trip orphan/broken-link checks.
@@ -5995,6 +11003,169 @@ mod tests {
         // Both pages missing 'tags' → 2 missing-required-field issues.
         assert_eq!(report.missing_required_fields.len(), 2);
         assert_eq!(report.total_issues(), 2);
+    }
+
+    #[test]
+    fn list_runs_reads_the_ledger_out_of_each_log_newest_first() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let runs = k.root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            runs.join("2026-09-19-jevons.md"),
+            "---\ntype: research-run\nquery: \"ปฏิทรรศน์เจวอนส์\"\ndate: 2026-09-19\nelapsed_secs: 384\nclaims: 70\nllm_calls: 2\ncost_usd: 0.0114\n---\n\n# Research run\n",
+        )
+        .unwrap();
+        std::fs::write(
+            runs.join("2026-09-20-verify.md"),
+            "---\ntype: verify-run\ndate: 2026-09-20\nfindings: 41\nllm_calls: 39\ncost_usd: 0.2100\n---\n\n```\nreport\n```\n",
+        )
+        .unwrap();
+        std::fs::write(
+            runs.join("2026-09-20-verify-2.md"),
+            "---\ntype: verify-run\ndate: 2026-09-20\nfindings: 3\n---\n\n```\nreport\n```\n",
+        )
+        .unwrap();
+        // Not a run log; must not appear.
+        std::fs::write(runs.join("notes.txt"), "scratch").unwrap();
+
+        let out = list_runs(&k);
+        let names: Vec<&str> = out.iter().map(|r| r.name.as_str()).collect();
+        // Newest date first; same-day runs in the order they were numbered.
+        assert_eq!(
+            names,
+            vec![
+                "2026-09-20-verify-2",
+                "2026-09-20-verify",
+                "2026-09-19-jevons"
+            ]
+        );
+        assert_eq!(out[0].kind, "verify");
+        assert_eq!(out[0].findings, Some(3));
+        assert_eq!(out[0].cost_usd, None, "a log with no cost says so");
+        assert_eq!(out[1].cost_usd, Some(0.21));
+        let research = &out[2];
+        assert_eq!(research.kind, "research");
+        assert_eq!(research.title, "ปฏิทรรศน์เจวอนส์", "query, unquoted");
+        assert_eq!(research.claims, Some(70));
+        assert_eq!(research.elapsed_secs, Some(384));
+        assert_eq!(research.cost_usd, Some(0.0114));
+        assert!(research.bytes > 0);
+    }
+
+    #[test]
+    fn cost_by_mode_prices_a_click_from_runs_of_the_same_kind() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let runs = k.root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let log = |name: &str, body: &str| {
+            std::fs::write(runs.join(format!("{name}.md")), body).unwrap();
+        };
+        // Three refreshes: 1¢, 2¢ and one wild 90¢ outlier.
+        log(
+            "2026-09-18-refresh-a",
+            "---\ntype: research-run\nmode: refresh\ndate: 2026-09-18\nelapsed_secs: 60\ncost_usd: 0.0100\n---\n",
+        );
+        log(
+            "2026-09-19-refresh-b",
+            "---\ntype: research-run\nmode: refresh\ndate: 2026-09-19\nelapsed_secs: 120\ncost_usd: 0.0200\n---\n",
+        );
+        log(
+            "2026-09-20-refresh-c",
+            "---\ntype: research-run\nmode: refresh\ndate: 2026-09-20\nelapsed_secs: 2400\ncost_usd: 0.9000\n---\n",
+        );
+        log(
+            "2026-09-20-topic",
+            "---\ntype: research-run\nmode: research\ndate: 2026-09-20\nelapsed_secs: 400\ncost_usd: 0.0500\n---\n",
+        );
+        // Written before P5.4 stamped `mode:` — the name is all it has.
+        log(
+            "2026-09-17-refresh-old",
+            "---\ntype: research-run\ndate: 2026-09-17\ncost_usd: 0.0300\n---\n",
+        );
+
+        let by = cost_by_mode(&k);
+        let refresh = by.get("refresh").expect("refresh mode");
+        assert_eq!(refresh.runs, 4, "the unstamped log is a refresh too");
+        // The median, not the mean: one 90¢ run must not make every
+        // later click look expensive. Mean here would be 24.75¢.
+        assert_eq!(refresh.cost_usd, Some(0.03));
+        assert_eq!(by.get("research").map(|m| m.runs), Some(1));
+        assert_eq!(by.get("research").and_then(|m| m.cost_usd), Some(0.05));
+        // A kind nobody has run here has no entry, so the GUI says
+        // "not known" instead of borrowing another kind's number.
+        assert!(by.get("selection").is_none());
+    }
+
+    /// A URL that serves a paper is a paper. Before this, `resp.text()`
+    /// ran over the bytes and archived lossy mush — and the GUI's URL
+    /// field made that the commonest thing a researcher would paste.
+    /// dev-plan/64 P4.9. The mode decides whether a page gets claims,
+    /// quotes and citations or none of them, so an unknown value must
+    /// land somewhere safe and predictable rather than on the most
+    /// expensive option — and the cheap paths must not run the
+    /// pipeline by accident.
+    #[test]
+    fn an_ingest_mode_that_is_not_recognised_falls_back_to_the_old_behaviour() {
+        use IngestMode::*;
+        // What every caller written before the choice existed sends.
+        assert_eq!(IngestMode::parse(""), Summary);
+        assert_eq!(IngestMode::parse("nonsense"), Summary);
+        assert_eq!(IngestMode::parse("SUMMARY"), Summary);
+        assert_eq!(IngestMode::parse(" Cited "), Cited);
+        assert_eq!(IngestMode::parse("archive"), Archive);
+        assert_eq!(IngestMode::parse("atomic"), Atomic);
+
+        // Only the two expensive ones reach the research pipeline.
+        assert!(!Archive.is_research());
+        assert!(!Summary.is_research());
+        assert!(Cited.is_research());
+        assert!(Atomic.is_research());
+
+        // `cited` is one page; `atomic` keeps the run's own ceiling.
+        assert_eq!(Cited.research_max_notes(), Some(1));
+        assert_eq!(Atomic.research_max_notes(), None);
+
+        // Round-trips, since the mode rides an IPC envelope as a string.
+        for m in [Archive, Summary, Cited, Atomic] {
+            assert_eq!(IngestMode::parse(m.as_str()), m);
+        }
+    }
+
+    #[test]
+    fn a_pdf_over_http_is_recognised_however_the_server_labels_it() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n";
+        let html = b"<!doctype html><html><body>hi</body></html>";
+        // The header, when it says something.
+        assert!(looks_like_pdf("application/pdf", html));
+        assert!(looks_like_pdf("application/x-pdf", b""));
+        // The bytes, when it does not — the shape that made this a bug.
+        assert!(looks_like_pdf("application/octet-stream", pdf));
+        assert!(looks_like_pdf("", pdf));
+        // And neither for an ordinary page.
+        assert!(!looks_like_pdf("text/html", html));
+        assert!(!looks_like_pdf("", html));
+        // A page that merely mentions the word is not one.
+        assert!(!looks_like_pdf(
+            "text/html",
+            b"<p>download the pdf here</p>"
+        ));
+    }
+
+    #[test]
+    fn read_browse_file_opens_a_run_log_but_not_a_traversal() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let runs = k.root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join("2026-09-20-verify.md"), "the report").unwrap();
+        let read = read_browse_file("nb", "run", "2026-09-20-verify").unwrap();
+        assert_eq!(read.content, "the report");
+        // A page of the same stem is a different file: the folder is
+        // chosen by `kind`, not guessed.
+        assert!(read_browse_file("nb", "page", "2026-09-20-verify").is_err());
+        assert!(read_browse_file("nb", "run", "../pages/x").is_err());
     }
 
     #[test]
@@ -6212,7 +11383,10 @@ mod tests {
         assert_eq!(report.links_added, 1);
         let on_disk = std::fs::read_to_string(k.pages_dir().join("indexing.md")).unwrap();
         assert!(on_disk.starts_with("---\ncategory: db\n---\n"));
-        assert!(on_disk.contains("[[postgresql]]"));
+        assert!(
+            on_disk.contains("[[postgresql|PostgreSQL]]"),
+            "display text preserved: {on_disk}"
+        );
     }
 
     #[test]
@@ -6246,9 +11420,9 @@ Inline `PostgreSQL` in code span.\n\
         // Inline code intact.
         assert!(on_disk.contains("Inline `PostgreSQL` in code span."));
         // First prose mention got linked.
-        let linked_count = on_disk.matches("[[postgresql]]").count();
+        let linked_count = on_disk.matches("[[postgresql").count();
         // Original body already had ONE [[postgresql]], plus the one we add.
-        assert_eq!(linked_count, 2);
+        assert_eq!(linked_count, 2, "{on_disk}");
     }
 
     #[test]
@@ -6268,6 +11442,38 @@ Inline `PostgreSQL` in code span.\n\
         assert_eq!(report.links_added, 0);
         let on_disk = std::fs::read_to_string(k.pages_dir().join("postgresql.md")).unwrap();
         assert!(!on_disk.contains("[[postgresql]]"));
+    }
+
+    /// A locally ingested document's alias is also a page name, and its
+    /// Sources line ends in `kms://<kms>/sources/<alias>`. The URL guard
+    /// knew `https?://` only, so the linker rewrote the tail of that
+    /// address into a wikilink on 25 of 39 pages of a real vault — the
+    /// same defect dev-plan/58 fixed once, reopened by a new scheme.
+    #[test]
+    fn auto_link_leaves_a_kms_url_alone_even_when_the_kms_name_has_spaces() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("my-doc.md"),
+            "---\ntitle: My Doc\n---\nstub\n",
+        )
+        .unwrap();
+        let line = "1. [T](../sources/my-doc.md) — kms://Age of Abundance/sources/my-doc\n";
+        std::fs::write(
+            k.pages_dir().join("note.md"),
+            format!("This note rests on one source.\n\n## Sources\n\n{line}"),
+        )
+        .unwrap();
+        let opts = AutoLinkOptions {
+            apply: true,
+            ..AutoLinkOptions::default()
+        };
+        auto_link(&k, opts).unwrap();
+        let on_disk = std::fs::read_to_string(k.pages_dir().join("note.md")).unwrap();
+        assert!(
+            on_disk.contains(line),
+            "the address was rewritten:\n{on_disk}"
+        );
     }
 
     #[test]
@@ -6291,7 +11497,39 @@ Inline `PostgreSQL` in code span.\n\
         let report = auto_link(&k, opts).unwrap();
         assert_eq!(report.links_added, 1);
         let on_disk = std::fs::read_to_string(k.pages_dir().join("note.md")).unwrap();
-        assert!(on_disk.contains("[[pg]]"));
+        assert!(on_disk.contains("[[pg|postgres]]"), "{on_disk}");
+    }
+
+    #[test]
+    fn auto_link_links_every_bold_mention_and_keys_ending_in_punctuation() {
+        let _home = scoped_home();
+        let k = create("bold-kms", KmsScope::Project).unwrap();
+        std::fs::write(
+            k.pages_dir().join("alibaba.md"),
+            "---\ntitle: Alibaba (Qwen)\n---\nstub\n",
+        )
+        .unwrap();
+        std::fs::write(
+            k.pages_dir().join("topic.md"),
+            "Big tech like Alibaba lead.\n\n- **Alibaba (Qwen)** publishes the most.\n- **Alibaba (Qwen)** again.\n",
+        )
+        .unwrap();
+        let opts = AutoLinkOptions {
+            apply: true,
+            ..AutoLinkOptions::default()
+        };
+        let report = auto_link(&k, opts).unwrap();
+        let on_disk = std::fs::read_to_string(k.pages_dir().join("topic.md")).unwrap();
+        assert_eq!(
+            on_disk.matches("[[alibaba|Alibaba (Qwen)]]").count(),
+            2,
+            "both bold mentions, bold dropped: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("like Alibaba lead"),
+            "plain mention untouched once a bold one is linked: {on_disk}"
+        );
+        assert!(report.links_added >= 2);
     }
 
     #[test]
@@ -6546,6 +11784,8 @@ Inline `PostgreSQL` in code span.\n\
         assert!(page.contains("[orders](/pages/orders.md)"));
         // KMS-only key rides along.
         assert!(page.contains("sources: session-1"));
+        // Nothing links to auth, so it carries no backlink block.
+        assert!(!page.contains("Linked from"), "got: {page}");
 
         // Root index declares the OKF version.
         let idx = std::fs::read_to_string(out.join("index.md")).unwrap();
@@ -6559,6 +11799,45 @@ Inline `PostgreSQL` in code span.\n\
         // Every emitted concept .md carries a `type` (conformance §9).
         let (page_fm, _) = parse_frontmatter(&page);
         assert!(page_fm.get("type").map(|t| !t.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn okf_export_carries_backlinks_and_import_drops_them_again() {
+        let _home = scoped_home();
+        let k = create("bl-src", KmsScope::Project).unwrap();
+        write_page(&k, "target", "---\ntitle: \"Target\"\n---\n\nthe note\n").unwrap();
+        write_page(
+            &k,
+            "linker",
+            "---\ntitle: \"Linker\"\n---\n\npoints at [[target|Target]]\n",
+        )
+        .unwrap();
+
+        let bundle = k.root.parent().unwrap().join("bl-okf");
+        export_okf("bl-src", &bundle).unwrap();
+        let exported = std::fs::read_to_string(bundle.join("pages/target.md")).unwrap();
+        assert!(
+            exported.contains("## Linked from") && exported.contains("[Linker](/pages/linker.md)"),
+            "a bundle leaves the KMS behind, so the reverse edges travel with it: {exported}"
+        );
+        // Re-exporting must not stack a second block.
+        export_okf("bl-src", &bundle).unwrap();
+        let again = std::fs::read_to_string(bundle.join("pages/target.md")).unwrap();
+        assert_eq!(again.matches("## Linked from").count(), 1, "{again}");
+
+        // Importing recomputes them, so the file must come back clean.
+        import_okf(&bundle, "bl-dst", KmsScope::Project).unwrap();
+        let dst = resolve("bl-dst").unwrap();
+        let imported = std::fs::read_to_string(dst.pages_dir().join("target.md")).unwrap();
+        assert!(!imported.contains("Linked from"), "{imported}");
+        assert_eq!(
+            backlinks("bl-dst", "target")
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect::<Vec<_>>(),
+            vec!["linker"],
+            "the graph survives the round trip through the links themselves"
+        );
     }
 
     #[test]
@@ -6798,5 +12077,27 @@ Inline `PostgreSQL` in code span.\n\
         assert!(cfg.gateway_use_for.iter().any(|p| p == "openai"));
 
         std::env::remove_var("THCLAWS_SHARED_AGENT_DIR");
+    }
+
+    /// M-c: in a multiuser pod the project KMS lives in the calling member's
+    /// workspace (never the pod root), and the pod-shared `$HOME` user scope
+    /// is off.
+    #[test]
+    fn multiuser_kms_roots_follow_the_member() {
+        let alice = tempfile::tempdir().unwrap();
+        let bob = tempfile::tempdir().unwrap();
+        crate::workdir::set_multiuser(true);
+        let unscoped = (project_root(), scope_roots(KmsScope::Project));
+        let a = crate::workdir::sync_scope_workdir(alice.path().to_path_buf(), || {
+            (writable_scope_roots(), user_root())
+        });
+        let b = crate::workdir::sync_scope_workdir(bob.path().to_path_buf(), writable_scope_roots);
+        crate::workdir::set_multiuser(false);
+
+        assert_eq!(unscoped.0, None);
+        assert!(unscoped.1.is_empty());
+        assert_eq!(a.0, vec![alice.path().join(PROJECT_KMS_DIR)]);
+        assert_eq!(a.1, None, "user scope is off in multiuser");
+        assert_eq!(b, vec![bob.path().join(PROJECT_KMS_DIR)]);
     }
 }

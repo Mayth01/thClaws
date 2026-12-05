@@ -19,26 +19,40 @@ const MODELS = {
     { value: "flash", label: "Gemini 3.1 Flash Image (fast)" },
     { value: "pro", label: "Gemini 3 Pro Image" },
     { value: "gpt-image-2", label: "OpenAI GPT Image 2" },
+    { value: "qwen-image-3.0", label: "Qwen Image 3.0" },
+    { value: "qwen-image-3.0-pro", label: "Qwen Image 3.0 Pro" },
     { value: "qwen-image-2.0", label: "Qwen Image 2.0" },
     { value: "qwen-image-2.0-pro", label: "Qwen Image 2.0 Pro" },
+    { value: "iapp", label: "iApp Image — Thai text" },
   ],
   image2image: [
     { value: "flash", label: "Gemini 3.1 Flash Image (fast)" },
     { value: "pro", label: "Gemini 3 Pro Image" },
     { value: "gpt-image-2", label: "OpenAI GPT Image 2" },
+    { value: "qwen-image-3.0", label: "Qwen Image 3.0" },
+    { value: "qwen-image-3.0-pro", label: "Qwen Image 3.0 Pro" },
     { value: "qwen-image-2.0", label: "Qwen Image 2.0" },
     { value: "qwen-image-2.0-pro", label: "Qwen Image 2.0 Pro" },
+    { value: "iapp", label: "iApp Image — Thai text" },
   ],
   text2video: [
     { value: "fast", label: "Veo 3.1 Fast" },
     { value: "quality", label: "Veo 3.1" },
     { value: "lite", label: "Veo 3.1 Lite" },
+    { value: "ltx", label: "LTX-2.3 Fast" },
+    { value: "ltx-pro", label: "LTX-2.3 Pro" },
+    { value: "ltx-2-5-fast", label: "LTX-2.5 Fast (best speech)" },
+    { value: "ltx-2-5-pro", label: "LTX-2.5 Pro" },
     { value: "happyhorse-1.0-t2v", label: "HappyHorse 1.0 (DashScope)" },
   ],
   image2video: [
     { value: "fast", label: "Veo 3.1 Fast" },
     { value: "quality", label: "Veo 3.1" },
     { value: "lite", label: "Veo 3.1 Lite" },
+    { value: "ltx", label: "LTX-2.3 Fast" },
+    { value: "ltx-pro", label: "LTX-2.3 Pro" },
+    { value: "ltx-2-5-fast", label: "LTX-2.5 Fast (best speech)" },
+    { value: "ltx-2-5-pro", label: "LTX-2.5 Pro" },
     { value: "happyhorse-1.0-i2v", label: "HappyHorse 1.0 (DashScope)" },
   ],
   text2speech: [{ value: "flash", label: "Gemini 3.1 Flash TTS" }],
@@ -55,8 +69,8 @@ const TOOL = {
 const HINTS = {
   text2image: "",
   image2image: "",
-  text2video: "Video renders asynchronously (~30–120s) and keeps going if you leave this tab. Veo ≈ $3–6 per clip.",
-  image2video: "Video renders asynchronously (~30–120s) and keeps going if you leave this tab. Veo ≈ $3–6 per clip.",
+  text2video: "Renders asynchronously (~30–120s) and keeps going if you leave this tab. Veo ≈ $3–6 per clip; LTX 2.3 ≈ $0.06/s, 2.5 ≈ $0.13/s. For speech: put the line in quotation marks and name the language and accent (e.g. she says in Thai, natural Bangkok accent: \"…\"), give it enough seconds to say it, and pick 48/50 fps.",
+  image2video: "Renders asynchronously (~30–120s) and keeps going if you leave this tab. Veo ≈ $3–6 per clip; LTX 2.3 ≈ $0.06/s, 2.5 ≈ $0.13/s and holds a character\u2019s face from the reference frame. For speech: quote the line, name the language and accent, and pick 48/50 fps.",
   text2speech: "Speech is written to output/ as a .wav you can play here or hand to the agent.",
 };
 
@@ -102,6 +116,15 @@ const sizeField = $("size-field");
 const durationField = $("duration-field");
 const durationSel = $("duration");
 const resolutionField = $("resolution-field");
+const resolutionSel = $("resolution");
+const fpsField = $("fps-field");
+const iappTextField = $("iapp-text-field");
+const iappTextEl = $("iapp-text");
+const iappFontField = $("iapp-font-field");
+const iappFontSel = $("iapp-font");
+const fpsSel = $("fps");
+const audioField = $("audio-field");
+const audioEl = $("generate-audio");
 const voiceSel = $("voice");
 const styleInput = $("style");
 const generateBtn = $("generate");
@@ -145,6 +168,42 @@ function isSpeech() {
 function needsInput() {
   return mode === "image2image" || mode === "image2video";
 }
+/// The picked model is an LTX one (the only backend with a 4K tier).
+function isLtx() {
+  return isVideo() && String(modelSel.value || "").startsWith("ltx");
+}
+
+/// LTX is the only backend with a 4K tier, an fps knob and an audio
+/// switch — Veo ignores `resolution` entirely and DashScope tops out at
+/// 1080P, so offering those elsewhere would bill a clip that comes back
+/// wrong. Re-run on both mode and model changes.
+function applyLtxOnlyFields() {
+  const ltx = isLtx();
+  fpsField.hidden = !ltx;
+  audioField.hidden = !ltx;
+
+  const fourK = [...resolutionSel.options].find((o) => o.value === "4K");
+  if (!fourK) return;
+  fourK.disabled = !ltx;
+  if (fourK.disabled && resolutionSel.value === "4K") {
+    resolutionSel.value = "1080P";
+  }
+}
+
+/// The picked model is iApp — the only image backend that TYPESETS text
+/// rather than letting the diffusion model draw it.
+function isIapp() {
+  return !isVideo() && !isSpeech() && String(modelSel.value || "").startsWith("iapp");
+}
+
+/// `text` + `font` exist only on iApp. Showing them for Gemini/OpenAI/Qwen
+/// would promise Thai copy those models can only garble, so they follow the
+/// model picker the same way the LTX-only knobs do.
+function applyIappOnlyFields() {
+  const iapp = isIapp();
+  iappTextField.hidden = !iapp;
+  iappFontField.hidden = !iapp;
+}
 
 function setStatus(text, kind) {
   statusEl.textContent = text;
@@ -170,6 +229,7 @@ function applyMode() {
     modelSel.appendChild(o);
   }
 
+  applyVoices();
   inputPathField.hidden = !needsInput();
   imageParams.hidden = isSpeech();
   speechParams.hidden = !isSpeech();
@@ -189,6 +249,9 @@ function applyMode() {
   if (isVideo() && !["16:9", "9:16"].includes(aspectSel.value)) {
     aspectSel.value = "16:9";
   }
+
+  applyLtxOnlyFields();
+  applyIappOnlyFields();
 
   // Speech has no prompt to enhance — the text IS the deliverable.
   enhanceBtn.hidden = isSpeech();
@@ -307,6 +370,25 @@ function makeCard(item, index) {
   cap.title = item.path;
   card.appendChild(cap);
 
+  if (item.type === "image") {
+    // Right-click, or the ⋯ button for touch and for finding it at all.
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openCardMenu(item, index, e.clientX, e.clientY);
+    });
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "card-more";
+    more.textContent = "⋯";
+    more.title = "Edit this image, or make a video from it";
+    more.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = more.getBoundingClientRect();
+      openCardMenu(item, index, r.left, r.bottom + 4);
+    });
+    card.appendChild(more);
+  }
+
   card.addEventListener("click", () => {
     // In a mode that needs a source frame, clicking an image picks it;
     // everything else opens the lightbox.
@@ -319,6 +401,61 @@ function makeCard(item, index) {
   });
   return card;
 }
+
+// ── image as a source ────────────────────────────────────────────────
+// Typing a path into "Source image" was the only way in; these switch the
+// mode and fill it from a picture the user is already looking at.
+function useAsSource(item, targetMode) {
+  closeCardMenu();
+  if (!lightbox.hidden) closeLightbox();
+  mode = targetMode;
+  applyMode();
+  inputPath.value = item.path;
+  setStatus(
+    `${targetMode === "image2video" ? "Video from" : "Editing"} ${basename(item.path)} — describe what you want, then Generate.`,
+    "ok",
+  );
+  promptEl.focus();
+}
+
+let cardMenu = null;
+
+function closeCardMenu() {
+  if (cardMenu) cardMenu.remove();
+  cardMenu = null;
+}
+
+function openCardMenu(item, index, x, y) {
+  closeCardMenu();
+  const menu = document.createElement("div");
+  menu.className = "card-menu";
+  const add = (label, run) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeCardMenu();
+      run();
+    });
+    menu.appendChild(b);
+  };
+  add("Edit this image", () => useAsSource(item, "image2image"));
+  add("Make a video from it", () => useAsSource(item, "image2video"));
+  add("Open", () => openLightbox(index));
+  document.body.appendChild(menu);
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  cardMenu = menu;
+}
+
+document.addEventListener("click", closeCardMenu);
+document.addEventListener("scroll", closeCardMenu, true);
+window.addEventListener("resize", closeCardMenu);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeCardMenu();
+});
 
 function recordMeta(path, info) {
   meta[basename(path)] = info;
@@ -443,6 +580,8 @@ const lightbox = $("lightbox");
 const lightboxBody = $("lightbox-body");
 const lightboxCaption = $("lightbox-caption");
 const lightboxMeta = $("lightbox-meta");
+const lightboxEdit = $("lightbox-edit");
+const lightboxToVideo = $("lightbox-to-video");
 const togglePromptBtn = $("toggle-prompt");
 
 // Hidden by default: the prompt used to sit over the media, where it
@@ -482,6 +621,7 @@ function openLightbox(index) {
 
   // The one-line identity sits in the bar; the prompt — which can run to
   // a paragraph after an enhance — gets the panel.
+  lightboxEdit.hidden = lightboxToVideo.hidden = item.type !== "image";
   lightboxMeta.textContent = [item.model, item.path].filter(Boolean).join(" · ");
   lightboxMeta.title = item.path;
   lightboxCaption.textContent = item.prompt || "";
@@ -507,6 +647,14 @@ togglePromptBtn.addEventListener("click", (e) => {
   paintPromptToggle(Boolean(lightboxCaption.textContent));
 });
 $("lightbox-close").addEventListener("click", closeLightbox);
+lightboxEdit.addEventListener("click", () => {
+  const item = visibleItems()[lightboxIndex];
+  if (item) useAsSource(item, "image2image");
+});
+lightboxToVideo.addEventListener("click", () => {
+  const item = visibleItems()[lightboxIndex];
+  if (item) useAsSource(item, "image2video");
+});
 $("lightbox-prev").addEventListener("click", (e) => {
   e.stopPropagation();
   stepLightbox(-1);
@@ -547,9 +695,30 @@ async function generate() {
     if (style) args.style = style;
   } else if (isVideo()) {
     args.duration = parseInt(durationSel.value, 10);
-    args.resolution = $("resolution").value;
+    args.resolution = resolutionSel.value;
+    if (isLtx()) {
+      // Only LTX reads these; sending them to Veo/DashScope would be noise.
+      args.fps = parseInt(fpsSel.value, 10);
+      args.generate_audio = audioEl.checked;
+    }
   } else {
     args.size = $("size").value;
+    if (isIapp()) {
+      // Only iApp reads these; sending them to Gemini/OpenAI/Qwen would be noise.
+      const lines = iappTextEl.value
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length > 4) {
+        setStatus("iApp renders at most 4 lines of text.", "error");
+        iappTextEl.focus();
+        return;
+      }
+      if (lines.length) {
+        args.text = lines;
+        args.font = iappFontSel.value;
+      }
+    }
   }
 
   if (needsInput()) {
@@ -728,6 +897,11 @@ searchEl.addEventListener("input", () => {
   renderGallery();
 });
 
+modelSel.addEventListener("change", () => {
+  applyLtxOnlyFields();
+  applyIappOnlyFields();
+  applyVoices();
+});
 generateBtn.addEventListener("click", generate);
 enhanceBtn.addEventListener("click", enhancePrompt);
 clearEnhancedBtn.addEventListener("click", discardEnhanced);
@@ -766,8 +940,98 @@ setInterval(() => {
   if (jobs.length) renderJobs();
 }, 1000);
 
+// ── local models (AIServer Suite) ────────────────────────────────────
+// Where thClaws reaches a Suite, its image and video models lead each list
+// and are the default. On a box whose cloud switch is off they are the whole
+// list. Without a Suite the request is refused and the lists stay as written.
+const LOCAL_LABELS = {
+  z: "Z-Image Turbo",
+  "qwen21-turbo": "Qwen-Image 2.1 Turbo",
+  qwen21: "Qwen-Image 2.1",
+  "video-default": "LTX",
+};
+
+// The voice list follows the speech model: the box's own voices for the
+// local model, the page's built-in (Gemini) names for a cloud one.
+const CLOUD_VOICES = voiceSel.innerHTML;
+let localVoices = [];
+let voicesAreLocal = false;
+
+function applyVoices() {
+  const local = isSpeech() && modelSel.value === "tts-default" && localVoices.length > 0;
+  if (local === voicesAreLocal) return;
+  voicesAreLocal = local;
+  if (!local) {
+    voiceSel.innerHTML = CLOUD_VOICES;
+    return;
+  }
+  voiceSel.innerHTML = "";
+  for (const v of localVoices) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = v;
+    voiceSel.appendChild(o);
+  }
+  if (localVoices.includes("sample-1")) voiceSel.value = "sample-1";
+}
+
+async function loadLocalVoices() {
+  try {
+    const r = await thclaws.aiserver.request({ method: "GET", path: "/v1/audio/voices", timeoutSecs: 15 });
+    const list = (r && r.ok && r.json && (r.json.voices || r.json.data)) || [];
+    localVoices = list
+      .map((v) => (v && typeof v === "object" ? v.id : v))
+      .filter((id) => typeof id === "string" && id && !id.startsWith("mx-"));
+  } catch {
+    localVoices = [];
+  }
+}
+
+async function loadLocalModels() {
+  let r;
+  try {
+    r = await thclaws.aiserver.request({ method: "GET", path: "/v1/capabilities", timeoutSecs: 15 });
+  } catch {
+    return;
+  }
+  if (!r || !r.ok || !r.json) return;
+  const caps = Array.isArray(r.json.data) ? r.json.data : Array.isArray(r.json) ? r.json : [];
+  const local = (capId) => {
+    const cap = caps.find((c) => c && c.id === capId);
+    const up = cap && (cap.available === true || cap.up === true);
+    if (!up || !Array.isArray(cap.models)) return [];
+    const models = cap.models
+      .filter((m) => m && m.id)
+      .map((m) => ({ value: m.id, label: `${m.label || LOCAL_LABELS[m.id] || m.id} (ในเครื่อง)` }));
+    // The Suite lists by name; the fast model first reads better as the default.
+    models.sort((a, b) => (a.value === "z" ? -1 : b.value === "z" ? 1 : 0));
+    return models;
+  };
+  const image = local("image");
+  const video = local("video");
+  const merge = (key, mine) => {
+    if (!mine.length && r.cloudMedia !== false) return;
+    const cloud = r.cloudMedia === false ? [] : MODELS[key];
+    if (mine.length || cloud.length) MODELS[key] = [...mine, ...cloud];
+  };
+  merge("text2image", image);
+  merge("image2image", image);
+  merge("text2video", video);
+  merge("image2video", video);
+  // Speech has one local entry: the box picks the model behind it.
+  const tts = caps.find((c) => c && (c.id === "tts" || c.id === "speech"));
+  if (tts && (tts.available === true || tts.up === true)) {
+    await loadLocalVoices();
+    merge("text2speech", [{ value: "tts-default", label: "เสียงของเครื่อง (ในเครื่อง)" }]);
+  } else {
+    merge("text2speech", []);
+  }
+  applyMode();
+}
+
 // ── init ─────────────────────────────────────────────────────────────
 applyMode();
+loadLocalModels();
 
 // storage.get resolves to the reply body — `{value: …}` — not the bare
 // value. Reading it directly is why saved prompts never came back after a

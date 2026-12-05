@@ -37,7 +37,7 @@
           <span class="label">Source image</span>
           <input id="input-path" type="text" autocomplete="off"
                  placeholder="output/img-….png — or click an image below" />
-          <span class="sub">Click any image in the gallery to use it as the source.</span>
+          <span class="sub">Click any image in the gallery to use it as the source, or right-click one and pick Edit or Make a video.</span>
         </label>
 
         <div class="field">
@@ -58,6 +58,12 @@
           </div>
           <textarea id="enhanced" rows="7" spellcheck="false"></textarea>
           <span class="sub">Generate uses this while it has text — your prompt above is untouched.</span>
+        </div>
+
+        <div class="field" id="iapp-text-field" hidden>
+          <span class="label">Text in the image (iApp)</span>
+          <textarea id="iapp-text" rows="2" placeholder="ยินดีต้อนรับ&#10;สู่ประเทศไทย"></textarea>
+          <span class="sub">One line per line, max 4. iApp typesets these in a real Thai font instead of the model drawing them — leave empty for no overlay.</span>
         </div>
 
         <div class="row" id="image-params">
@@ -90,12 +96,53 @@
             </select>
           </label>
 
+          <label class="field" id="fps-field" hidden>
+            <span class="label">FPS</span>
+            <select id="fps">
+              <option value="25">25</option>
+              <option value="24">24</option>
+              <option value="48">48 — clearer speech</option>
+              <option value="50">50 — clearer speech</option>
+            </select>
+          </label>
+
           <label class="field" id="resolution-field" hidden>
             <span class="label">Resolution</span>
             <select id="resolution">
               <option value="720P">720P</option>
               <option value="1080P">1080P</option>
+              <option value="4K">4K (LTX only)</option>
             </select>
+          </label>
+
+          <label class="field" id="iapp-font-field" hidden>
+            <span class="label">Thai font</span>
+            <select id="iapp-font">
+              <option value="kanit-bold">Kanit Bold — modern</option>
+              <option value="kanit">Kanit — modern</option>
+              <option value="prompt-bold">Prompt Bold — modern</option>
+              <option value="prompt">Prompt — modern</option>
+              <option value="athiti-bold">Athiti Bold — compact</option>
+              <option value="k2d-bold">K2D Bold — display</option>
+              <option value="sarabun-bold">Sarabun Bold — formal</option>
+              <option value="sarabun">Sarabun — formal</option>
+              <option value="notosans">Noto Sans Thai — neutral</option>
+              <option value="pridi">Pridi — serif</option>
+              <option value="taviraj">Taviraj — serif</option>
+              <option value="notoserif">Noto Serif Thai — serif</option>
+              <option value="mitr">Mitr — rounded</option>
+              <option value="itim">Itim — playful</option>
+              <option value="chakrapetch-bold">Chakra Petch Bold — technical</option>
+              <option value="mali">Mali — handwriting</option>
+              <option value="sriracha">Sriracha — handwriting</option>
+              <option value="charm">Charm — cursive</option>
+              <option value="srisakdi">Srisakdi — decorative</option>
+            </select>
+          </label>
+
+          <label class="field checkbox-field" id="audio-field" hidden>
+            <input type="checkbox" id="generate-audio" checked />
+            <span class="label">Generate audio</span>
           </label>
         </div>
 
@@ -159,6 +206,8 @@
       <div class="lightbox-bar">
         <button class="ghost-btn" id="toggle-prompt" type="button">Show prompt</button>
         <span class="lightbox-meta" id="lightbox-meta"></span>
+        <button class="ghost-btn" id="lightbox-edit" type="button" title="Use this image as the source for Image → Image">Edit</button>
+        <button class="ghost-btn" id="lightbox-to-video" type="button" title="Use this image as the first frame for Image → Video">To video</button>
         <button class="ghost-btn" id="copy-path" title="Copy the workspace path">Copy path</button>
       </div>
       <div class="lightbox-caption" id="lightbox-caption" hidden></div>

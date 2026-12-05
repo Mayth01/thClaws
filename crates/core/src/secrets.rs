@@ -12,7 +12,6 @@
 use crate::error::{Error, Result};
 use crate::providers::ProviderKind;
 
-const SERVICE: &str = "thclaws";
 /// Single-item account name used by the "one bundle, one ACL" layout.
 /// All provider keys live inside one JSON blob at
 /// service="thclaws", account="api-keys" so macOS only asks once for
@@ -45,7 +44,12 @@ struct BackendFile {
 }
 
 fn backend_path() -> Option<std::path::PathBuf> {
-    crate::util::home_dir().map(|h| h.join(".config/thclaws/secrets.json"))
+    crate::util::home_dir().map(|h| {
+        h.join(format!(
+            ".config/{}/secrets.json",
+            crate::profile::app_dir_name()
+        ))
+    })
 }
 
 /// Read the user's stored backend preference. `None` means the user
@@ -81,8 +85,27 @@ pub fn set_backend(backend: Backend) -> Result<()> {
 /// `load_into_env`) until the Settings UI prompts the user to
 /// choose. This is the whole point — a fresh launch must not cause
 /// keychain access prompts.
-fn resolved_backend() -> Backend {
+///
+/// Every writer of a secret (provider keys, the cloud and remote-agent
+/// tokens) must route by this, not by `get_backend()` with its own default:
+/// a writer that assumed Keychain while `set` refused it failed every
+/// sign-in made before the storage question was answered.
+pub fn resolved_backend() -> Backend {
     get_backend().unwrap_or(Backend::Dotenv)
+}
+
+/// One bundle entry read straight from the keychain, past this process's
+/// cache — for diagnosis: another process may have written it since.
+/// `Err` is the keychain's own error (denied, locked, unreadable).
+pub fn bundle_get_uncached(provider: &str) -> std::result::Result<Option<String>, String> {
+    let entry = bundle_entry().map_err(|e| e.to_string())?;
+    match entry.get_password() {
+        Ok(json) => serde_json::from_str::<std::collections::HashMap<String, String>>(&json)
+            .map(|m| m.get(provider).cloned())
+            .map_err(|e| format!("bundle is not valid JSON: {e}")),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Providers whose keys thClaws manages in the keychain.
@@ -96,15 +119,21 @@ const MANAGED: &[ProviderKind] = &[
     ProviderKind::OpenRouter,
     ProviderKind::TokenRouter,
     ProviderKind::AtlasCloud,
+    ProviderKind::Unifically,
+    ProviderKind::Requesty,
     ProviderKind::MetaAi,
     ProviderKind::NineRouter,
     ProviderKind::Gemini,
     ProviderKind::DashScope,
     ProviderKind::QwenCloud,
+    ProviderKind::Sis,
     ProviderKind::OllamaCloud,
     ProviderKind::ZAi,
     ProviderKind::AzureAIFoundry,
     ProviderKind::OpenAICompat,
+    // Optional master / virtual key — the proxy is usable without one, but
+    // installs that set `master_key` need somewhere to keep it.
+    ProviderKind::LiteLlm,
     ProviderKind::DeepSeek,
     ProviderKind::ThaiLLM,
     ProviderKind::Nvidia,
@@ -125,7 +154,21 @@ pub const SERVICE_KEYS: &[(&str, &str)] = &[
     ("tavily", "TAVILY_API_KEY"),
     ("brave-search", "BRAVE_SEARCH_API_KEY"),
     ("serpapi", "SERPAPI_API_KEY"),
+    ("youcom", "YDC_API_KEY"),
+    ("serply", "SERPLY_API_KEY"),
+    ("keenable", "KEENABLE_API_KEY"),
     ("hal", "HAL_API_KEY"),
+    // VideoGen's native LTX path + the filmscript harness both read
+    // LTX_API_KEY off the process env (`media::provider::resolve_endpoint`),
+    // so it has to reach env the same way the search keys do.
+    ("ltx", "LTX_API_KEY"),
+    // iApp image generation is BYOK-only (no gateway route), so the key
+    // has to reach the process env for `IappImageProvider::generate` to
+    // find it — same path as LTX above.
+    ("iapp", "IAPP_API_KEY"),
+    // An AI Server Suite on another machine (its `ais_` key); the address
+    // lives in endpoints.json under THCLAWS_AISERVER_API.
+    ("aiserver", "THCLAWS_AISERVER_API_KEY"),
 ];
 
 /// Look up the env var for a non-LLM service key by account name.
@@ -139,12 +182,12 @@ pub fn service_env_var(name: &str) -> Option<&'static str> {
 }
 
 fn entry(provider: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, provider)
+    keyring::Entry::new(crate::profile::keychain_service(), provider)
         .map_err(|e| Error::Config(format!("keychain open failed: {e}")))
 }
 
 fn bundle_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, BUNDLE_ACCOUNT)
+    keyring::Entry::new(crate::profile::keychain_service(), BUNDLE_ACCOUNT)
         .map_err(|e| Error::Config(format!("keychain open failed: {e}")))
 }
 
@@ -211,20 +254,46 @@ fn write_bundle(map: &std::collections::HashMap<String, String>) -> Result<()> {
 /// account name (typically a hash, so the entry doesn't leak
 /// what's inside).
 pub fn keychain_set_raw(account: &str, value: &str) -> Result<()> {
-    keyring::Entry::new(SERVICE, account)
+    keyring::Entry::new(crate::profile::keychain_service(), account)
         .map_err(|e| Error::Config(format!("keychain open failed: {e}")))?
         .set_password(value)
         .map_err(|e| Error::Config(format!("keychain write failed: {e}")))
+}
+
+/// Whether the OS keychain is off for this process.
+///
+/// `THCLAWS_DISABLE_KEYCHAIN` decides it when set, by VALUE — the check used
+/// to be presence-based, so `=0` silently disabled the thing it looks like it
+/// enables.
+///
+/// Otherwise the answer is "am I somewhere with a user session", and the
+/// honest signal for that is the container, not the surface. `--serve` used
+/// to force it off on the theory that serving means a headless server; that
+/// is not true of `--serve` on a laptop, and it is not true of a bot
+/// (dev-plan/59), which is a `--serve` in the user's own login session. The
+/// result was that the same user, on the same machine, with the same
+/// credential in the keychain, got "no API key" from `--serve` and a working
+/// agent from the desktop — two surfaces that differ only in how the
+/// frontend is delivered. Both container images set `THCLAWS_INSIDE_DOCKER`,
+/// so the deployments that really are headless still say so.
+pub fn keychain_disabled() -> bool {
+    match std::env::var("THCLAWS_DISABLE_KEYCHAIN") {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        }
+        Err(_) => std::env::var("THCLAWS_INSIDE_DOCKER").ok().as_deref() == Some("1"),
+    }
 }
 
 /// Direct keychain read counterpart to [`keychain_set_raw`]. Same
 /// rationale — SSO storage uses this, not [`get`], so a Dotenv-
 /// preferring user can still sign in.
 pub fn keychain_get_raw(account: &str) -> Option<String> {
-    if std::env::var("THCLAWS_DISABLE_KEYCHAIN").is_ok() {
+    if keychain_disabled() {
         return None;
     }
-    keyring::Entry::new(SERVICE, account)
+    keyring::Entry::new(crate::profile::keychain_service(), account)
         .ok()
         .and_then(|e| e.get_password().ok())
 }
@@ -232,7 +301,7 @@ pub fn keychain_get_raw(account: &str) -> Option<String> {
 /// Direct keychain delete. Used by SSO logout to clear stored
 /// sessions on Dotenv-preferring installs.
 pub fn keychain_clear_raw(account: &str) -> Result<()> {
-    let entry = keyring::Entry::new(SERVICE, account)
+    let entry = keyring::Entry::new(crate::profile::keychain_service(), account)
         .map_err(|e| Error::Config(format!("keychain open failed: {e}")))?;
     // `delete_credential` errors when the entry is absent — fine,
     // treat as a no-op so logout is idempotent.
@@ -259,7 +328,7 @@ pub fn set(provider: &str, key: &str) -> Result<()> {
 /// `api-keys` bundle entry (cached for the lifetime of the process)
 /// so N providers = 1 macOS prompt per launch.
 pub fn get(provider: &str) -> Option<String> {
-    if std::env::var("THCLAWS_DISABLE_KEYCHAIN").is_ok() {
+    if keychain_disabled() {
         log_trace(&format!(
             "get({provider}) → blocked by THCLAWS_DISABLE_KEYCHAIN"
         ));
@@ -455,6 +524,51 @@ pub fn load_into_env() {
 
 #[cfg(test)]
 mod tests {
+
+    /// dev-plan/59: `--serve` and the desktop differ only in how the frontend
+    /// is delivered. They must not differ in whether a user's keychain
+    /// credential is readable — that produced "no API key" on one surface and
+    /// a working agent on the other, same machine, same user, same key.
+    #[test]
+    fn the_keychain_is_off_for_containers_and_by_explicit_value_only() {
+        let _g = crate::kms::test_env_lock();
+        let prev_dis = std::env::var("THCLAWS_DISABLE_KEYCHAIN").ok();
+        let prev_doc = std::env::var("THCLAWS_INSIDE_DOCKER").ok();
+        std::env::remove_var("THCLAWS_DISABLE_KEYCHAIN");
+        std::env::remove_var("THCLAWS_INSIDE_DOCKER");
+
+        // A user's own machine — desktop, `--serve`, or a bot alike.
+        assert!(!keychain_disabled());
+
+        // The deployments that really are headless say so themselves; both
+        // container images set this.
+        std::env::set_var("THCLAWS_INSIDE_DOCKER", "1");
+        assert!(keychain_disabled());
+        std::env::remove_var("THCLAWS_INSIDE_DOCKER");
+
+        // Explicit beats everything, and is read by VALUE: `=0` used to
+        // disable the very thing it reads as enabling.
+        std::env::set_var("THCLAWS_DISABLE_KEYCHAIN", "1");
+        assert!(keychain_disabled());
+        std::env::set_var("THCLAWS_DISABLE_KEYCHAIN", "true");
+        assert!(keychain_disabled());
+        std::env::set_var("THCLAWS_DISABLE_KEYCHAIN", "0");
+        assert!(!keychain_disabled());
+        std::env::set_var("THCLAWS_INSIDE_DOCKER", "1");
+        assert!(
+            !keychain_disabled(),
+            "an explicit 0 wins inside a container too"
+        );
+
+        match prev_dis {
+            Some(v) => std::env::set_var("THCLAWS_DISABLE_KEYCHAIN", v),
+            None => std::env::remove_var("THCLAWS_DISABLE_KEYCHAIN"),
+        }
+        match prev_doc {
+            Some(v) => std::env::set_var("THCLAWS_INSIDE_DOCKER", v),
+            None => std::env::remove_var("THCLAWS_INSIDE_DOCKER"),
+        }
+    }
     use super::*;
 
     #[test]
@@ -469,6 +583,10 @@ mod tests {
         // Service keys (web search) surface in the same modal.
         assert!(names.contains(&"tavily"));
         assert!(names.contains(&"brave-search"));
+        // …and so do non-search runtime services like the LTX video key
+        // and the iApp image key.
+        assert!(names.contains(&"ltx"));
+        assert!(names.contains(&"iapp"));
     }
 
     #[test]
@@ -480,6 +598,12 @@ mod tests {
         let brave = s.iter().find(|k| k.provider == "brave-search").unwrap();
         assert_eq!(brave.kind, "service");
         assert_eq!(brave.env_var, "BRAVE_SEARCH_API_KEY");
+        let ltx = s.iter().find(|k| k.provider == "ltx").unwrap();
+        assert_eq!(ltx.kind, "service");
+        assert_eq!(ltx.env_var, "LTX_API_KEY");
+        let iapp = s.iter().find(|k| k.provider == "iapp").unwrap();
+        assert_eq!(iapp.kind, "service");
+        assert_eq!(iapp.env_var, "IAPP_API_KEY");
         let anthropic = s.iter().find(|k| k.provider == "anthropic").unwrap();
         assert_eq!(anthropic.kind, "provider");
     }
@@ -491,6 +615,7 @@ mod tests {
             service_env_var("brave-search"),
             Some("BRAVE_SEARCH_API_KEY")
         );
+        assert_eq!(service_env_var("ltx"), Some("LTX_API_KEY"));
         assert_eq!(service_env_var("anthropic"), None);
         assert_eq!(service_env_var(""), None);
     }

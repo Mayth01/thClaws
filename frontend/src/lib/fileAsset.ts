@@ -12,6 +12,8 @@
 // the prefix entirely and 404 at Traefik. Walk the prefix out of
 // `location.pathname` instead. Desktop / single-tenant `--serve` have no
 // prefix; this returns "".
+import { basePath, botQuery } from "../hooks/useIPC";
+
 export function workspacePrefix(): string {
   // Path scheme — thclaws.cloud/u/<handle>/<slug>/… → the 3-segment prefix.
   const u = location.pathname.match(/^(\/u\/[^/]+\/[^/]+)/);
@@ -22,7 +24,9 @@ export function workspacePrefix(): string {
     const s = location.pathname.match(/^(\/[^/]+)/);
     if (s) return s[1];
   }
-  return "";
+  // Any other mount under a path (an AI Server Suite serves the app at
+  // /ui/thclaws/): the page's own path is the prefix, as it is for the WS.
+  return basePath().replace(/\/$/, "");
 }
 
 // Build a same-origin URL for the custom protocol's file-asset handler.
@@ -32,7 +36,7 @@ export function fileAssetUrl(path: string): string {
   const normalized = path.replace(/\\/g, "/");
   const segments = normalized.split("/").map(encodeURIComponent).join("/");
   const leadingSlash = segments.startsWith("/") ? "" : "/";
-  return `${window.location.origin}${workspacePrefix()}/file-asset${leadingSlash}${segments}`;
+  return `${window.location.origin}${workspacePrefix()}/file-asset${leadingSlash}${segments}${botQuery()}`;
 }
 
 // Resolve a markdown image `src` for rendering. Absolute URLs (http(s),

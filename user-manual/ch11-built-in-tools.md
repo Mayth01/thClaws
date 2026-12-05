@@ -4,6 +4,9 @@ thClaws ships with around thirty built-in tools. The agent picks them
 autonomously; you see each call as a `[tool: Name: …]` line, then a
 ✓ (success) or ✗ (error). This chapter is the reference.
 
+![Tool calls as the Chat tab renders them — one collapsible row per call, with the result underneath and the turn's token and cost footer](../user-manual-img/ch-04/chat-tab.png)
+
+
 ## File tools
 
 | Tool | Approval | Summary |
@@ -45,12 +48,13 @@ Defaults:
 | Tool | Approval | Summary |
 |---|---|---|
 | `WebFetch` | prompt | HTTP GET (100 KB body cap, per section). When `HAL_API_KEY` is set, runs **both** a HAL headless-browser scrape **and** a plain HTTP GET in parallel and returns a single combined response with each section labelled (see below). |
-| `WebSearch` | prompt | Web search via Tavily / Brave / SerpAPI (Google) / DuckDuckGo |
+| `WebSearch` | prompt | Web search via Tavily / Brave / SerpAPI (Google) / You.com / Serply (Google) / Keenable / DuckDuckGo |
 | `WebScrape` | prompt | Direct HAL scrape with advanced parameters (`wait_for` CSS selector, `scroll_to_bottom`, `remove_selectors`, `output_format`) — appears only when `HAL_API_KEY` is set |
 | `YouTubeTranscript` | prompt | Fetch YouTube captions via HAL (multi-language fallback, optional timestamps) — appears only when `HAL_API_KEY` is set |
 
-Search provider is picked via `TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`
-if set, else DuckDuckGo (no key, lower quality). Override with
+Search provider is picked via `TAVILY_API_KEY`, `BRAVE_SEARCH_API_KEY`,
+`SERPAPI_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY` or `KEENABLE_API_KEY` if set, else DuckDuckGo (no key,
+lower quality). Override with
 `searchEngine: "tavily"` in settings.
 
 ### `WebFetch` combine behavior (HAL_API_KEY set)
@@ -103,7 +107,8 @@ so Thai content renders correctly without a system-font dependency.
 | Tool | Approval | Summary |
 |---|---|---|
 | `PdfCreate` | prompt | Markdown → PDF (printpdf + embedded Thai font, A4/Letter/Legal) |
-| `PdfRead` | auto | Extract text via `pdftotext` (poppler-utils — `brew install poppler` / `apt install poppler-utils`) |
+| `PdfRead` | auto¹ | Extract text via `pdftotext` (poppler-utils), else the document service; scanned pages are OCR'd (`ocr`: `auto` / `vision` / `tesseract`) |
+| `DocConvert` | prompt | Convert on the document service: Word/Excel/PowerPoint/OpenDocument/.doc/.xls/.ppt ↔ each other or → PDF; `.html` → typeset PDF. Writes beside the source, never overwrites |
 | `DocxCreate` | prompt | Markdown → Word (.docx) via `docx-rs` — headings, lists, code blocks |
 | `DocxRead` | auto | Extract text from a Word doc (pure Rust XML walk) |
 | `DocxEdit` | prompt | `find_replace` / `append_paragraph` in place |
@@ -114,16 +119,44 @@ so Thai content renders correctly without a system-font dependency.
 | `PptxRead` | auto | Extract text per slide (numeric ordering — slide10 doesn't sort before slide2) |
 | `PptxEdit` | prompt | `find_replace` across all slides — designed for `{{placeholder}}` template fill |
 
+**¹ Reading a PDF without installing poppler.** `PdfRead` prefers
+`pdftotext` on your machine: it is the best extractor there is for Thai and
+the file never leaves your computer. If poppler is not installed, rather than
+failing, thClaws offers to extract the text on the document service behind
+your thClaws Gateway — or, signed out, through a public thClaws service that
+needs **no account and no key** — and asks you first, naming the file and
+where it is going. The text comes back marked so you can see which path
+produced it. On an Enterprise install the document service is your
+organisation's own gateway, so it is used without asking.
+
+Three things worth knowing:
+
+- Install poppler and the question stops being asked
+  (`brew install poppler`, `apt install poppler-utils`,
+  `winget install oschwartz10612.Poppler` or `scoop install poppler`).
+- Set `"pdfCloudFallback": false` in `.thclaws/settings.json` and nothing is
+  ever uploaded — you get the install instructions instead. Do this if your
+  PDFs are confidential by default.
+- **Scanned PDFs.** When a PDF has no text layer, `ocr: "auto"` (the
+  default) OCRs it on the document service (Thai + English) and sends any page
+  the OCR is unsure of (confidence under 70) to the model as an image. With no
+  document service available — or with poppler installed on an open-core
+  desktop, where nothing leaves the machine unasked — the pages are rendered
+  locally with `pdftoppm` for the model to read, as before. `ocr: "vision"`
+  always uses the images; `ocr: "tesseract"` returns OCR text only. The public
+  service returns text only.
+
 **Thai rendering across formats:**
 
 - `PdfCreate` embeds the Noto Sans Thai TTF directly in the PDF —
   Thai renders identically on every viewer regardless of installed
   fonts.
-- `DocxCreate` / `PptxCreate` set `<w:rFonts w:cs="Noto Sans Thai"/>`
-  / `<a:cs typeface="Noto Sans Thai"/>` per run, so Word and
-  PowerPoint pick the Thai font from the user's system. Modern Win/
-  Mac/Linux ship Noto Sans Thai by default; Office falls back to
-  Tahoma / Cordia New if absent.
+- `DocxCreate` / `PptxCreate` set `<w:rFonts w:cs="Sarabun"/>` /
+  `<a:cs typeface="Sarabun"/>` per run, with Thai at the same point size
+  as the Latin text. Sarabun is a free Google Font; the document service
+  that converts and previews files has it installed. On a computer
+  without it, Word and PowerPoint substitute a system Thai font —
+  install Sarabun for documents to look as intended.
 - `XlsxCreate` uses Calibri (Excel's default) — Excel's text engine
   handles Thai script via the OS Thai font stack with no per-cell
   configuration.
@@ -157,6 +190,9 @@ land at `output/vid-<ts>-<hash>.mp4` once finished.
 | `TextToVideo` | prompt | Prompt → video (async job) |
 | `ImageToVideo` | prompt | Source image as first frame + prompt → video (async job) |
 | `MediaJobStatus` | auto | Poll an async video job by `job_id` → `running` / `done` (path) / `failed` |
+| `TextToSpeech` | prompt | Text → speech audio (Gemini TTS). Written to `output/` like the other media, so a long narration never travels through the conversation |
+| `RenderSlides` | prompt | A Marp markdown deck → PDF + one PNG per slide, via the thClaws slide-render service |
+| `QuizRender` | prompt | Renders a generated study quiz into a playable artifact — what `/quiz` calls |
 
 **Models & keys** (choose with the `model` argument):
 
@@ -165,15 +201,33 @@ land at `output/vid-<ts>-<hash>.mp4` once finished.
 | Google Gemini | `gemini-3.1-flash-image`, `gemini-3.1-pro-image` | `veo-3.1-fast-generate-preview`, `veo-3.1-generate-preview`, `veo-3.1-lite-generate-preview` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
 | OpenAI | `gpt-image-2` | — | `OPENAI_API_KEY` |
 | Alibaba DashScope | `qwen-image-2.0`, `qwen-image-2.0-pro` | `happyhorse-1.0-t2v` (text→video), `happyhorse-1.0-i2v` (image→video) | `DASHSCOPE_API_KEY` |
+| LTX (Lightricks) | — | `ltx-2-3-fast` (alias `ltx`), `ltx-2-3-pro` (`ltx-pro`), `ltx-2-5-fast` (`ltx-2-5`), `ltx-2-5-pro` | `LTX_API_KEY` |
 
 - **Video is asynchronous.** `TextToVideo` / `ImageToVideo` submit the
   job and return a `job_id` immediately — the file isn't ready yet. Call
   `MediaJobStatus { job_id }` to poll: `running`, `done` (with the saved
   `output/…mp4` path), or `failed` (with the provider error). Job state
-  is journalled to `.thclaws/media-jobs.jsonl`, so a poll survives a
+  is journalled to `.thclaws/state/media-jobs.jsonl`, so a poll survives a
   restart.
-- **Veo clips are 4–8 seconds.** Veo and HappyHorse take a `resolution`
-  of `720P` or `1080P`.
+- **Clips are 4–8 seconds.** `resolution` is honoured by LTX and
+  HappyHorse (`720P` / `1080P`, plus `4K` on LTX); Veo ignores it and
+  renders at its aspect's native size.
+- **LTX generates its own audio**, including Thai speech, and is the one
+  backend that holds a character's face across shots when you drive it
+  from a reference portrait with `ImageToVideo`. Its only audio switch is
+  `generate_audio` (default true; `false` gives a silent clip) — there is
+  no voice, language or accent parameter, so the speech is steered from
+  the **prompt**: put the line in quotation marks and name the language
+  and accent (`she says in Thai, natural Bangkok accent: "…"`). Two knobs
+  matter for how it comes out: `fps` (24/25/48/50 — 48 or 50 resolves the
+  P/B/M lip closures that 24/25 smears) and `duration`, which must be long
+  enough to say the line without rushing. LTX accepts 4, 6, 8, 10 … 20
+  seconds; anything else is snapped to the nearest of those. `ltx-2-5-*`
+  is the current generation (better speech, multi-shot scenes that keep
+  one voice across cuts) at roughly 2× the 2.3 price. It takes pixel sizes
+  rather than aspect tiers, so `aspect_ratio: 9:16` transposes the
+  chosen resolution (1080P → 1080x1920). `LTX_BASE_URL` repoints it at a
+  self-hosted deployment.
 - **`ImageToVideo`** uses a local image as the first frame, sent inline
   (base64 data URI) — no separate upload step.
 
@@ -197,13 +251,27 @@ chat.
 | Tool | Approval | What it does |
 |---|---|---|
 | `WatchVideo` | prompt | Lets the model **watch** a local video: pulls scene-aware key frames (so it can *see* what happens) + a Whisper transcript when `GROQ_API_KEY` is set. Use it to review or critique a clip. |
-| `FilmCompile` / `FilmGenerate` / `FilmJobStatus` / `FilmJobCancel` / `FilmAssetImport` | `FilmGenerate` + `FilmAssetImport` prompt | The **Movie Maker** toolkit — turn a `.film` screenplay into a finished AI video. Hidden until you install the Movie Maker agent (which opens the `filmscript` gate). `FilmGenerate` needs a `budgetUsd` — that's your spend cap + consent. See Chapter 29. |
+| `FilmCompile` / `FilmGenerate` / `FilmJobStatus` / `FilmJobCancel` / `FilmAssetImport` | `FilmGenerate` + `FilmAssetImport` prompt | The **Movie Maker** toolkit — turn a `.film` screenplay into a finished AI video. Hidden until you install the Movie Maker agent (which opens the `filmscript` gate). `FilmGenerate` needs a `budgetUsd` — that's your spend cap + consent. Movie Maker is a catalog agent, not part of the engine: install it with `/cloud get movie-maker-2` and it ships its own guide. |
 
 ## Other tools
 
 - **`FetchImages`** — downloads every remote image in a Markdown file into a
   sibling `images/` folder and rewrites the links (used by content-extractor
   agents). Confined to your workspace.
+- **`FolderIndex`** — builds `<folder>/index.md`: one table row per file with a
+  short **title** (what it's about) and a description, both written from the
+  file's *content*, not its name. Deterministic —
+  it walks the tree, fingerprints every file (sha256), writes the index, and
+  hands the `folder-indexer` agent only the files whose bytes changed since
+  their cached summary, so re-indexing a settled folder re-reads nothing. The
+  fingerprint cache lives beside the index in `<folder>/.thclaws-index.json`;
+  delete it to start over. Hidden until the `folder-indexer` agent is used
+  (right-click a folder in the Files tab → **Index folder…**, or `/index`).
+  `report_depth: 1` keeps the index to one level: this folder's own files plus
+  one row per immediate subfolder saying what's inside it — everything deeper is
+  still scanned and summarized (that's what those rollups are written from), it
+  just isn't listed. In the Files-tab modal that's **This folder + one row per
+  subfolder**.
 - **`EpubCreate`** — Markdown → EPUB e-book (joins the Word/Excel/PowerPoint/PDF
   document tools above).
 
@@ -269,10 +337,11 @@ them to report progress and decide when to stop.
 |---|---|---|
 | `KmsRead` | auto | Read a single page from an attached knowledge base (prepends a `[note: …]` staleness banner when `verified:` is missing or > 90 days old) |
 | `KmsSearch` | auto | Grep across all pages in one knowledge base |
-| `KmsWrite` | prompt | Create or replace a page; auto-injects `# {title}\nDescription: {topic}\n---` header; warns when `sources:` frontmatter is missing |
+| `KmsWrite` | prompt | Create or replace a page; auto-injects a `# {title}` heading; warns when `sources:` frontmatter is missing |
 | `KmsAppend` | prompt | Append content to an existing page |
 | `KmsDelete` | prompt | Remove a page (last resort; prefer KmsWrite to merge or supersede) |
 | `KmsCreate` | auto | Ensure a KMS exists (idempotent). Used by `/dream` to bootstrap the `dreams` audit KMS. |
+| `KmsWriteSource` | prompt | Save a fetched web page into the KMS's `sources/` directory as an **offline** reference — the raw layer-1 input that a synthesis page cites, kept so a page's evidence survives the URL going away |
 
 These are **always registered** regardless of whether a KMS is currently active. Pre-fix the registration was gated on `kms_active` being non-empty, which silently broke `/dream` and other side-channel agents that need to bootstrap an audit KMS from a zero state. The model sees each active KMS's `index.md` in the system prompt and calls these tools to pull in specific pages on demand.
 

@@ -636,6 +636,203 @@ pub fn build_todos_reminder() -> Option<String> {
     ))
 }
 
+/// What pre-retrieval found for a user message, kept so the same note goes
+/// back on the same message in every later request.
+///
+/// A provider's prompt cache is a prefix cache: the request must repeat,
+/// byte for byte, up to the point where it is new. A note that is there on
+/// the turn it was made and gone on the next changes the middle of the
+/// conversation and forfeits everything after it. So a note, once made,
+/// stays with its message for as long as this agent lives. History itself
+/// is never touched — the note exists only on the outgoing copy — so the
+/// transcript, the session file and compaction see what the user typed.
+///
+/// Keyed by the message's text rather than its position: compaction
+/// renumbers history, and the note is a function of the text anyway. The
+/// same words can be said more than once, with another note each time (a
+/// spoken "ครับ" under a different voice, a search of a changed KMS), so a
+/// text keeps one slot per time it was said, lined up with history from
+/// the newest backwards: compaction and a new session drop the oldest.
+#[derive(Default)]
+pub struct TurnNotes {
+    notes: std::collections::HashMap<u64, std::collections::VecDeque<Option<String>>>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl TurnNotes {
+    /// Past this many texts the oldest goes, at the cost of one cache miss
+    /// deep in a conversation long enough that compaction is already at work.
+    const MAX: usize = 64;
+    const MAX_PER_TEXT: usize = 32;
+
+    fn key(text: &str) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    }
+
+    fn text_of(m: &Message) -> String {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// How many user messages in `history` already say `text`.
+    pub fn said_before(history: &[Message], text: &str) -> usize {
+        history
+            .iter()
+            .filter(|m| m.role == Role::User && Self::text_of(m) == text)
+            .count()
+    }
+
+    /// The note (or none) for the message about to join history, which
+    /// already holds `said_before` messages with the same text. What those
+    /// earlier ones were sent stays as it was.
+    pub fn remember(&mut self, user_text: &str, note: Option<String>, said_before: usize) {
+        let key = Self::key(user_text);
+        if note.is_none() && !self.notes.contains_key(&key) {
+            return;
+        }
+        if !self.notes.contains_key(&key) {
+            if self.order.len() == Self::MAX {
+                if let Some(old) = self.order.pop_front() {
+                    self.notes.remove(&old);
+                }
+            }
+            self.order.push_back(key);
+        }
+        let slots = self.notes.entry(key).or_default();
+        // More slots than history has messages: another session, or
+        // compaction, took the oldest.
+        while slots.len() > said_before {
+            slots.pop_front();
+        }
+        if slots.len() == Self::MAX_PER_TEXT {
+            slots.pop_front();
+        }
+        slots.push_back(note);
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.notes
+            .values()
+            .flatten()
+            .flatten()
+            .map(|n| crate::tokens::estimate_tokens(n))
+            .sum()
+    }
+
+    /// Put each note back on its message in an outgoing copy of history.
+    pub fn attach(&self, messages: &mut [Message]) {
+        if self.notes.is_empty() {
+            return;
+        }
+        let keys: Vec<Option<u64>> = messages
+            .iter()
+            .map(|m| {
+                if m.role != Role::User {
+                    return None;
+                }
+                let text = Self::text_of(m);
+                (!text.is_empty()).then(|| Self::key(&text))
+            })
+            .collect();
+        let mut total: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for k in keys.iter().flatten() {
+            *total.entry(*k).or_default() += 1;
+        }
+        let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for (m, key) in messages.iter_mut().zip(&keys) {
+            let Some(key) = key else { continue };
+            let nth = seen.entry(*key).or_default();
+            let i = *nth;
+            *nth += 1;
+            let Some(slots) = self.notes.get(key) else {
+                continue;
+            };
+            // Slots line up with the newest messages of this text.
+            let Some(Some(note)) = (i + slots.len())
+                .checked_sub(total[key])
+                .and_then(|j| slots.get(j))
+            else {
+                continue;
+            };
+            m.content.push(ContentBlock::text(format!(
+                "<system-reminder>\n{note}\n</system-reminder>"
+            )));
+        }
+    }
+}
+
+/// Messages sent with the chat composer's speaker on, waiting for their
+/// turn. The composer flags the message; the turn that carries it attaches
+/// the voice-mode note to it, so the instruction is on for exactly the
+/// replies that will be read aloud and never changes `system`.
+static VOICE_TURNS: Mutex<std::collections::VecDeque<(String, VoiceGender)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Whose voice reads the reply. Thai marks the speaker's gender in every
+/// polite sentence (ค่ะ / ครับ, ดิฉัน / ผม), and the model cannot hear the
+/// voice the user picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceGender {
+    Female,
+    Male,
+    Unknown,
+}
+
+impl VoiceGender {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.map(str::trim) {
+            Some("female") => Self::Female,
+            Some("male") => Self::Male,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::Female => "- The voice is a woman's. In Thai, speak as a woman: end polite sentences with ค่ะ or คะ and say ดิฉัน or ฉัน for \"I\"; never ครับ or ผม.",
+            Self::Male => "- The voice is a man's. In Thai, speak as a man: end polite sentences with ครับ and say ผม for \"I\"; never ค่ะ, คะ or ดิฉัน.",
+            Self::Unknown => "- Whether the voice is a woman's or a man's is not known. In Thai, leave out ครับ, ค่ะ and คะ, and say เรา for \"I\"; never ผม or ดิฉัน.",
+        }
+    }
+}
+
+pub fn mark_voice_turn(text: &str, gender: VoiceGender) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let mut q = VOICE_TURNS.lock().expect("voice turns lock");
+    // One entry per text, the newest: a mark nobody took (the frame can
+    // reach this handler more than once) must not answer a later turn that
+    // says the same words with another voice.
+    q.retain(|(t, _)| t != text);
+    if q.len() == 16 {
+        q.pop_front();
+    }
+    q.push_back((text.to_string(), gender));
+}
+
+/// Contains, not equals: attachments append their paths to the text.
+fn take_voice_turn(turn_text: &str) -> Option<VoiceGender> {
+    let mut q = VOICE_TURNS.lock().expect("voice turns lock");
+    let gender = q
+        .iter()
+        .rev()
+        .find(|(t, _)| turn_text.contains(t.as_str()))
+        .map(|(_, g)| *g)?;
+    q.retain(|(t, _)| !turn_text.contains(t.as_str()));
+    Some(gender)
+}
+
 /// Strip tantivy query-syntax metacharacters so a raw user message can be
 /// used as a search query without `QueryParser` choking on stray `:`/`(`/
 /// `?` etc. Turns the message into a safe bag-of-words.
@@ -798,6 +995,9 @@ pub struct Agent {
     pub max_iterations: usize,
     pub max_retries: usize,
     pub thinking_budget: Option<u32>,
+    /// Prototype: run a browser step with thinking off. See
+    /// [`BrowserStepThinking`] and `config::AppConfig::browser_fast_steps`.
+    pub browser_fast_steps: bool,
     pub permission_mode: PermissionMode,
     /// Tool names that always trip the approval gate, even under
     /// `PermissionMode::Auto` (config `askTools`). Interactive-only — with
@@ -849,6 +1049,9 @@ pub struct Agent {
     /// `stream_chunk_timeout_secs` setting. `None` means: defer to the
     /// global setting via `providers::stream_chunk_timeout()`.
     pub(crate) next_turn_chunk_timeout: Arc<Mutex<Option<std::time::Duration>>>,
+    /// dev-plan/64 P2.1: what pre-retrieval found for each user message,
+    /// re-attached to that message on every request. See [`TurnNotes`].
+    pub(crate) turn_notes: Arc<Mutex<TurnNotes>>,
     /// Queue of user messages submitted while the agent was busy. Drained
     /// at the boundary after a tool_result message lands in history, so
     /// the user can "steer" the leader between tool calls without
@@ -858,6 +1061,138 @@ pub struct Agent {
     /// user/assistant alternation valid for providers (e.g. Anthropic)
     /// that reject two consecutive user messages.
     pub(crate) injection_queue: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// The running turn's usage so far, updated after every provider
+    /// call. A turn that ends in an error or is dropped on cancel never
+    /// yields `Done`, so surfaces read this instead
+    /// ([`Agent::partial_turn_usage`]) — the gateway billed those calls.
+    turn_usage: Arc<Mutex<Usage>>,
+}
+
+tokio::task_local! {
+    static TOOL_MODEL: String;
+}
+
+/// Run a tool call knowing the model of the agent that made it, so a Bash
+/// script can follow the user's model (`THCLAWS_MODEL`) instead of pinning
+/// one: a pinned provider can disappear (DeepSeek, 2026-11).
+async fn scope_tool_model<F: std::future::Future>(model: String, f: F) -> F::Output {
+    TOOL_MODEL.scope(model, f).await
+}
+
+/// The model of the agent whose tool call is running, if any.
+pub fn current_tool_model() -> Option<String> {
+    TOOL_MODEL
+        .try_with(|m| m.clone())
+        .ok()
+        .filter(|m| !m.is_empty())
+}
+
+/// Build a provider for a model that belongs to a different backend than
+/// the session's — the cross-provider half of a skill's `model:`
+/// recommendation. Returns `None` when the model routes to the same
+/// provider kind (nothing to swap), when the config can't be read, or
+/// when that provider has no usable credential — all cases where the
+/// caller should keep the session's provider and let the model string
+/// stand on its own.
+pub(crate) fn provider_for_model(model: &str) -> Option<Arc<dyn Provider>> {
+    let mut cfg = crate::config::AppConfig::load().ok()?;
+    let current = cfg.detect_provider_kind().ok();
+    cross_provider_kind(current, model)?;
+    cfg.model = model.to_string();
+    crate::repl::build_provider(&cfg).ok()
+}
+
+/// The backend a swapped model belongs to, when it isn't the session's
+/// own. `None` means "same family, or unrecognisable" — either way the
+/// session's provider is the right one to keep.
+fn cross_provider_kind(
+    current: Option<crate::providers::ProviderKind>,
+    model: &str,
+) -> Option<crate::providers::ProviderKind> {
+    let wanted = crate::providers::ProviderKind::detect(model)?;
+    (Some(wanted) != current).then_some(wanted)
+}
+
+/// Prototype: decide what a browser step is worth thinking about.
+///
+/// A browse alternates between two kinds of turn. One is a plan — "find the
+/// cheapest flight, then book it" — and deserves the session's thinking level.
+/// The other is mechanical: the snapshot is in the transcript, the elements
+/// are enumerated with refs, and the only question is which ref comes next.
+/// Decision-model work (Jev, Kev and the rest) earns its speed by answering
+/// the second kind in a single pass, and the same split is available here for
+/// free, because a browser step is already recognisable from the tools the
+/// previous iteration called.
+///
+/// So: an iteration that follows browser-only tool calls runs with thinking
+/// OFF, and the moment the step stops looking mechanical it goes back to the
+/// configured level. Two signals end it, both cheap and both observed rather
+/// than guessed at:
+///
+/// - **A repeat.** The same tool aimed at the same target twice running means
+///   the last action did not do what the model expected. That is the point to
+///   start thinking, not the point to try it a third time.
+/// - **Anything else in the mix.** One non-browser call — a read, a shell
+///   command, a subagent — and the turn is no longer a step.
+///
+/// Off by default. It buys latency with reasoning, and which way that trade
+/// lands is the thing to measure, not to assume.
+#[derive(Debug, Default)]
+struct BrowserStepThinking {
+    /// The previous iteration called browser tools and nothing else.
+    following_browser: bool,
+    /// `name(target)` of the previous iteration's calls, to catch a repeat.
+    last_signature: Option<String>,
+}
+
+impl BrowserStepThinking {
+    /// A browser tool by either of the names it can arrive under: native, or
+    /// namespaced by the MCP server that provides it.
+    fn is_browser_tool(name: &str) -> bool {
+        name.starts_with("browser_") || name.contains("__browser_")
+    }
+
+    /// What identifies a step, for spotting one repeated. The element ref is
+    /// what makes two clicks the same click; without it every click on a page
+    /// would look like a repeat.
+    fn signature(calls: &[(String, serde_json::Value)]) -> String {
+        calls
+            .iter()
+            .map(|(name, input)| {
+                let target = ["ref", "element", "selector", "url"]
+                    .iter()
+                    .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                format!("{name}({target})")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The budget for the iteration about to run.
+    fn budget(&self, configured: Option<u32>) -> Option<u32> {
+        if self.following_browser {
+            Some(0)
+        } else {
+            configured
+        }
+    }
+
+    /// Record what this iteration called, and decide whether the next one is
+    /// still a step.
+    fn observe(&mut self, calls: &[(String, serde_json::Value)]) {
+        if calls.is_empty() || !calls.iter().all(|(n, _)| Self::is_browser_tool(n)) {
+            self.following_browser = false;
+            self.last_signature = None;
+            return;
+        }
+        let signature = Self::signature(calls);
+        let repeated = self.last_signature.as_deref() == Some(signature.as_str());
+        self.last_signature = Some(signature);
+        // A repeat means the page did not answer the way the model expected.
+        // Hand the next iteration its full thinking back.
+        self.following_browser = !repeated;
+    }
 }
 
 impl Agent {
@@ -884,6 +1219,7 @@ impl Agent {
             max_iterations: 200,
             max_retries: 3,
             thinking_budget: None,
+            browser_fast_steps: false,
             permission_mode: PermissionMode::Auto,
             ask_tools: Vec::new(),
             approver: Arc::new(AutoApprover),
@@ -893,8 +1229,19 @@ impl Agent {
             origin: crate::permissions::AgentOrigin::Main,
             model_override: Arc::new(Mutex::new(None)),
             next_turn_chunk_timeout: Arc::new(Mutex::new(None)),
+            turn_notes: Arc::new(Mutex::new(TurnNotes::default())),
             injection_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            turn_usage: Arc::new(Mutex::new(Usage::default())),
         }
+    }
+
+    /// Usage of the current (or last) turn's completed provider calls —
+    /// for a turn that ended without `Done` (error, cancel).
+    pub fn partial_turn_usage(&self) -> Usage {
+        self.turn_usage
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Append a user message to the injection queue. Drained at the
@@ -1007,6 +1354,19 @@ impl Agent {
         self
     }
 
+    /// Reasoning depth for every provider call this agent makes
+    /// (`config.thinking_budget`; see `providers::ThinkingLevel`).
+    pub fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
+        self.thinking_budget = budget;
+        self
+    }
+
+    /// Prototype — see [`BrowserStepThinking`].
+    pub fn with_browser_fast_steps(mut self, on: bool) -> Self {
+        self.browser_fast_steps = on;
+        self
+    }
+
     /// Force the approval gate on for these tool names regardless of the
     /// permission mode (config `askTools`). See the field docs.
     pub fn with_ask_tools(mut self, tools: Vec<String>) -> Self {
@@ -1078,6 +1438,18 @@ impl Agent {
         *h = messages;
     }
 
+    /// Append one message to the agent's history.
+    ///
+    /// Without this a caller adding a single entry has to emulate it as
+    /// `history_snapshot()` → push → `set_history()`, which is a
+    /// read-modify-write over a lock it releases in between: anything a
+    /// running turn appends in that window is silently thrown away. The
+    /// `/publish` result arrives from a spawned task and can land
+    /// mid-turn, which is exactly that race. One lock, one push.
+    pub fn append_message(&self, message: Message) {
+        self.history.lock().expect("history lock").push(message);
+    }
+
     /// Run one user turn. The returned stream drives the full provider↔tools
     /// loop and appends to the agent's internal history.
     pub fn run_turn(
@@ -1100,11 +1472,17 @@ impl Agent {
         &self,
         user_content: Vec<ContentBlock>,
     ) -> impl Stream<Item = Result<AgentEvent>> + Send + 'static {
+        crate::audit::begin_turn(matches!(self.origin, crate::permissions::AgentOrigin::Main));
         let provider = self.provider.clone();
+        // Cache for a cross-provider skill swap, so the provider is built
+        // once per turn rather than per iteration.
+        let swapped_provider: Arc<Mutex<Option<(String, Arc<dyn Provider>)>>> =
+            Arc::new(Mutex::new(None));
         let tools = self.tools.clone();
         let model = self.model.clone();
         let model_override = self.model_override.clone();
         let next_turn_chunk_timeout = self.next_turn_chunk_timeout.clone();
+        let turn_notes = self.turn_notes.clone();
         // Compose the per-turn system prompt: base + dynamic plan-mode
         // reminder + dynamic todos reminder so the model sees fresh
         // state every turn (plan mode active? plan submitted but not
@@ -1126,10 +1504,6 @@ impl Agent {
             let active_plan = crate::tools::plan_state::get();
             let plan_reminder = build_plan_reminder(mode, active_plan.as_ref());
             let todos_reminder = build_todos_reminder();
-            // Deterministic pre-retrieval: pull relevant KMS pages for this
-            // message so the model answers from stored knowledge without
-            // having to decide to call KmsSearch first.
-            let kms_reminder = build_kms_context_reminder(&kms_query);
             // Chain reminders. Plan reminder dominates when active —
             // it has the strongest per-turn discipline and would be
             // redundant with todos guidance. Otherwise surface todos
@@ -1140,25 +1514,43 @@ impl Agent {
                 (None, Some(t)) => Some(t),
                 (None, None) => None,
             };
-            // Retrieved KMS context is independent of plan/todos — always
-            // append it when present.
-            let chained = match (chained, kms_reminder) {
-                (Some(c), Some(k)) => Some(format!("{c}\n\n{k}")),
-                (Some(c), None) => Some(c),
-                (None, Some(k)) => Some(k),
-                (None, None) => None,
-            };
             match chained {
                 Some(r) if !base.is_empty() => format!("{base}\n\n{r}"),
                 Some(r) => r,
                 None => base,
             }
         };
+        // Deterministic pre-retrieval: name the KMS pages that match this
+        // message so the model reads them without having to decide to
+        // search first. It rides on the user message, not in `system` —
+        // it differs every turn, and in `system` it sat ahead of the whole
+        // history, so every turn re-billed the prompt, the tool
+        // definitions and the conversation at full price.
+        let voice = take_voice_turn(&kms_query).map(|gender| {
+            let base = crate::prompts::load("voice_mode", crate::prompts::defaults::VOICE_MODE);
+            format!("{}\n{}", base.trim(), gender.note())
+        });
+        let note = match (build_kms_context_reminder(&kms_query), voice) {
+            (Some(k), Some(v)) => Some(format!("{k}\n\n{v}")),
+            (k, v) => k.or(v),
+        };
+        {
+            let said_before =
+                TurnNotes::said_before(&self.history.lock().expect("history lock"), &kms_query);
+            turn_notes
+                .lock()
+                .expect("turn_notes lock")
+                .remember(&kms_query, note, said_before);
+        }
         let budget_tokens = self.budget_tokens;
         let base_max_tokens = self.max_tokens;
         let max_iterations = self.max_iterations;
         let max_retries = self.max_retries;
         let thinking_budget = self.thinking_budget;
+        // Copied out with the rest: `try_stream!` builds a 'static stream, so
+        // anything it reads from `self` would borrow the agent for as long as
+        // the stream lives.
+        let browser_fast_steps = self.browser_fast_steps;
         // Captured here only as the *fallback* default when no global mode
         // has been set yet. The actual gate at tool-dispatch time reads
         // `permissions::current_mode()` so EnterPlanMode / ExitPlanMode /
@@ -1169,13 +1561,22 @@ impl Agent {
         // `current_mode()` above).
         let ask_tools = self.ask_tools.clone();
         let approver = self.approver.clone();
+        let review_model = self.model.clone();
         let history = self.history.clone();
         let cancel = self.cancel.clone();
         let hooks = self.hooks.clone();
         let origin = self.origin.clone();
         let injection_queue = self.injection_queue.clone();
+        let turn_usage = self.turn_usage.clone();
+        if let Ok(mut g) = turn_usage.lock() {
+            *g = Usage::default();
+        }
 
         try_stream! {
+            // One turn id for every gateway call this turn makes, so a quota
+            // install lets an admitted turn finish (`gateway_turn`). Nested
+            // turns (subagents) reuse the open one.
+            let _turn = crate::gateway_turn::TurnGuard::begin();
             {
                 let mut h = history.lock().expect("history lock");
                 h.push(Message {
@@ -1198,6 +1599,9 @@ impl Agent {
 
             // 0 means unlimited.
             let effective_max = if max_iterations == 0 { usize::MAX } else { max_iterations };
+            // Prototype: thinking is a session-wide setting, but a browse is
+            // not one kind of turn. This carries the per-iteration answer.
+            let mut browser_step = BrowserStepThinking::default();
             for iteration in 0..effective_max {
                 yield AgentEvent::IterationStart { iteration };
 
@@ -1219,9 +1623,11 @@ impl Agent {
                     // the request comfortably inside the window.
                     let system_tokens = crate::tokens::estimate_tokens(&system);
                     let tools_reserve_tokens = 1024;
+                    let notes_tokens = turn_notes.lock().expect("turn_notes lock").tokens();
                     let messages_budget = budget_tokens
                         .saturating_sub(system_tokens)
-                        .saturating_sub(tools_reserve_tokens);
+                        .saturating_sub(tools_reserve_tokens)
+                        .saturating_sub(notes_tokens);
 
                     // M6.35 HOOK4: pre_compact / post_compact fire only
                     // when compaction actually trims (history is over
@@ -1276,6 +1682,10 @@ impl Agent {
                     // this outgoing copy only; stored history is untouched and
                     // gets redacted post-send.
                     fit_outgoing_image_payload(&mut compacted);
+                    turn_notes
+                        .lock()
+                        .expect("turn_notes lock")
+                        .attach(&mut compacted);
                     compacted
                 };
                 let tool_defs = tools.tool_defs();
@@ -1288,6 +1698,39 @@ impl Agent {
                 let active_model = {
                     let g = model_override.lock().expect("model_override lock");
                     g.as_ref().cloned().unwrap_or_else(|| model.clone())
+                };
+                // A skill's `model:` recommendation can name a model from a
+                // DIFFERENT provider than the session's (extract-and-save
+                // asks for `gpt-4.1-nano` while the user sits on DeepSeek).
+                // Swapping only the model string sends OpenAI's model id to
+                // DeepSeek's endpoint — "model not found", with the id
+                // rendered as `deepseek/gpt-4.1-nano`. Build the matching
+                // provider for the swapped model instead, once per turn.
+                let active_provider: Arc<dyn Provider> = if active_model == model {
+                    provider.clone()
+                } else {
+                    match swapped_provider.lock() {
+                        Ok(mut slot) => {
+                            let hit = slot
+                                .as_ref()
+                                .filter(|(m, _)| *m == active_model)
+                                .map(|(_, p)| p.clone());
+                            match hit {
+                                Some(p) => p,
+                                None => match provider_for_model(&active_model) {
+                                    Some(p) => {
+                                        *slot = Some((active_model.clone(), p.clone()));
+                                        p
+                                    }
+                                    // Same provider family (or nothing usable
+                                    // to build) — the model string alone is
+                                    // the right change.
+                                    None => provider.clone(),
+                                },
+                            }
+                        }
+                        Err(_) => provider.clone(),
+                    }
                 };
                 // Long-running-feature override: read fresh every
                 // iteration so a slash dispatch that set it before
@@ -1324,12 +1767,16 @@ impl Agent {
                         .unwrap_or(false)
                 });
                 let mut req = StreamRequest {
-                    model: active_model,
+                    model: active_model.clone(),
                     system: if system.is_empty() { None } else { Some(system.clone()) },
                     messages,
                     tools: tool_defs,
                     max_tokens: request_max_tokens,
-                    thinking_budget,
+                    thinking_budget: if browser_fast_steps {
+                        browser_step.budget(thinking_budget)
+                    } else {
+                        thinking_budget
+                    },
                     stream_chunk_timeout_override: chunk_timeout_override,
                 };
                 if let Some(m) = &masker {
@@ -1351,10 +1798,14 @@ impl Agent {
                     let mut stream_result = None;
                     let mut cancelled_during_retry = false;
                     for attempt in 0..=max_retries {
-                        match provider.stream(req.clone()).await {
+                        match active_provider.stream(req.clone()).await {
                             Ok(s) => { stream_result = Some(s); break; }
                             Err(e) => {
-                                let is_config = matches!(e, Error::Config(_));
+                                // A spent credit quota stays spent; a rate-limit 429 clears.
+                                let is_config = matches!(e, Error::Config(_))
+                                    || crate::providers::is_quota_exceeded(&e.to_string())
+                                    || crate::desktop_update::is_client_update_required(&e.to_string())
+                                    || is_permanent_provider_error(&e.to_string());
                                 if !is_config && attempt < max_retries {
                                     let delay = tokio::time::Duration::from_secs(1 << attempt);
                                     eprintln!(
@@ -1383,7 +1834,34 @@ impl Agent {
                     }
                     match stream_result {
                         Some(s) => s,
-                        None => Err(last_err.unwrap())?,
+                        None => {
+                            // The swapped-in model is a *recommendation* — a
+                            // skill asking for something better suited. If it
+                            // won't answer (retired id, no entitlement,
+                            // history the new backend rejects — DeepSeek
+                            // refuses a thinking model whose prior turn
+                            // carries no `reasoning_content`), the turn is
+                            // still the user's to finish. Drop back to the
+                            // session's own model rather than failing it.
+                            if active_model != model {
+                                let err = last_err
+                                    .as_ref()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_default();
+                                eprintln!(
+                                    "\x1b[33m[skill model {active_model} unavailable — falling back to {model}: {err}]\x1b[0m"
+                                );
+                                if let Ok(mut g) = model_override.lock() {
+                                    *g = None;
+                                }
+                                let _ = crate::skills_state::take_swap_active();
+                                let mut retry_req = req.clone();
+                                retry_req.model = model.clone();
+                                provider.stream(retry_req).await?
+                            } else {
+                                Err(last_err.unwrap())?
+                            }
+                        }
                     }
                 };
                 let mut assembled = Box::pin(assemble(raw));
@@ -1498,6 +1976,9 @@ impl Agent {
                             turn_stop_reason = stop_reason;
                             if let Some(u) = &usage {
                                 cumulative_usage.accumulate(u);
+                                if let Ok(mut g) = turn_usage.lock() {
+                                    *g = cumulative_usage.clone();
+                                }
                             }
                         }
                     }
@@ -1613,6 +2094,21 @@ impl Agent {
                 // these tools (they clear every guard anyway). Any other mix
                 // (mutating tools, approvals, parse errors) leaves the flag
                 // false and falls through to the sequential loop unchanged.
+                // Before dispatch, so the NEXT iteration knows whether this
+                // one was a browser step. Reading it after would mean reading
+                // it once per dispatch path.
+                if browser_fast_steps {
+                    let calls: Vec<(String, Value)> = turn_tool_uses
+                        .iter()
+                        .filter_map(|tu| match tu {
+                            ContentBlock::ToolUse { name, input, .. } => {
+                                Some((name.clone(), input.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    browser_step.observe(&calls);
+                }
                 let mut handled_concurrently = false;
                 {
                     let exec: Vec<(String, String, Value)> = turn_tool_uses
@@ -1628,11 +2124,13 @@ impl Agent {
                     let all_parallelizable = exec.len() >= 2
                         && exec.iter().all(|(_, name, _)| {
                             tools.get(name).map(|t| t.parallelizable()).unwrap_or(false)
+                                && !crate::payments::is_payment_tool(name)
                         });
                     if all_parallelizable {
                         let futs = exec.into_iter().map(|(id, name, input)| {
                             let tool = tools.get(&name).expect("parallelizable ⇒ tool exists");
                             let hooks = hooks.clone();
+                            let model = model.clone();
                             async move {
                                 let hook_denied: Option<String> = if let Some(h) = &hooks {
                                     let input_str = serde_json::to_string(&input)
@@ -1646,24 +2144,29 @@ impl Agent {
                                 } else {
                                     None
                                 };
-                                let tool_result = match hook_denied {
+                                let started = std::time::Instant::now();
+                                let tool_result = match &hook_denied {
                                     Some(reason) => Err(crate::error::Error::Tool(format!(
                                         "blocked by policy: {reason}"
                                     ))),
-                                    None => tool.call_multimodal(input).await,
+                                    None => {
+                                        scope_tool_model(model.clone(), tool.call_multimodal(input.clone()))
+                                            .await
+                                    }
                                 };
+                                let duration_ms = started.elapsed().as_millis() as u64;
                                 let ui_resource = if tool_result.is_ok() {
                                     tool.fetch_ui_resource().await
                                 } else {
                                     None
                                 };
-                                (id, name, tool_result, ui_resource)
+                                (id, name, tool_result, ui_resource, (tool, input, duration_ms, hook_denied))
                             }
                         });
                         // join_all preserves input order → result_blocks +
                         // events stay in the model's tool_use order.
                         let results = futures::future::join_all(futs).await;
-                        for (id, name, tool_result, ui_resource) in results {
+                        for (id, name, tool_result, ui_resource, (audit_tool, audit_input, duration_ms, hook_denied)) in results {
                             let (content, is_error) = match &tool_result {
                                 Ok(c) => {
                                     let truncated = match c {
@@ -1686,6 +2189,21 @@ impl Agent {
                             } else {
                                 content
                             };
+                            match &hook_denied {
+                                Some(reason) => crate::audit::record_denied(
+                                    &id, audit_tool.as_ref(), &audit_input, "hook", reason,
+                                ),
+                                None => crate::audit::record_tool_call(crate::audit::ToolCall {
+                                    tool_use_id: &id,
+                                    tool: audit_tool.as_ref(),
+                                    input: &audit_input,
+                                    decision: crate::audit::record::Decision::Allow,
+                                    decided_by: "auto",
+                                    output: &content.to_text(),
+                                    is_error,
+                                    duration_ms,
+                                }),
+                            }
                             if let Some(h) = &hooks {
                                 let preview = match &content {
                                     crate::types::ToolResultContent::Text(s) => s.clone(),
@@ -1767,7 +2285,7 @@ impl Agent {
                     // mid-turn, and we want that to take effect on the
                     // very next dispatch. `permission_mode_default` only
                     // matters when nothing has set the global yet.
-                    let permission_mode = {
+                    let permission_mode = crate::policy::clamp_permission_mode({
                         let m = crate::permissions::current_mode();
                         if matches!(m, PermissionMode::Ask) && permission_mode_default == PermissionMode::Auto {
                             // Worker startup before init — fall back to
@@ -1778,7 +2296,7 @@ impl Agent {
                         } else {
                             m
                         }
-                    };
+                    });
 
                     // M6.20 BUG M1: TodoWrite block fires BEFORE the
                     // generic mutating-tool block below. Pre-fix the
@@ -1820,6 +2338,38 @@ impl Agent {
                     // (SubmitPlan, UpdatePlanStep, EnterPlanMode,
                     // ExitPlanMode) have requires_approval=false and so
                     // sail through.
+                    // Phase 8: a denied tool is removed from every
+                    // registry, so the model normally never sees it.
+                    // Refuse again here for the registries this did not
+                    // reach — a subagent built elsewhere, a tool added
+                    // at runtime — because "the model could not call it"
+                    // is a weaker claim than "the call does not run".
+                    if !crate::policy::tool_allowed(name) {
+                        crate::audit::record_denied(
+                            &id,
+                            tool.as_ref(),
+                            input,
+                            "policy",
+                            "denied by policies.runtime.deny_tools",
+                        );
+                        let blocked = format!(
+                            "Blocked: {name} is disabled by org policy and will not run. \
+                             Do not try again; solve the task without it or tell the user."
+                        );
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: blocked.clone().into(),
+                            is_error: true,
+                        });
+                        yield AgentEvent::ToolCallResult {
+                            id: id.clone(),
+                            name: name.clone(),
+                            output: Err(blocked),
+                            ui_resource: None,
+                        };
+                        continue;
+                    }
+
                     if matches!(permission_mode, PermissionMode::Plan)
                         && tool.requires_approval(input)
                     {
@@ -1895,14 +2445,31 @@ impl Agent {
                     // under `Auto`, bypassing both the mode check and the
                     // tool's own `requires_approval` — an interactive-only
                     // escape hatch (an AutoApprover sink still auto-yeses).
-                    let force_ask = ask_tools.iter().any(|t| t.as_str() == name);
+                    let force_ask = ask_tools.iter().any(|t| t.as_str() == name)
+                        || tool.forces_approval(input);
                     let needs_approval = force_ask
                         || (permission_mode.asks_for_approval() && tool.requires_approval(input));
+                    let mut audit_decision = (crate::audit::record::Decision::Allow, "auto");
+                    let review_shadow = name == "Bash" && crate::bash_review::shadow_enabled();
+                    if review_shadow {
+                        if let Some(cmd) = input.get("command").and_then(|c| c.as_str()) {
+                            let user = history
+                                .lock()
+                                .map(|h| crate::bash_review::recent_user_text(&h))
+                                .unwrap_or_default();
+                            crate::bash_review::spawn_shadow(
+                                id.clone(),
+                                cmd.to_string(),
+                                user,
+                                review_model.clone(),
+                            );
+                        }
+                    }
                     if needs_approval {
                         let req = ApprovalRequest {
                             tool_name: name.clone(),
                             input: input.clone(),
-                            summary: None,
+                            summary: tool.approval_summary(input),
                             // The agent's origin (Main / SideChannel /
                             // Subagent) flows through every approval
                             // request so the GUI modal can attribute
@@ -1913,6 +2480,7 @@ impl Agent {
                             originator: origin.clone(),
                         };
                         let decision = approver.approve(&req).await;
+                        audit_decision = (crate::audit::decision_of(&decision), approver.audit_kind());
                         if matches!(decision, ApprovalDecision::Deny) {
                             // M6.35 HOOK3: surface explicit user denial
                             // to the configured permission_denied hook.
@@ -1923,7 +2491,15 @@ impl Agent {
                             if let Some(h) = &hooks {
                                 crate::hooks::fire_permission_denied(h, &name);
                             }
+                            if review_shadow {
+                                crate::bash_review::record_outcome(
+                                    &id, &format!("{permission_mode:?}"), true, "deny", None,
+                                );
+                            }
                             let denied = format!("denied by user: {name}");
+                            crate::audit::record_denied(
+                                &id, tool.as_ref(), input, approver.audit_kind(), &denied,
+                            );
                             result_blocks.push(ContentBlock::ToolResult {
                                 tool_use_id: id.clone(),
                                 content: denied.clone().into(),
@@ -1959,12 +2535,50 @@ impl Agent {
                     // tool queued before the approval modal pops. The
                     // dispatch site here just runs the call (unless the
                     // pre_tool_use gate denied it).
-                    let tool_result = match hook_denied {
-                        Some(reason) => {
+                    let started = std::time::Instant::now();
+                    // Payments (dev-plan/74) are authorised inside the call:
+                    // `PaidFetch` learns the price only from the 402, and a
+                    // settings-tagged tool that pays by itself is gated here.
+                    let pay_ctx = crate::payments::PaymentContext {
+                        approver: approver.clone(),
+                        originator: origin.clone(),
+                        tool_name: name.clone(),
+                        ledger_path: crate::payments::default_ledger_path(),
+                        mandates: None,
+                        governance: None,
+                    };
+                    let external_pay = if hook_denied.is_none()
+                        && crate::payments::is_payment_tool(&name)
+                    {
+                        let q = crate::payments::external_quote(&name, input);
+                        Some((crate::payments::authorize_external(&pay_ctx, &q).await, q))
+                    } else {
+                        None
+                    };
+                    let tool_result = match (&hook_denied, &external_pay) {
+                        (Some(reason), _) => {
                             Err(crate::error::Error::Tool(format!("blocked by policy: {reason}")))
                         }
-                        None => tool.call_multimodal(input.clone()).await,
+                        (None, Some((Err(denied), _))) => {
+                            Err(crate::error::Error::Tool(denied.clone()))
+                        }
+                        (None, _) => {
+                            crate::payments::scope(
+                                pay_ctx.clone(),
+                                scope_tool_model(model.clone(), tool.call_multimodal(input.clone())),
+                            )
+                            .await
+                        }
                     };
+                    if let Some((Ok(auth), q)) = &external_pay {
+                        crate::payments::settle_external(
+                            &pay_ctx,
+                            q,
+                            auth,
+                            tool_result.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+                        );
+                    }
+                    let duration_ms = started.elapsed().as_millis() as u64;
 
                     let (content, is_error) = match &tool_result {
                         Ok(c) => {
@@ -1984,6 +2598,17 @@ impl Agent {
                             true,
                         ),
                     };
+                    if review_shadow {
+                        let outcome = match (&hook_denied, needs_approval) {
+                            (Some(_), _) => "hook_denied",
+                            (None, true) => "approved",
+                            (None, false) => "auto",
+                        };
+                        crate::bash_review::record_outcome(
+                            &id, &format!("{permission_mode:?}"), needs_approval, outcome,
+                            Some(is_error),
+                        );
+                    }
                     // Anthropic (and some other providers) reject
                     //   user messages must have non-empty content
                     // when a tool result is empty (e.g. a successful
@@ -1995,6 +2620,21 @@ impl Agent {
                     } else {
                         content
                     };
+                    match &hook_denied {
+                        Some(reason) => {
+                            crate::audit::record_denied(&id, tool.as_ref(), input, "hook", reason)
+                        }
+                        None => crate::audit::record_tool_call(crate::audit::ToolCall {
+                            tool_use_id: &id,
+                            tool: tool.as_ref(),
+                            input,
+                            decision: audit_decision.0,
+                            decided_by: audit_decision.1,
+                            output: &content.to_text(),
+                            is_error,
+                            duration_ms,
+                        }),
+                    }
 
                     // M6.35 HOOK1: post_tool_use (or _failure) fires
                     // after we've materialized the result content but
@@ -2378,6 +3018,48 @@ fn redact_consumed_images_from_history(history: &mut Vec<Message>) {
     }
 }
 
+/// How many spill files to keep when a session opens.
+///
+/// These used to live in the system temp dir, where the OS eventually swept
+/// them; moving them inside the workspace so the model can actually READ them
+/// made their lifetime our problem. Three browse sessions left 9 files and
+/// 779 KB behind, on a cloud runner's PVC.
+///
+/// The count is not about disk — at ~87 KB a file, 20 is 1.7 MB and a PVC
+/// will not notice. It is about RESUME: `session.rs` replays stored
+/// `ToolResult` blocks into context, so a resumed session hands the model
+/// truncation footers naming paths from its earlier life. Prune too eagerly
+/// and those paths are dead. One real session produced SEVEN spills, so a
+/// keep-5 rule would have broken it on the first resume.
+const TOOL_OUTPUT_KEEP: usize = 20;
+
+/// Delete all but the newest [`TOOL_OUTPUT_KEEP`] spill files. Called once at
+/// project-open, never mid-session: the current session's own footers must
+/// keep pointing at files that exist.
+pub fn prune_tool_output_dir(thclaws_dir: &std::path::Path) {
+    let dir = thclaws_dir.join("state/tool-output");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return; // never spilled here — nothing to do
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.modified().ok()?, e.path()))
+        })
+        .collect();
+    if files.len() <= TOOL_OUTPUT_KEEP {
+        return;
+    }
+    files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    for (_, path) in files.into_iter().skip(TOOL_OUTPUT_KEEP) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// If `content` exceeds `TOOL_RESULT_CONTEXT_LIMIT`, save the full content
 /// to a temp file and return a preview + file path. The model sees the preview
 /// and can reference the full file if needed.
@@ -2385,14 +3067,30 @@ fn maybe_truncate_to_disk(content: &str) -> String {
     if content.len() <= TOOL_RESULT_CONTEXT_LIMIT {
         return content.to_string();
     }
-    // Save full content to a temp file.
+    // Save full content where the model can actually READ it back.
+    //
     // M2 (M6.17): include a UUID per truncation. Pre-fix the filename
     // was just `tool-<pid>.txt` — every truncation in the same process
     // overwrote the previous one, so the model's "reference the full
     // file" affordance was a lie after the second truncation. Surface
     // any write failure in the truncation message instead of silently
     // promising a file that doesn't exist.
-    let tmp_dir = std::env::temp_dir().join("thclaws-tool-output");
+    //
+    // The second way that affordance was a lie: the spill lived in the
+    // SYSTEM temp dir, which is outside the sandbox root, so `Read` on
+    // the advertised path answered "access denied: … is outside the
+    // workspace root". Observed live — a 108 KB Lazada snapshot spilled,
+    // the model saw 2 KB of it, asked for the rest once, was refused, and
+    // then concluded from 2% of a page that the product it was sent to
+    // find did not exist. Keep the spill INSIDE the workspace:
+    // `.thclaws/` is denied to the write tools but readable, and engine
+    // code writes it directly, so the path we advertise is one the model
+    // can open. Fall back to the temp dir only when there is no sandbox
+    // root (tests, some headless paths) — the old behaviour, unchanged.
+    let tmp_dir = match crate::sandbox::Sandbox::root() {
+        Some(root) => root.join(".thclaws/state/tool-output"),
+        None => std::env::temp_dir().join("thclaws-tool-output"),
+    };
     let mkdir_err = std::fs::create_dir_all(&tmp_dir).err();
     let filename = format!(
         "tool-{}-{}.txt",
@@ -2402,15 +3100,29 @@ fn maybe_truncate_to_disk(content: &str) -> String {
     let path = tmp_dir.join(&filename);
     let write_err = std::fs::write(&path, content).err();
 
-    let preview_end = content
-        .char_indices()
-        .nth(2000)
-        .map(|(i, _)| i)
-        .unwrap_or(content.len().min(2000));
+    // Preview as much as an UNtruncated result would have been allowed to
+    // carry. A flat 2,000 characters put a 25x cliff at the threshold: a
+    // 49,999-byte result arrived whole, a 50,001-byte one collapsed to 2 KB.
+    // That cliff is what made the Lazada snapshot useless — 108 KB of page
+    // reduced to 2 KB of header chrome, from which the model concluded the
+    // product was not there. Same ceiling on both sides of the threshold now,
+    // and the file still holds 100% for when the excerpt is not enough.
+    let preview_end = {
+        let mut end = content.len().min(TOOL_RESULT_CONTEXT_LIMIT);
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
     let footer = match (mkdir_err, write_err) {
         (None, None) => format!(
-            "... [truncated: {} total bytes — full output saved to {}]",
+            "... [truncated: you are seeing {} of {} bytes — {:.0}% of this result. \
+             Do NOT conclude something is absent because it is not in this excerpt; \
+             the rest may contain it. Read the full output at {}, or re-run the tool \
+             with a narrower query.]",
+            preview_end,
             content.len(),
+            (preview_end as f64 / content.len() as f64) * 100.0,
             path.display()
         ),
         (Some(e), _) | (_, Some(e)) => format!(
@@ -2491,7 +3203,239 @@ pub struct AgentTurnOutcome {
 }
 
 #[cfg(test)]
+mod browser_step_thinking_tests {
+    use super::BrowserStepThinking as B;
+    use serde_json::json;
+
+    fn call(name: &str, target: &str) -> (String, serde_json::Value) {
+        (name.to_string(), json!({ "ref": target }))
+    }
+
+    #[test]
+    fn a_browser_tool_is_recognised_under_either_name() {
+        assert!(B::is_browser_tool("browser_click"));
+        assert!(B::is_browser_tool("playwright__browser_click"));
+        assert!(!B::is_browser_tool("Read"));
+        assert!(!B::is_browser_tool("browserify"));
+    }
+
+    #[test]
+    fn a_step_after_browser_calls_costs_no_thinking() {
+        let mut b = B::default();
+        assert_eq!(
+            b.budget(Some(32_000)),
+            Some(32_000),
+            "the first turn is a plan"
+        );
+        b.observe(&[call("browser_click", "@21")]);
+        assert_eq!(b.budget(Some(32_000)), Some(0), "the next one is a step");
+    }
+
+    #[test]
+    fn one_non_browser_call_ends_the_step() {
+        let mut b = B::default();
+        b.observe(&[call("browser_click", "@21")]);
+        b.observe(&[call("browser_click", "@22"), ("Read".into(), json!({}))]);
+        assert_eq!(b.budget(Some(32_000)), Some(32_000));
+    }
+
+    /// The signal that the page did not answer as expected. Thinking comes
+    /// back rather than the same click being tried a third time.
+    #[test]
+    fn the_same_click_twice_hands_thinking_back() {
+        let mut b = B::default();
+        b.observe(&[call("browser_click", "@21")]);
+        assert_eq!(b.budget(Some(32_000)), Some(0));
+        b.observe(&[call("browser_click", "@21")]);
+        assert_eq!(b.budget(Some(32_000)), Some(32_000), "a repeat is a stall");
+    }
+
+    #[test]
+    fn a_different_target_is_progress_not_a_repeat() {
+        let mut b = B::default();
+        b.observe(&[call("browser_click", "@21")]);
+        b.observe(&[call("browser_click", "@22")]);
+        assert_eq!(b.budget(Some(32_000)), Some(0));
+    }
+
+    #[test]
+    fn a_turn_with_no_tools_is_not_a_step() {
+        let mut b = B::default();
+        b.observe(&[call("browser_click", "@21")]);
+        b.observe(&[]);
+        assert_eq!(b.budget(Some(32_000)), Some(32_000));
+    }
+
+    /// Off a browse the policy must be invisible: whatever was configured is
+    /// what goes out, including `auto`.
+    #[test]
+    fn auto_survives_when_nothing_browsed() {
+        let b = B::default();
+        assert_eq!(b.budget(None), None);
+    }
+}
+
+/// HTTP status a provider error carries as `http <code> <reason>: …`.
+fn provider_http_status(msg: &str) -> Option<u16> {
+    msg.match_indices("http ").find_map(|(i, _)| {
+        let rest = &msg[i + 5..];
+        let code = rest.get(..3)?;
+        let after_ok = rest[3..].chars().next().is_none_or(|c| !c.is_ascii_digit());
+        if code.bytes().all(|b| b.is_ascii_digit()) && after_ok {
+            code.parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// A 4xx (bad model id, model not activated, auth) answers the same on every
+/// attempt; only 408 and 429 clear by waiting.
+fn is_permanent_provider_error(msg: &str) -> bool {
+    matches!(provider_http_status(msg), Some(s) if (400..500).contains(&s) && s != 408 && s != 429)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{is_permanent_provider_error, provider_http_status};
+
+    #[test]
+    fn reads_the_status_out_of_provider_errors() {
+        assert_eq!(
+            provider_http_status(
+                "provider error: http 404 Not Found: {\"error\":\"Model not exist\"}"
+            ),
+            Some(404)
+        );
+        assert_eq!(
+            provider_http_status("provider error: http 429 Too Many Requests: slow down"),
+            Some(429)
+        );
+        assert_eq!(
+            provider_http_status("provider error: http: connection refused"),
+            None
+        );
+        assert_eq!(provider_http_status("provider error: http 4040"), None);
+        assert_eq!(provider_http_status("see https://x/http 12"), None);
+    }
+
+    #[test]
+    fn only_lasting_client_errors_skip_the_retry() {
+        for permanent in [
+            "provider error: http 400 Bad Request: model not activated",
+            "provider error: http 401 Unauthorized: bad key",
+            "provider error: http 404 Not Found: Model not exist",
+            "provider error: http 422 Unprocessable Entity: nope",
+        ] {
+            assert!(is_permanent_provider_error(permanent), "{permanent}");
+        }
+        for transient in [
+            "provider error: http 408 Request Timeout: slow",
+            "provider error: http 429 Too Many Requests: slow down",
+            "provider error: http 500 Internal Server Error: oops",
+            "provider error: http 503 Service Unavailable: later",
+            "provider error: http: error sending request",
+            "provider error: stream ended early",
+        ] {
+            assert!(!is_permanent_provider_error(transient), "{transient}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    /// dev-plan/64 P2.1. A provider's prompt cache is a prefix cache, so
+    /// what one request said about a message, every later request must
+    /// say again, byte for byte — and history itself must never carry it.
+    #[test]
+    fn a_kms_note_stays_with_its_message_and_out_of_history() {
+        let mut notes = TurnNotes::default();
+        notes.remember("ยุคที่ความฉลาดล้นเหลือคืออะไร", Some("pages: a".into()), 0);
+
+        let history = vec![
+            Message::user("ยุคที่ความฉลาดล้นเหลือคืออะไร"),
+            Message::assistant("คำตอบ"),
+            Message::user("ขอบคุณ"),
+        ];
+        let mut first = history.clone();
+        notes.attach(&mut first);
+        notes.remember("ขอบคุณ", Some("pages: b".into()), 0);
+        let mut second = history.clone();
+        notes.attach(&mut second);
+
+        assert_eq!(first[0], second[0], "an earlier turn must not change");
+        assert_eq!(first[0].content.len(), 2);
+        let ContentBlock::Text { text } = &first[0].content[1] else {
+            panic!("note is a text block");
+        };
+        assert_eq!(text, "<system-reminder>\npages: a\n</system-reminder>");
+        assert_eq!(second[2].content.len(), 2);
+        assert_eq!(
+            history[0].content.len(),
+            1,
+            "history is what the user typed"
+        );
+        assert_eq!(first[1], history[1], "only user messages carry notes");
+    }
+
+    /// The same words said again get their own note; the earlier message
+    /// keeps what it was sent. A voice turn that repeated a greeting under
+    /// another voice used to get the first voice's note (ค่ะ for a man).
+    #[test]
+    fn the_same_words_said_again_get_their_own_note() {
+        let note_of = |m: &Message| match m.content.get(1) {
+            Some(ContentBlock::Text { text }) => text.clone(),
+            _ => String::new(),
+        };
+        let mut notes = TurnNotes::default();
+        let mut h = vec![Message::user("สวัสดีครับ")];
+        notes.remember("สวัสดีครับ", Some("female".into()), 0);
+        h.push(Message::assistant("ค่ะ"));
+        notes.remember(
+            "สวัสดีครับ",
+            Some("male".into()),
+            TurnNotes::said_before(&h, "สวัสดีครับ"),
+        );
+        h.push(Message::user("สวัสดีครับ"));
+        h.push(Message::assistant("ครับ"));
+        // Typed, with the speaker off: no note, and it must not borrow one.
+        notes.remember("สวัสดีครับ", None, TurnNotes::said_before(&h, "สวัสดีครับ"));
+        h.push(Message::user("สวัสดีครับ"));
+        let mut out = h.clone();
+        notes.attach(&mut out);
+        assert!(note_of(&out[0]).contains("female"));
+        assert!(note_of(&out[2]).contains("male") && !note_of(&out[2]).contains("female"));
+        assert_eq!(out[4].content.len(), 1);
+
+        // A new session: the old session's notes do not follow.
+        let fresh = vec![Message::user("สวัสดีครับ")];
+        notes.remember("สวัสดีครับ", Some("male".into()), 0);
+        let mut out = fresh.clone();
+        notes.attach(&mut out);
+        assert!(note_of(&out[0]).contains("<system-reminder>\nmale"));
+
+        // Compaction dropped the oldest message: the rest keep theirs.
+        let mut notes = TurnNotes::default();
+        notes.remember("a", Some("one".into()), 0);
+        notes.remember("a", Some("two".into()), 1);
+        let mut out = vec![Message::user("a")];
+        notes.attach(&mut out);
+        assert!(note_of(&out[0]).contains("two"));
+    }
+
+    #[test]
+    fn turn_notes_are_bounded() {
+        let mut notes = TurnNotes::default();
+        for i in 0..(TurnNotes::MAX + 5) {
+            notes.remember(&format!("q{i}"), Some("n".into()), 0);
+        }
+        assert_eq!(notes.notes.len(), TurnNotes::MAX);
+        let mut m = vec![Message::user("q0"), Message::user("q68")];
+        notes.attach(&mut m);
+        assert_eq!(m[0].content.len(), 1, "the oldest went");
+        assert_eq!(m[1].content.len(), 2);
+    }
+
     use super::*;
     use crate::error::Error;
     use crate::providers::{EventStream, ProviderEvent};
@@ -2714,6 +3658,111 @@ mod tests {
             matches!(bs[0], ToolResultBlock::Image { .. }),
             "image kept (not evicted)"
         );
+    }
+
+    /// Regression for the Lazada false negative: a 108 KB browser snapshot
+    /// spilled, the model was shown 2 KB of page chrome, and it reported that
+    /// the product the user could see on screen did not exist. Three things
+    /// have to hold for that not to repeat — the excerpt is no longer a cliff,
+    /// the text says what fraction it is, and the path it names is one the
+    /// sandbox will actually open.
+    #[test]
+    fn truncated_tool_output_is_readable_and_declares_what_it_hid() {
+        let _g = crate::kms::test_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var("THCLAWS_PROJECT_ROOT").ok();
+        std::env::set_var("THCLAWS_PROJECT_ROOT", dir.path());
+        crate::sandbox::Sandbox::init().unwrap();
+
+        let big = "x".repeat(TOOL_RESULT_CONTEXT_LIMIT * 2);
+        let out = maybe_truncate_to_disk(&big);
+
+        crate::sandbox::Sandbox::reset();
+        match prev {
+            Some(v) => std::env::set_var("THCLAWS_PROJECT_ROOT", v),
+            None => std::env::remove_var("THCLAWS_PROJECT_ROOT"),
+        }
+
+        // The excerpt is the same ceiling an untruncated result gets, not 2 KB.
+        assert!(
+            out.len() > TOOL_RESULT_CONTEXT_LIMIT,
+            "excerpt collapsed to {} bytes — the 2 KB cliff is back",
+            out.len()
+        );
+        // It states the fraction rather than only the total.
+        assert!(
+            out.contains("you are seeing"),
+            "got: {}",
+            &out[out.len() - 400..]
+        );
+        assert!(
+            out.contains("Do NOT conclude something is absent"),
+            "must warn against reading absence into an excerpt"
+        );
+        // And the spill lands inside the workspace, where Read is allowed.
+        assert!(
+            out.contains(".thclaws/state/tool-output"),
+            "spill must sit inside the sandbox root, not the system temp dir"
+        );
+    }
+
+    /// Keeps the newest N and drops the rest. The count matters because a
+    /// resumed session replays old truncation footers into context, so a
+    /// pruned-away path becomes a dead reference the model may try to Read.
+    #[test]
+    fn tool_output_prune_keeps_the_newest_and_drops_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("state/tool-output");
+        std::fs::create_dir_all(&out).unwrap();
+
+        // Written oldest-first, with mtimes spread so the ordering is real
+        // rather than whatever the filesystem happens to return.
+        let n = TOOL_OUTPUT_KEEP + 5;
+        let mut paths = Vec::new();
+        for i in 0..n {
+            let p = out.join(format!("tool-{i}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            let t = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + i as u64 * 60);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            paths.push(p);
+        }
+
+        prune_tool_output_dir(dir.path());
+
+        let left = std::fs::read_dir(&out).unwrap().count();
+        assert_eq!(left, TOOL_OUTPUT_KEEP, "should keep exactly the cap");
+        // The newest survive, the oldest are gone.
+        assert!(paths[n - 1].exists(), "newest file must survive");
+        assert!(!paths[0].exists(), "oldest file must be pruned");
+    }
+
+    /// Under the cap, nothing is touched — and a workspace that never
+    /// spilled has no such directory at all, which must not panic.
+    #[test]
+    fn tool_output_prune_is_a_noop_below_the_cap_and_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        prune_tool_output_dir(dir.path()); // no directory — must not panic
+
+        let out = dir.path().join("state/tool-output");
+        std::fs::create_dir_all(&out).unwrap();
+        for i in 0..3 {
+            std::fs::write(out.join(format!("tool-{i}.txt")), "x").unwrap();
+        }
+        prune_tool_output_dir(dir.path());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 3);
+    }
+
+    /// A result under the limit must still pass through completely untouched.
+    #[test]
+    fn small_tool_output_is_not_truncated() {
+        let small = "just a short result".to_string();
+        assert_eq!(maybe_truncate_to_disk(&small), small);
     }
 
     #[test]
@@ -3543,10 +4592,21 @@ mod tests {
     #[tokio::test]
     async fn parallelizable_tools_run_concurrently() {
         use crate::tools::Tool;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
-        struct SleepyTool;
+        /// Records the high-water mark of concurrent `call()` bodies.
+        ///
+        /// The earlier version of this test timed the turn and asserted it
+        /// finished under 330 ms — a wall-clock bound on a loaded CI runner,
+        /// which is a flake waiting to happen. Counting overlap answers the
+        /// same question ("did these two actually run at the same time?")
+        /// without depending on how fast the machine is.
+        struct SleepyTool {
+            live: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
         #[async_trait::async_trait]
         impl Tool for SleepyTool {
             fn name(&self) -> &'static str {
@@ -3562,35 +4622,50 @@ mod tests {
                 true
             }
             async fn call(&self, _input: Value) -> Result<String> {
+                let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                // Long enough that a sequential runner could not have both
+                // bodies in flight at once, short enough not to slow the suite.
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                self.live.fetch_sub(1, Ordering::SeqCst);
                 Ok("slept".into())
             }
         }
 
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
         let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(SleepyTool));
+        reg.register(Arc::new(SleepyTool {
+            live: live.clone(),
+            peak: peak.clone(),
+        }));
         let provider = ScriptedProvider::new(vec![
             two_tool_script("Sleep", "t1", "Sleep", "t2"),
             text_script(&["done"]),
         ]);
         let agent = Agent::new(provider, reg, "test", "");
 
-        let start = Instant::now();
         let outcome = collect_agent_turn(agent.run_turn("go".into()))
             .await
             .unwrap();
-        let elapsed = start.elapsed();
 
         assert_eq!(outcome.text, "done");
         assert_eq!(
             outcome.tool_calls,
             vec!["Sleep".to_string(), "Sleep".to_string()]
         );
-        // Two 200ms sleeps: concurrent ≈200ms, sequential ≈400ms. The bound
-        // sits well below the sequential floor and above concurrent+overhead.
-        assert!(
-            elapsed < Duration::from_millis(330),
-            "took {elapsed:?} — looks sequential, not concurrent"
+        // Both bodies in flight at once is the whole claim. A sequential
+        // runner never gets the counter above 1, however slow the machine is.
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "peak concurrency was {} — the two Sleep calls did not overlap",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "a Sleep call never finished"
         );
 
         // Results land in tool_use order regardless of completion order.
@@ -3668,6 +4743,36 @@ mod tests {
             }
         ));
         assert_eq!(history[3].role, Role::Assistant);
+    }
+
+    /// A skill's `model:` recommendation routinely names another
+    /// backend's model — `extract-and-save` asks for `gpt-4.1-nano`
+    /// while the user sits on DeepSeek. Swapping only the model string
+    /// posted OpenAI's id to DeepSeek's endpoint, which answered "model
+    /// not found" for `deepseek/gpt-4.1-nano`.
+    #[test]
+    fn a_swapped_model_from_another_backend_needs_its_own_provider() {
+        use crate::providers::ProviderKind;
+        assert_eq!(
+            cross_provider_kind(Some(ProviderKind::DeepSeek), "gpt-4.1-nano"),
+            Some(ProviderKind::OpenAI),
+            "the reported bug: DeepSeek session, OpenAI recommendation"
+        );
+        // Same backend → nothing to build; the model string alone is right.
+        assert_eq!(
+            cross_provider_kind(Some(ProviderKind::OpenAI), "gpt-4.1-nano"),
+            None
+        );
+        assert_eq!(
+            cross_provider_kind(Some(ProviderKind::DeepSeek), "deepseek-chat"),
+            None
+        );
+        // Unrecognisable model → keep the session provider rather than
+        // guessing a backend for it.
+        assert_eq!(
+            cross_provider_kind(Some(ProviderKind::DeepSeek), "some-local-thing"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4036,6 +5141,48 @@ mod tests {
         );
     }
 
+    /// A 404 "Model not exist" is answered once, not after 1+2+4 s of
+    /// identical retries. (No 5xx case here: its backoff would hold the
+    /// process-wide gateway turn open for seconds and race
+    /// `gateway_turn::tests`; `only_lasting_client_errors_skip_the_retry`
+    /// covers the classification.)
+    #[tokio::test]
+    async fn permanent_4xx_is_not_retried() {
+        struct StatusErrProvider {
+            msg: &'static str,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl Provider for StatusErrProvider {
+            async fn stream(&self, _req: crate::providers::StreamRequest) -> Result<EventStream> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(Error::Provider(self.msg.into()))
+            }
+        }
+        for (msg, want_calls) in [
+            ("http 404 Not Found: {\"error\":\"Model not exist\"}", 1),
+            ("http 400 Bad Request: model not activated", 1),
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let agent = Agent::new(
+                Arc::new(StatusErrProvider {
+                    msg,
+                    calls: calls.clone(),
+                }),
+                ToolRegistry::default(),
+                "test-model",
+                "",
+            );
+            let result = collect_agent_turn(agent.run_turn("hi".into())).await;
+            assert!(result.is_err(), "{msg}");
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                want_calls,
+                "{msg}"
+            );
+        }
+    }
+
     /// Setting `next_turn_chunk_timeout` before `run_turn` causes the
     /// resulting `StreamRequest` to carry that override, and the slot
     /// is cleared once the turn ends so the next turn starts at the
@@ -4100,7 +5247,7 @@ mod tests {
     #[tokio::test]
     async fn masking_hides_pii_from_the_provider_and_restores_it_locally() {
         use std::sync::Mutex;
-        let _guard = crate::kms::test_env_lock();
+        let _pin = crate::sensitive::pin_for_test();
 
         struct CapturingProvider {
             seen: Arc<Mutex<Vec<String>>>,
@@ -4198,7 +5345,7 @@ mod tests {
     /// than not shipping it.
     #[tokio::test]
     async fn masking_is_off_unless_configured() {
-        let _guard = crate::kms::test_env_lock();
+        let _pin = crate::sensitive::pin_for_test();
         crate::sensitive::configure(false, Vec::new());
         assert!(crate::sensitive::active().is_none());
         // Multiuser refuses to arm even when the setting says yes: one

@@ -173,7 +173,12 @@ impl AgentDefsConfig {
 
     fn default_json_path() -> PathBuf {
         crate::util::home_dir()
-            .map(|h| h.join(".config/thclaws/agents.json"))
+            .map(|h| {
+                h.join(format!(
+                    ".config/{}/agents.json",
+                    crate::profile::app_dir_name()
+                ))
+            })
             .unwrap_or_else(|| PathBuf::from("agents.json"))
     }
 
@@ -182,8 +187,11 @@ impl AgentDefsConfig {
     fn agent_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         if let Some(home) = crate::util::home_dir() {
-            dirs.push(home.join(".claude/agents")); // user Claude Code
-            dirs.push(home.join(".config/thclaws/agents")); // user thClaws
+            if crate::profile::reads_claude_home() {
+                dirs.push(home.join(".claude/agents")); // user Claude Code
+            }
+            dirs.push(home.join(format!(".config/{}/agents", crate::profile::app_dir_name())));
+            // user thClaws
         }
         dirs.push(PathBuf::from(".claude/agents")); // project Claude Code
         dirs.push(PathBuf::from(".thclaws/agents")); // project thClaws (highest priority)
@@ -265,6 +273,10 @@ impl AgentDefsConfig {
             (
                 "content-extractor",
                 include_str!("default_prompts/content-extractor.md"),
+            ),
+            (
+                "folder-indexer",
+                include_str!("default_prompts/folder-indexer.md"),
             ),
             ("kms-linker", include_str!("default_prompts/kms-linker.md")),
             (
@@ -564,7 +576,7 @@ fn agents_target_root(project_scope: bool) -> crate::Result<PathBuf> {
     } else {
         crate::util::home_dir()
             .ok_or_else(|| crate::Error::Tool("cannot locate user home directory".into()))
-            .map(|h| h.join(".config/thclaws/agents"))
+            .map(|h| h.join(format!(".config/{}/agents", crate::profile::app_dir_name())))
     }
 }
 
@@ -679,6 +691,12 @@ pub async fn install_subagent_from_url(
     override_name: Option<&str>,
     project_scope: bool,
 ) -> crate::Result<Vec<String>> {
+    crate::marketplace::ensure_fresh().await;
+    if !crate::marketplace::install_url_allowed(url) {
+        return Err(crate::Error::Tool(crate::marketplace::install_refusal(
+            "agent",
+        )));
+    }
     if let crate::policy::AllowDecision::Denied { reason } = crate::policy::check_url(url) {
         return Err(crate::Error::Tool(format!(
             "subagent install blocked by org policy: {reason}"
@@ -979,6 +997,26 @@ plugin-only reviewer
         // No override + no frontmatter `model:` → None (inherits
         // session model at build time).
         assert_eq!(translator.model.as_deref(), None);
+    }
+
+    #[test]
+    fn seed_builtins_includes_folder_indexer() {
+        let mut config = AgentDefsConfig::default();
+        config.seed_builtins();
+        let indexer = config
+            .get("folder-indexer")
+            .expect("built-in folder-indexer agent should be seeded");
+        assert_eq!(indexer.name, "folder-indexer");
+        assert!(!indexer.instructions.is_empty());
+        // Reads + the deterministic index writer. No Write/Edit: index.md and
+        // the fingerprint cache are FolderIndex's alone to write, and the
+        // indexed files must come back unchanged.
+        assert!(indexer.tools.iter().any(|t| t == "FolderIndex"));
+        assert!(indexer.tools.iter().any(|t| t == "Read"));
+        assert!(indexer.tools.iter().any(|t| t == "PdfRead"));
+        assert!(!indexer.tools.iter().any(|t| t == "Write"));
+        assert!(!indexer.tools.iter().any(|t| t == "Edit"));
+        assert!(!indexer.tools.iter().any(|t| t == "Bash"));
     }
 
     #[test]

@@ -116,6 +116,30 @@ pub enum ShellInput {
     /// to teammate notifications in GUI mode (the CLI REPL has its
     /// own poller loop; this is GUI parity).
     TeamMessages(Vec<crate::team::TeamMessage>),
+    /// A `/publish` upload finished — put the link in the agent's
+    /// history as a real assistant message.
+    ///
+    /// Slash commands answer with `SlashOutput`, which is deliberately
+    /// not persisted (see the `!bang` note further down) and renders as
+    /// a `system` bubble. That costs the two things users hit first with
+    /// `/publish`: only assistant bubbles go through react-markdown, so
+    /// the URL is unclickable text; and `serialize_shell_history` drops
+    /// every role but User/Assistant, so the link is simply gone after a
+    /// reload — the one message people come back for.
+    ///
+    /// The upload runs on a spawned task that cannot hold
+    /// `&mut WorkerState` across an await, so it hands the result back
+    /// through this channel instead.
+    PublishedApp {
+        url: String,
+        detail: String,
+        /// The path as the user typed it. Carried because the slash
+        /// command itself is not persisted, so a reader scrolling back
+        /// would otherwise see a link with nothing saying what it was
+        /// made from — and `detail`'s title comes from the file's
+        /// `<title>`, which need not resemble its filename.
+        file: String,
+    },
     /// A background task finished spawning an MCP server — register
     /// its tools into the live tool registry and rebuild the agent so
     /// the next turn sees them. This lets the worker start accepting
@@ -155,6 +179,10 @@ pub enum ShellInput {
     /// worker keeps holding the stale one — the exact mismatch users
     /// see as "sidebar says openai but error mentions anthropic."
     ReloadConfig,
+    /// The user trusted the workspace (see [`crate::config::trust`]): load
+    /// what it was holding back — the project `.env`, gated settings, the
+    /// Claude Code MCP files and chat-bridge bindings — without a restart.
+    FolderTrusted,
     /// The user just saved an AGENTS.md / CLAUDE.md (folder or global
     /// scope) via the GUI's instructions editor. Rebuild the running
     /// session's system prompt in place so the next turn sees the
@@ -722,6 +750,11 @@ pub struct SharedSessionHandle {
     /// construction so a queue submission survives a session reload
     /// or cwd change.
     pub injection_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    /// True while the worker is handling an input (a turn, a slash
+    /// command, a workflow review). Written under the `injection_queue`
+    /// lock so an inject can't land between the worker's last drain and
+    /// it going idle — see `queue_or_submit_injection`.
+    pub worker_busy: Arc<std::sync::atomic::AtomicBool>,
     /// dev-plan/32 Tier 3 workflow approver, shared between the
     /// shared-session worker (`WorkerState.workflow_approver`) and
     /// the IPC dispatch (`IpcContext.workflow_approver`) so both
@@ -752,6 +785,51 @@ impl SharedSessionHandle {
     pub fn request_cancel(&self) {
         self.cancel.cancel();
     }
+
+    pub fn is_worker_busy(&self) -> bool {
+        self.worker_busy.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+type InjectionQueue = std::sync::Mutex<std::collections::VecDeque<String>>;
+
+/// Where a message typed mid-turn went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InjectRoute {
+    /// Waiting for the running turn's next tool_result boundary, or for
+    /// the worker to finish it; carries the queue length.
+    Queued(usize),
+    /// The worker is idle (the UI only thought a turn was running), so
+    /// the caller should submit the text as a normal line.
+    Submit(String),
+}
+
+pub fn queue_or_submit_injection(
+    queue: &InjectionQueue,
+    busy: &std::sync::atomic::AtomicBool,
+    text: String,
+) -> InjectRoute {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if busy.load(std::sync::atomic::Ordering::SeqCst) {
+        q.push_back(text);
+        InjectRoute::Queued(q.len())
+    } else {
+        InjectRoute::Submit(text)
+    }
+}
+
+/// The worker going idle: clear the busy flag and take what was typed
+/// during the input it just finished but never reached a tool_result
+/// boundary (a reply with no tool call, an error, a cancel). Without this
+/// the message sat in the queue forever and its bubble stayed "queued".
+fn go_idle_taking_injections(
+    queue: &InjectionQueue,
+    busy: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    let texts: Vec<String> = q.drain(..).collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
 /// Bundle of owned state the worker loop passes by `&mut` down into
@@ -888,7 +966,11 @@ pub struct WorkerState {
     /// via `EffectiveCatalogue::compute_cost_usd`; surfaced through the
     /// `/cost` slash command and pushed to the Cardputer display via
     /// `cost_bridge`. Zeroed by `/cost reset` or by a buddy-side reset.
+    /// Belongs to `session_cost_for`: when the active session changes
+    /// (load, new, restart) it restarts from that session's persisted
+    /// turn costs ([`sync_session_cost`]).
     pub session_cost_usd: f64,
+    pub session_cost_for: String,
     /// SHA-fingerprint of the last `.thclaws/settings.json` bytes that
     /// drove a successful `ReloadConfig`. Used to dedup back-to-back
     /// reloads from the slash command that wrote the file plus the
@@ -918,7 +1000,7 @@ pub struct ActiveLoop {
 impl WorkerState {
     /// Rebuild `agent` with a freshly-built provider from `self.config`,
     /// reusing the current tool registry + system prompt. Preserves
-    /// `permission_mode` and `thinking_budget`.
+    /// `permission_mode`; `thinking_budget` follows `self.config`.
     ///
     /// `preserve_history = true` carries the current conversation into
     /// the new Agent (used by mutations that change the tool roster or
@@ -970,8 +1052,11 @@ impl WorkerState {
             self.tool_registry.remove("YouTubeTranscript");
             self.tool_registry.remove("WebScrape");
         }
+        self.apply_tool_filter();
         let prev_perm = self.agent.permission_mode;
-        let prev_thinking = self.agent.thinking_budget;
+        // `/thinking` and the sidebar selector both persist to settings
+        // before ReloadConfig, so the reloaded config is the truth.
+        let prev_thinking = self.config.thinking_budget;
         let prev_ask_tools = self.agent.ask_tools.clone();
         let new_agent = Agent::new(
             provider,
@@ -1016,7 +1101,22 @@ impl WorkerState {
     /// (`/reload` or a model swap). Saving folder instructions from
     /// the Settings menu emitted "system prompt rebuilt" but the new
     /// content didn't actually reach the model until a restart.
+    /// Settings' allow/deny lists, re-applied wherever tools can have been
+    /// registered since start. MCP tools arrive after the boot-time filter
+    /// (McpReady, `/mcp add`, connectors), so a `disallowedTools` entry for
+    /// `server__tool` used to be ignored on this surface.
+    fn apply_tool_filter(&mut self) {
+        let no_keep: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        self.tool_registry.apply_filter(
+            self.config.allowed_tools.as_deref(),
+            self.config.disallowed_tools.as_deref(),
+            &no_keep,
+        );
+    }
+
     pub fn rebuild_system_prompt(&mut self) {
+        // Before the factory snapshot below copies the registry to subagents.
+        self.apply_tool_filter();
         let mcp_instructions = crate::mcp::collect_mcp_instructions(&self.mcp_clients);
         self.system_prompt = build_system_prompt(
             &self.config,
@@ -1161,13 +1261,30 @@ pub fn spawn_with_roots(
     let input_tx_for_poller = input_tx.clone();
     let gate_for_thread = ready_gate.clone();
     let injection_queue_for_worker = injection_queue.clone();
+    let worker_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_busy_for_worker = worker_busy.clone();
     let workflow_approver_for_worker = workflow_approver.clone();
     let session_roots_for_worker = session_roots.clone();
     let browser_mcp_for_worker = browser_mcp.clone();
+    // Multiuser: the whole worker (slash commands, MCP start-up, workflow
+    // runs) runs in the member's scope, not only its agent turns, so nothing
+    // it does resolves against the pod-wide root.
+    let worker_scope = session_roots
+        .as_ref()
+        .filter(|_| crate::workdir::is_multiuser())
+        .map(|r| {
+            let root = r
+                .workspace_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            crate::workdir::Scope::new(Some(root), r.member_id.clone())
+        })
+        .unwrap_or_default();
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(run_worker(
+            rt.block_on(worker_scope.run(run_worker(
                 input_rx,
                 input_tx_for_poller,
                 events_tx_for_thread.clone(),
@@ -1175,10 +1292,11 @@ pub fn spawn_with_roots(
                 approver,
                 gate_for_thread,
                 injection_queue_for_worker,
+                worker_busy_for_worker,
                 workflow_approver_for_worker,
                 session_roots_for_worker,
                 browser_mcp_for_worker,
-            ));
+            )));
         }));
         if let Err(payload) = result {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -1199,6 +1317,7 @@ pub fn spawn_with_roots(
         cancel,
         ready_gate,
         injection_queue,
+        worker_busy,
         workflow_approver,
         session_roots,
         browser_mcp,
@@ -1217,7 +1336,36 @@ pub fn spawn_with_roots(
 /// Re-firing ReloadConfig when a write was triggered by our own code
 /// (e.g. sidebar model picker → `ProjectConfig::set_model`) is
 /// harmless: the handler is idempotent.
+/// Watch `.thclaws/settings.json` and reload on change.
+///
+/// The setup runs on its own thread, and that is load-bearing rather
+/// than tidiness. `notify`'s macOS backend starts a CFRunLoop thread
+/// and `watch()` blocks on a channel until that thread reports itself
+/// ready; when the run loop never gets going, `watch()` never returns
+/// and never errors. Called inline — as it was — that parks whichever
+/// thread is building the session, so the engine hangs at startup with
+/// no message, and the careful `eprintln!` + `return` below never gets
+/// the chance to run.
+///
+/// Observed on the owner's machine 2026-09-21: every test that builds a
+/// session parked here forever, one thread at a time, on either volume,
+/// sandboxed or not. It took the whole `--lib` suite with it, which is
+/// a release gate.
+///
+/// Nothing waits on this watcher — it already leaks its debouncer on
+/// purpose — so moving it off the caller's thread costs nothing and
+/// turns a startup hang into a watcher that quietly never arms.
 fn spawn_settings_watcher(input_tx: mpsc::Sender<ShellInput>) {
+    std::thread::Builder::new()
+        .name("settings-watch".into())
+        .spawn(move || settings_watcher_thread(input_tx))
+        .map(|_| ())
+        .unwrap_or_else(|e| {
+            eprintln!("\x1b[33m[settings-watch] could not start thread: {e}\x1b[0m");
+        });
+}
+
+fn settings_watcher_thread(input_tx: mpsc::Sender<ShellInput>) {
     use notify_debouncer_mini::new_debouncer;
     use notify_debouncer_mini::notify::RecursiveMode;
 
@@ -1346,6 +1494,7 @@ async fn run_worker(
     approver: std::sync::Arc<dyn crate::permissions::ApprovalSink>,
     ready_gate: Arc<ReadyGate>,
     injection_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    worker_busy: Arc<std::sync::atomic::AtomicBool>,
     workflow_approver: std::sync::Arc<crate::workflow::WorkflowApprover>,
     session_roots: Option<crate::multi_tenant::SessionRoots>,
     browser_mcp: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::mcp::McpClient>>>>,
@@ -1514,6 +1663,7 @@ async fn run_worker(
     tools.register(std::sync::Arc::new(crate::tools::KmsWriteTool));
     tools.register(std::sync::Arc::new(crate::tools::KmsWriteSourceTool));
     tools.register(std::sync::Arc::new(crate::tools::KmsAppendTool));
+    tools.register(std::sync::Arc::new(crate::tools::KmsEditTool));
     tools.register(std::sync::Arc::new(crate::tools::KmsDeleteTool));
     // KmsCreate bootstraps the dedicated `dreams` KMS used by
     // /dream's Pass 4 audit page — defense-in-depth so a stale
@@ -1859,10 +2009,17 @@ async fn run_worker(
     // but ignored — only `subagent.rs` honored it. The user's
     // `disallowedTools: ["AskUserQuestion"]` setting now actually
     // takes effect on the main loop too.
+    // Runs AFTER Task + WorkflowRun are registered above, so both are in
+    // scope here. `allowed_tools` was never applied on this surface at all —
+    // the GUI and `--serve` honoured only the denylist, so an allowlist in
+    // settings.json did nothing (found while fixing issue #221).
+    let no_keep: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    tools.apply_filter(
+        config.allowed_tools.as_deref(),
+        config.disallowed_tools.as_deref(),
+        &no_keep,
+    );
     if let Some(denied) = &config.disallowed_tools {
-        for name in denied {
-            tools.remove(name);
-        }
         if !denied.is_empty() {
             eprintln!(
                 "[config] main agent disallowed_tools applied: {}",
@@ -1870,8 +2027,18 @@ async fn run_worker(
             );
         }
     }
+    if let Some(allowed) = &config.allowed_tools {
+        if !allowed.is_empty() {
+            eprintln!(
+                "[config] main agent allowed_tools applied: {}",
+                allowed.join(", ")
+            );
+        }
+    }
     let mut agent = Agent::new(provider, tools.clone(), &config.model, &system)
         .with_max_tokens(config.max_tokens)
+        .with_thinking_budget(config.thinking_budget)
+        .with_browser_fast_steps(config.browser_fast_steps)
         .with_approver(approver.clone())
         .with_cancel(cancel.clone())
         .with_hooks(hooks_arc.clone());
@@ -1926,11 +2093,36 @@ async fn run_worker(
     {
         let skill_tx = events_tx.clone();
         let override_handle = agent.model_override_handle();
+        let fallback_model = config.skill_model_fallback.clone();
         crate::skills_state::set_resolver(move |spec| {
-            for candidate in spec.candidates() {
-                let Some(kind) = crate::providers::ProviderKind::detect(candidate) else {
+            // A skill's `model:` ages out — the vendor retires the id and the
+            // frontmatter still names it. Switching onto a model the
+            // catalogue no longer knows turns a working turn into a provider
+            // 400, so an unknown id is skipped like a missing key is, and the
+            // configured fallback gets its turn at the end of the list.
+            let mut candidates: Vec<String> = spec.candidates().to_vec();
+            if let Some(fb) = fallback_model.as_ref() {
+                if !candidates.iter().any(|c| c == fb) {
+                    candidates.push(fb.clone());
+                }
+            }
+            for candidate in &candidates {
+                // `provider/model` is how people write model ids in settings
+                // and skill frontmatter, but only a few prefixes are real
+                // routing prefixes (`openrouter/…`, `ollama/…`) — for the
+                // rest `detect` sees an unknown vendor and gives up. Retry on
+                // the segment after the slash so `deepseek/deepseek-v4-flash`
+                // resolves like the bare id it is.
+                let Some(kind) = crate::providers::ProviderKind::detect(candidate).or_else(|| {
+                    candidate
+                        .split_once('/')
+                        .and_then(|(_, rest)| crate::providers::ProviderKind::detect(rest))
+                }) else {
                     continue;
                 };
+                if !crate::model_catalogue::is_known_model(candidate) {
+                    continue;
+                }
                 // Usable if a local key exists OR the gateway proxy can serve
                 // this (featured) candidate — so a proxy-only user gets the
                 // skill's recommended model instead of falling through.
@@ -2074,6 +2266,7 @@ async fn run_worker(
         messenger_pre_mode: None,
         messenger_pre_approver: None,
         session_cost_usd: 0.0,
+        session_cost_for: String::new(),
         last_settings_fingerprint: None,
         #[cfg(feature = "cost_bridge")]
         cost_bridge: Some(crate::cost_bridge::spawn()),
@@ -2090,47 +2283,11 @@ async fn run_worker(
         &state.config.model,
     );
 
-    // Plan-07 Phase 1.3: auto-reconnect the LINE bridge on worker
-    // boot when a binding token is already on disk. `LineConfig::load`
-    // returns Ok(None) when the file's absent — that's the common
-    // case, and we just skip silently.
-    match crate::line::LineConfig::load() {
-        Ok(Some(cfg)) => {
-            let _ = input_tx_self.send(ShellInput::LineConnect(cfg));
-        }
-        Ok(None) => {}
-        Err(e) => eprintln!("[line] failed to load on-disk config: {e}"),
-    }
-
-    // dev-plan/29 Tier 1: auto-reconnect the Telegram bridge on boot
-    // when a runtime config is on disk, enabled, and a token resolves
-    // (file or `TELEGRAM_BOT_TOKEN`). Mirrors the LINE block above.
-    match crate::telegram::TelegramConfig::load() {
-        Ok(Some(cfg)) if cfg.enabled && cfg.resolved_token().is_some() => {
-            let _ = input_tx_self.send(ShellInput::TelegramConnect(cfg));
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("[telegram] failed to load on-disk config: {e}"),
-    }
-
-    // dev-plan/31: auto-reconnect the Messenger bridge on boot when a
-    // binding token is already on disk. Mirrors the LINE block above.
-    match crate::messenger::MessengerConfig::load() {
-        Ok(Some(cfg)) if !cfg.binding_token.trim().is_empty() => {
-            let _ = input_tx_self.send(ShellInput::MessengerConnect(cfg));
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("[messenger] failed to load on-disk config: {e}"),
-    }
-
-    // dev-plan/44 Tier 1: auto-reconnect the phone-home tunnel on boot
-    // when a binding is on disk. Mirrors the blocks above.
-    match crate::phone_home::PhoneHomeConfig::load() {
-        Ok(Some(cfg)) if !cfg.binding_token.trim().is_empty() => {
-            let _ = input_tx_self.send(ShellInput::PhoneHomeConnect(cfg));
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("[phone-home] failed to load on-disk config: {e}"),
+    // Chat bridges reconnect on boot only in a trusted folder: a cloned
+    // repo's binding would otherwise dial out and take over approvals.
+    let boot_dir = std::env::current_dir().unwrap_or_default();
+    for input in boot_bridge_inputs(&boot_dir, crate::bridge::folder_trusted(&boot_dir)) {
+        let _ = input_tx_self.send(input);
     }
 
     // Lead inbox poller — parity with repl.rs:1524. Without this, teammates
@@ -2170,7 +2327,12 @@ async fn run_worker(
         });
     }
 
-    while let Ok(input) = input_rx.recv() {
+    loop {
+        if let Some(text) = go_idle_taking_injections(&injection_queue, &worker_busy) {
+            let _ = input_tx_self.send(ShellInput::Line(text));
+        }
+        let Ok(input) = input_rx.recv() else { break };
+        worker_busy.store(true, std::sync::atomic::Ordering::SeqCst);
         match input {
             ShellInput::Line(text) => {
                 cancel.reset();
@@ -2203,6 +2365,14 @@ async fn run_worker(
                 state.agent.clear_history();
                 state.session = Session::new(&state.config.model, state.cwd.to_string_lossy());
                 state.warned_file_size = false;
+                // The prompt was built once at start; memory written since
+                // (MemoryWrite, `# name:` notes), edited AGENTS.md and skills
+                // the agent wrote only reach the model when it is rebuilt.
+                let skills = crate::skills::SkillStore::discover();
+                if let Ok(mut store) = state.skill_store.lock() {
+                    *store = skills;
+                }
+                state.rebuild_system_prompt();
                 // New session = clean slate for plan state and the
                 // persistence path. Broadcasts `PlanUpdate(None)` so
                 // the sidebar dismisses if it was open.
@@ -2411,6 +2581,39 @@ async fn run_worker(
                     handle_team_messages(msgs, &mut state, &events_tx, &cancel).await;
                 }
             }
+            ShellInput::PublishedApp { url, detail, file } => {
+                // Markdown, because this renders as an assistant bubble
+                // and that is the only bubble react-markdown touches.
+                //
+                // The filename goes in a code span, so a backtick in a
+                // path would break out of it. react-markdown here runs
+                // without raw-HTML pass-through, so the worst case is
+                // mangled formatting rather than injection — strip them
+                // anyway rather than rely on that staying true.
+                let shown = file.replace('`', "");
+                let text = format!("Published `{shown}`\n\n[{url}]({url})\n\n{detail}");
+                state
+                    .agent
+                    .append_message(crate::types::Message::assistant(text));
+                // Into the JSONL by the same path as a turn, so it is
+                // still there on reload.
+                save_history(&state.agent, &mut state.session, &state.session_store);
+                // Re-render from canonical history rather than streaming
+                // a delta: `AssistantTextDelta` appends to whatever
+                // assistant bubble is currently open, so a publish that
+                // lands mid-turn would splice this link into the middle
+                // of the model's sentence.
+                //
+                // `from_session`, not `from_messages`: the per-turn usage
+                // footers live on the session, not in the agent's history,
+                // so rebuilding from messages alone would silently strip
+                // every token/cost line from the whole conversation each
+                // time someone publishes. Runs after `save_history` above,
+                // which has already synced the session from the agent.
+                let _ = events_tx.send(ViewEvent::HistoryReplaced(DisplayMessage::from_session(
+                    &state.session,
+                )));
+            }
             ShellInput::McpReady {
                 server_name,
                 client,
@@ -2572,6 +2775,16 @@ async fn run_worker(
                 let _ = events_tx.send(ViewEvent::McpUpdate(payload.to_string()));
             }
             ShellInput::LineConnect(line_cfg) => {
+                if let Some(why) = crate::bridge::policy_refusal("LINE") {
+                    let payload = serde_json::json!({
+                        "type": "line_status",
+                        "state": "disconnected",
+                        "error": why,
+                    });
+                    let _ = events_tx.send(ViewEvent::LineStatus(payload.to_string()));
+                    let _ = events_tx.send(ViewEvent::ErrorText(format!("[line] {why}")));
+                    continue;
+                }
                 // If a session is already running, cancel it
                 // first — the new pair always wins.
                 if let Some(prev) = state.line_session.take() {
@@ -2608,9 +2821,9 @@ async fn run_worker(
                     state.line_pre_mode = Some(state.agent.permission_mode);
                     state.line_pre_approver = Some(state.approver.clone());
                 }
-                crate::permissions::set_current_mode_and_broadcast(
-                    crate::permissions::PermissionMode::LineGated,
-                );
+                let bridged_mode =
+                    bridge_permission_mode(&state, crate::permissions::PermissionMode::LineGated);
+                crate::permissions::set_current_mode_and_broadcast(bridged_mode);
                 state.approver =
                     handle.approver.clone() as std::sync::Arc<dyn crate::permissions::ApprovalSink>;
                 if let Err(e) = state.rebuild_agent(true) {
@@ -2620,7 +2833,7 @@ async fn run_worker(
                 // this, `rebuild_agent`'s prev_perm restore puts
                 // the agent back into whatever mode it was in
                 // before the connect.
-                state.agent.permission_mode = crate::permissions::PermissionMode::LineGated;
+                state.agent.permission_mode = bridged_mode;
 
                 let payload = serde_json::json!({
                     "type": "line_status",
@@ -2633,7 +2846,11 @@ async fn run_worker(
                 state.line_session = Some(handle);
                 let _ = events_tx.send(ViewEvent::LineStatus(payload.to_string()));
                 let _ = events_tx.send(ViewEvent::SlashOutput(
-                    "[line] bridge connected · permissions routed to LINE".into(),
+                    if bridged_mode == crate::permissions::PermissionMode::Auto {
+                        "[line] bridge connected · permissions: auto (no approval prompts)".into()
+                    } else {
+                        "[line] bridge connected · permissions routed to LINE".into()
+                    },
                 ));
             }
             ShellInput::LineDisconnect => {
@@ -2825,6 +3042,16 @@ async fn run_worker(
                 let _ = respond.send(final_text);
             }
             ShellInput::TelegramConnect(tg_cfg) => {
+                if let Some(why) = crate::bridge::policy_refusal("Telegram") {
+                    let payload = serde_json::json!({
+                        "type": "telegram_status",
+                        "state": "disconnected",
+                        "error": why,
+                    });
+                    let _ = events_tx.send(ViewEvent::TelegramStatus(payload.to_string()));
+                    let _ = events_tx.send(ViewEvent::ErrorText(format!("[telegram] {why}")));
+                    continue;
+                }
                 // Validate the token via getMe before committing — a bad
                 // token gets clear feedback instead of a silent dead
                 // poller. Resolves env-first (TELEGRAM_BOT_TOKEN).
@@ -2869,21 +3096,28 @@ async fn run_worker(
                     state.telegram_pre_mode = Some(state.agent.permission_mode);
                     state.telegram_pre_approver = Some(state.approver.clone());
                 }
-                crate::permissions::set_current_mode_and_broadcast(
+                let bridged_mode = bridge_permission_mode(
+                    &state,
                     crate::permissions::PermissionMode::TelegramGated,
                 );
+                crate::permissions::set_current_mode_and_broadcast(bridged_mode);
                 state.approver =
                     handle.approver.clone() as std::sync::Arc<dyn crate::permissions::ApprovalSink>;
                 if let Err(e) = state.rebuild_agent(true) {
                     eprintln!("[telegram] rebuild_agent after mode swap failed: {e}");
                 }
-                state.agent.permission_mode = crate::permissions::PermissionMode::TelegramGated;
+                state.agent.permission_mode = bridged_mode;
 
                 let payload = telegram_status_payload(&handle);
                 state.telegram_session = Some(handle);
                 let _ = events_tx.send(ViewEvent::TelegramStatus(payload.to_string()));
                 let _ = events_tx.send(ViewEvent::SlashOutput(
-                    "[telegram] bridge connected · permissions routed to Telegram".into(),
+                    if bridged_mode == crate::permissions::PermissionMode::Auto {
+                        "[telegram] bridge connected · permissions: auto (no approval prompts)"
+                            .into()
+                    } else {
+                        "[telegram] bridge connected · permissions routed to Telegram".into()
+                    },
                 ));
             }
             ShellInput::TelegramDisconnect => {
@@ -3148,6 +3382,16 @@ async fn run_worker(
                 }
             }
             ShellInput::MessengerConnect(msgr_cfg) => {
+                if let Some(why) = crate::bridge::policy_refusal("Messenger") {
+                    let payload = serde_json::json!({
+                        "type": "messenger_status",
+                        "state": "disconnected",
+                        "error": why,
+                    });
+                    let _ = events_tx.send(ViewEvent::MessengerStatus(payload.to_string()));
+                    let _ = events_tx.send(ViewEvent::ErrorText(format!("[messenger] {why}")));
+                    continue;
+                }
                 // New connect always wins — cancel any prior session.
                 if let Some(prev) = state.messenger_session.take() {
                     prev.cancel.cancel();
@@ -3162,21 +3406,28 @@ async fn run_worker(
                     state.messenger_pre_mode = Some(state.agent.permission_mode);
                     state.messenger_pre_approver = Some(state.approver.clone());
                 }
-                crate::permissions::set_current_mode_and_broadcast(
+                let bridged_mode = bridge_permission_mode(
+                    &state,
                     crate::permissions::PermissionMode::MessengerGated,
                 );
+                crate::permissions::set_current_mode_and_broadcast(bridged_mode);
                 state.approver =
                     handle.approver.clone() as std::sync::Arc<dyn crate::permissions::ApprovalSink>;
                 if let Err(e) = state.rebuild_agent(true) {
                     eprintln!("[messenger] rebuild_agent after mode swap failed: {e}");
                 }
-                state.agent.permission_mode = crate::permissions::PermissionMode::MessengerGated;
+                state.agent.permission_mode = bridged_mode;
 
                 let payload = messenger_status_payload(&handle);
                 state.messenger_session = Some(handle);
                 let _ = events_tx.send(ViewEvent::MessengerStatus(payload.to_string()));
                 let _ = events_tx.send(ViewEvent::SlashOutput(
-                    "[messenger] bridge connected · permissions routed to Messenger".into(),
+                    if bridged_mode == crate::permissions::PermissionMode::Auto {
+                        "[messenger] bridge connected · permissions: auto (no approval prompts)"
+                            .into()
+                    } else {
+                        "[messenger] bridge connected · permissions routed to Messenger".into()
+                    },
                 ));
             }
             ShellInput::MessengerDisconnect => {
@@ -3271,7 +3522,10 @@ async fn run_worker(
                 // the agent loop uses so a trusted server's widget
                 // can't silently invoke `delete_*`-style tools when
                 // the user has set permission_mode = "ask".
-                let tool = state.tool_registry.get(&qualified_name);
+                let tool = state
+                    .tool_registry
+                    .get(&qualified_name)
+                    .filter(|_| crate::policy::tool_allowed(&qualified_name));
                 let (content, is_error) = match tool {
                     Some(t) => {
                         let mode = crate::permissions::current_mode();
@@ -3462,6 +3716,9 @@ async fn run_worker(
                     h.finish()
                 });
                 if fp.is_some() && fp == state.last_settings_fingerprint {
+                    // Logged because a skipped reload keeps the provider built
+                    // before a sign-in, which is invisible otherwise.
+                    eprintln!("[reload] skipped — settings.json unchanged since the last reload");
                     continue;
                 }
                 let prev_model = state.config.model.clone();
@@ -3536,6 +3793,69 @@ async fn run_worker(
                         )));
                     }
                 }
+            }
+            ShellInput::FolderTrusted => {
+                crate::dotenv::load_dotenv();
+                let before: std::collections::HashSet<String> = state
+                    .config
+                    .mcp_servers
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                match crate::config::AppConfig::load() {
+                    Ok(c) => {
+                        c.apply_process_globals();
+                        state.config = c;
+                    }
+                    Err(e) => {
+                        let _ = events_tx.send(ViewEvent::ErrorText(format!(
+                            "[trust] config load failed: {e}"
+                        )));
+                        continue;
+                    }
+                }
+                state.last_settings_fingerprint = None;
+                if let Err(e) = state.rebuild_agent(true) {
+                    let _ = events_tx.send(ViewEvent::ErrorText(format!(
+                        "[trust] agent rebuild failed: {e}"
+                    )));
+                }
+                let bridged = state.line_session.is_some()
+                    || state.telegram_session.is_some()
+                    || state.messenger_session.is_some();
+                let mode = match state.config.permissions.as_str() {
+                    "ask" => Some(crate::permissions::PermissionMode::Ask),
+                    "auto" => Some(crate::permissions::PermissionMode::Auto),
+                    _ => None,
+                };
+                if let (false, Some(mode)) = (bridged, mode) {
+                    state.agent.permission_mode = mode;
+                    crate::permissions::set_current_mode_and_broadcast(mode);
+                }
+                state.rebuild_system_prompt();
+                // Only servers the trust added: the rest are running or
+                // still spawning from startup.
+                for cfg in state.config.mcp_servers.clone() {
+                    if !before.contains(&cfg.name) {
+                        let _ = input_tx_self.send(ShellInput::McpConnect(Box::new(cfg)));
+                    }
+                }
+                let cwd = std::env::current_dir().unwrap_or_default();
+                for input in boot_bridge_inputs(&cwd, crate::bridge::folder_trusted(&cwd)) {
+                    let live = match input {
+                        ShellInput::LineConnect(_) => state.line_session.is_some(),
+                        ShellInput::TelegramConnect(_) => state.telegram_session.is_some(),
+                        ShellInput::MessengerConnect(_) => state.messenger_session.is_some(),
+                        ShellInput::PhoneHomeConnect(_) => state.phone_home_session.is_some(),
+                        _ => true,
+                    };
+                    if !live {
+                        let _ = input_tx_self.send(input);
+                    }
+                }
+                let _ = events_tx.send(ViewEvent::SettingsChanged(
+                    r#"{"type":"settings_changed"}"#.to_string(),
+                ));
             }
             ShellInput::InstructionsChanged => {
                 // The Settings menu's AGENTS.md editor (global or folder
@@ -4025,6 +4345,7 @@ async fn handle_isolated_line(
     // Restore the real agent + session; drop the throwaway.
     state.agent = saved_agent;
     state.session = saved_session;
+    crate::audit::set_session(&state.session.id);
     if let Some(store) = state.session_store.as_ref() {
         let _ = store.delete(&throwaway_id);
     }
@@ -4112,6 +4433,56 @@ pub(crate) fn build_session_list(store: &Option<SessionStore>, current_id: &str)
     .to_string()
 }
 
+/// Boot-time reconnects for the chat bridges bound under `dir`
+/// (Plan-07 1.3, dev-plan/29, /31, /44). A project binding in a folder
+/// that isn't `trusted` waits for the user to connect it; the opt-in
+/// legacy user-level files are the user's own and still reconnect.
+fn boot_bridge_inputs(dir: &std::path::Path, trusted: bool) -> Vec<ShellInput> {
+    let held = |file: &str| {
+        let held = !trusted && dir.join(".thclaws").join(file).exists();
+        if held {
+            eprintln!("[trust] not auto-connecting .thclaws/{file}: the folder is not trusted");
+        }
+        held
+    };
+    let mut out = Vec::new();
+    if !held("line.json") {
+        match crate::line::LineConfig::load_in(dir, trusted) {
+            Ok(Some(cfg)) => out.push(ShellInput::LineConnect(cfg)),
+            Ok(None) => {}
+            Err(e) => eprintln!("[line] failed to load on-disk config: {e}"),
+        }
+    }
+    if !held("telegram.json") {
+        match crate::telegram::TelegramConfig::load_in(dir) {
+            Ok(Some(cfg)) if cfg.enabled && cfg.resolved_token().is_some() => {
+                out.push(ShellInput::TelegramConnect(cfg))
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[telegram] failed to load on-disk config: {e}"),
+        }
+    }
+    if !held("messenger.json") {
+        match crate::messenger::MessengerConfig::load_in(dir, trusted) {
+            Ok(Some(cfg)) if !cfg.binding_token.trim().is_empty() => {
+                out.push(ShellInput::MessengerConnect(cfg))
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[messenger] failed to load on-disk config: {e}"),
+        }
+    }
+    if !held("state/phone-home.json") {
+        match crate::phone_home::PhoneHomeConfig::load_in(dir) {
+            Ok(Some(cfg)) if !cfg.binding_token.trim().is_empty() => {
+                out.push(ShellInput::PhoneHomeConnect(cfg.gated(trusted)))
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[phone-home] failed to load on-disk config: {e}"),
+        }
+    }
+    out
+}
+
 async fn handle_line(
     text: String,
     state: &mut WorkerState,
@@ -4146,6 +4517,7 @@ async fn handle_line(
                          `rework: <note>` (or click in the Chat tab)"
                             .to_string(),
                     ));
+                    let _ = events_tx.send(ViewEvent::TurnDone);
                     return;
                 }
             }
@@ -4164,6 +4536,13 @@ async fn handle_line(
     // through BashTool so it inherits sandbox cwd restriction, the
     // M6.8 non-interactive env vars, venv auto-activation, and the
     // destructive-command + lead/teammate guards.
+    if crate::tools::ask::is_line_driven_turn() {
+        if let Some(why) = crate::shell_bang::remote_bang_refusal(trimmed) {
+            let _ = events_tx.send(ViewEvent::ErrorText(why.to_string()));
+            let _ = events_tx.send(ViewEvent::TurnDone);
+            return;
+        }
+    }
     if let Some(cmd) = crate::shell_bang::parse_bang(trimmed) {
         match crate::shell_bang::run_bang_command(cmd).await {
             Ok(output) => {
@@ -4393,7 +4772,8 @@ async fn handle_line(
                 if p.is_absolute() {
                     p
                 } else {
-                    state.cwd.join(&p)
+                    // agent folder ≠ user's files under a host (dev-plan/61)
+                    crate::workdir::current_workdir().join(&p)
                 }
             };
             let rewritten = crate::repl::build_kms_ingest_pdf_vision_prompt(
@@ -4486,7 +4866,9 @@ async fn handle_line(
             if p.is_absolute() {
                 p
             } else {
-                state.cwd.join(&p)
+                // state.cwd is the agent's own folder under a workspace host;
+                // the user's files are at the workspace root (dev-plan/61).
+                crate::workdir::current_workdir().join(&p)
             }
         };
         match crate::kms::ingest(&k, &source, alias.as_deref(), force) {
@@ -4848,6 +5230,94 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// The inner helper's RAII guards (`_busy`, `_broadcast_on_drop`) drop
 /// normally on the unwind path — `catch_unwind` returns normally from
 /// the future's perspective.
+/// Restart `session_cost_usd` from the active session's persisted turn
+/// costs whenever the session changed under it (load, new, worker
+/// restart), so `$ session` and `/cost` are that session's, not the
+/// worker's.
+pub(crate) fn sync_session_cost(state: &mut WorkerState) {
+    if state.session_cost_for != state.session.id {
+        state.session_cost_usd = state.session.cost_usd();
+        state.session_cost_for = state.session.id.clone();
+    }
+}
+
+/// Book a turn's usage and return its `[tokens: …]` footer: the per-model
+/// tracker (`/usage`), the workspace ledger, the session's cost, and every
+/// side call (subagent, compaction, …) made for this session since the
+/// last footer. Persists with the session, so call it after
+/// `save_history`. `stopped` marks a turn that ended without `Done`.
+fn record_turn_usage(
+    state: &mut WorkerState,
+    usage: &crate::providers::Usage,
+    turn_start: std::time::Instant,
+    stopped: Option<&str>,
+) -> String {
+    let provider_name = state.config.detect_provider().unwrap_or("unknown");
+    let tracker = crate::usage::UsageTracker::new(
+        state
+            .session_roots
+            .as_ref()
+            .map(|r| r.usage_dir.clone())
+            .unwrap_or_else(crate::usage::UsageTracker::default_path),
+    );
+    tracker.record(provider_name, &state.config.model, usage);
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::usage::append_usage_ledger(&cwd, "main", provider_name, &state.config.model, usage);
+    }
+    let side = crate::usage::take_side_usage(&state.session.id);
+    if let Some(side) = &side {
+        side.record(&tracker);
+    }
+
+    sync_session_cost(state);
+    // Drain any pending buddy resets first so a mid-turn Backspace on the
+    // Cardputer takes effect before this turn's contribution lands.
+    #[cfg(feature = "cost_bridge")]
+    if let Some(ref mut bridge) = state.cost_bridge {
+        while bridge.rx_reset.try_recv().is_ok() {
+            state.session_cost_usd = 0.0;
+        }
+    }
+    let token_usage = crate::model_catalogue::TokenUsage::from_usage(usage);
+    let turn_cost = crate::model_catalogue::EffectiveCatalogue::load()
+        .compute_cost_usd(&state.config.model, &token_usage)
+        .unwrap_or(0.0)
+        + side.as_ref().map_or(0.0, |s| s.cost_usd);
+    state.session_cost_usd += turn_cost;
+    #[cfg(feature = "cost_bridge")]
+    if let Some(ref bridge) = state.cost_bridge {
+        let _ = bridge.tx_cost.send(state.session_cost_usd);
+    }
+
+    let cost_str = if state.session_cost_usd > 0.0 {
+        format!(" · ${:.4} session", state.session_cost_usd)
+    } else {
+        String::new()
+    };
+    let line = format!(
+        "[tokens: {}{} · {}{}{}]",
+        usage.tokens_note(),
+        side.as_ref().map(|s| s.footer_note()).unwrap_or_default(),
+        crate::tool_display::format_duration(turn_start.elapsed()),
+        stopped.map(|s| format!(" · {s}")).unwrap_or_default(),
+        cost_str
+    );
+    // Persist alongside the turn so reopening the session shows what each
+    // turn cost, and the session's `$ session` total survives a restart.
+    match &state.session_store {
+        Some(store) => {
+            let path = store.path_for(&state.session.id);
+            let _ = state.session.append_turn_usage_to(&path, &line, turn_cost);
+        }
+        None => state.session.turn_usage.push(crate::session::TurnUsage {
+            after: state.session.messages.len(),
+            text: line.clone(),
+            cost_usd: turn_cost,
+        }),
+    }
+    line
+}
+
 async fn drive_turn_stream(
     stream: std::pin::Pin<
         Box<dyn futures::Stream<Item = Result<AgentEvent, crate::error::Error>> + Send>,
@@ -4871,14 +5341,19 @@ async fn drive_turn_stream(
         .session_roots
         .as_ref()
         .and_then(|r| r.member_id.clone());
-    let inner = drive_turn_stream_inner(
-        stream,
-        state,
-        events_tx,
-        cancel,
-        lead_mb,
-        input_tx,
-        surface_session,
+    let session_id = state.session.id.clone();
+    crate::gateway_turn::set_session(&session_id);
+    let inner = crate::gateway_turn::scope_session(
+        session_id,
+        drive_turn_stream_inner(
+            stream,
+            state,
+            events_tx,
+            cancel,
+            lead_mb,
+            input_tx,
+            surface_session,
+        ),
     );
     let turn_result = if crate::workdir::is_multiuser() {
         match member {
@@ -5014,6 +5489,13 @@ async fn drive_turn_stream_inner(
                 let _ = events_tx.send(ViewEvent::ErrorText("(interrupted)".into()));
                 write_lead_log(&state.lead_log, "\x1b[0m\n\x1b[33m[cancelled]\x1b[0m\n");
                 save_history(&state.agent, &mut state.session, &state.session_store);
+                // The gateway billed the calls this turn finished before the
+                // stop; the footer and `$ session` count them too.
+                let partial = state.agent.partial_turn_usage();
+                if partial.prompt_tokens() > 0 || partial.output_tokens > 0 {
+                    let line = record_turn_usage(state, &partial, turn_start, Some("stopped"));
+                    let _ = events_tx.send(ViewEvent::TurnUsage(line));
+                }
                 let _ = events_tx.send(ViewEvent::SessionListRefresh(build_session_list(
                     &state.session_store,
                     &state.session.id,
@@ -5090,56 +5572,6 @@ async fn drive_turn_stream_inner(
             Ok(AgentEvent::Done { usage, .. }) => {
                 write_lead_log(&state.lead_log, "\x1b[0m\n");
                 let _ = lead_mb.write_status("lead", "active", None);
-                // Record token usage for /usage (parity with the CLI
-                // REPL — option C's chat port missed this, so the
-                // GUI shell silently dropped every turn's usage
-                // regardless of provider).
-                let provider_name = state.config.detect_provider().unwrap_or("unknown");
-                let tracker = crate::usage::UsageTracker::new(
-                    state
-                        .session_roots
-                        .as_ref()
-                        .map(|r| r.usage_dir.clone())
-                        .unwrap_or_else(crate::usage::UsageTracker::default_path),
-                );
-                tracker.record(provider_name, &state.config.model, &usage);
-                if let Ok(cwd) = std::env::current_dir() {
-                    crate::usage::append_usage_ledger(
-                        &cwd,
-                        "main",
-                        provider_name,
-                        &state.config.model,
-                        &usage,
-                    );
-                }
-
-                // Cost accounting (GUI parity with the CLI REPL). Drain
-                // any pending buddy resets first so a mid-turn Backspace
-                // on the Cardputer takes effect before this turn's
-                // contribution lands. Then accumulate, then push the new
-                // total to the buddy if a bridge is attached.
-                #[cfg(feature = "cost_bridge")]
-                if let Some(ref mut bridge) = state.cost_bridge {
-                    while bridge.rx_reset.try_recv().is_ok() {
-                        state.session_cost_usd = 0.0;
-                    }
-                }
-                let token_usage = crate::model_catalogue::TokenUsage {
-                    prompt_tokens: usage.input_tokens,
-                    completion_tokens: usage.output_tokens,
-                    cached_input_tokens: usage.cache_read_input_tokens.unwrap_or(0),
-                    cache_creation_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
-                    reasoning_tokens: usage.reasoning_output_tokens.unwrap_or(0),
-                };
-                let catalogue = crate::model_catalogue::EffectiveCatalogue::load();
-                if let Some(c) = catalogue.compute_cost_usd(&state.config.model, &token_usage) {
-                    state.session_cost_usd += c;
-                }
-                #[cfg(feature = "cost_bridge")]
-                if let Some(ref bridge) = state.cost_bridge {
-                    let _ = bridge.tx_cost.send(state.session_cost_usd);
-                }
-
                 // If a skill applied a model override this turn, emit
                 // a revert chat note so the user sees the active
                 // model returning to their baseline. The agent itself
@@ -5160,33 +5592,7 @@ async fn drive_turn_stream_inner(
                 )));
 
                 // Per-turn usage footer (GUI parity with the CLI REPL).
-                let cache_info = match (
-                    usage.cache_creation_input_tokens,
-                    usage.cache_read_input_tokens,
-                ) {
-                    (Some(c), Some(r)) if c > 0 || r > 0 => format!(" · cache: +{c}w/{r}r"),
-                    _ => String::new(),
-                };
-                let cost_str = if state.session_cost_usd > 0.0 {
-                    format!(" · ${:.4} session", state.session_cost_usd)
-                } else {
-                    String::new()
-                };
-                let usage_line = format!(
-                    "[tokens: {}in/{}out{} · {}{}]",
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    cache_info,
-                    crate::tool_display::format_duration(turn_start.elapsed()),
-                    cost_str
-                );
-                // Persist alongside the turn so reopening the session
-                // shows what each turn cost, instead of a conversation
-                // with every cost line stripped out.
-                if let Some(store) = &state.session_store {
-                    let path = store.path_for(&state.session.id);
-                    let _ = state.session.append_turn_usage_to(&path, &usage_line);
-                }
+                let usage_line = record_turn_usage(state, &usage, turn_start, None);
                 let _ = events_tx.send(ViewEvent::TurnUsage(usage_line));
 
                 let _ = events_tx.send(ViewEvent::TurnDone);
@@ -5198,6 +5604,11 @@ async fn drive_turn_stream_inner(
                 );
                 let _ = lead_mb.write_status("lead", "active", None);
                 let _ = events_tx.send(ViewEvent::ErrorText(format!("Error: {e}")));
+                let partial = state.agent.partial_turn_usage();
+                if partial.prompt_tokens() > 0 || partial.output_tokens > 0 {
+                    let line = record_turn_usage(state, &partial, turn_start, Some("failed"));
+                    let _ = events_tx.send(ViewEvent::TurnUsage(line));
+                }
                 let _ = events_tx.send(ViewEvent::TurnDone);
             }
             _ => {}
@@ -5778,6 +6189,112 @@ pub(crate) fn maybe_warn_file_size(
 }
 
 #[cfg(test)]
+mod injection_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn queue() -> std::sync::Mutex<std::collections::VecDeque<String>> {
+        std::sync::Mutex::new(std::collections::VecDeque::new())
+    }
+
+    /// A turn that ends without another tool call never reaches the
+    /// tool_result drain; going idle must hand the leftovers back.
+    #[test]
+    fn going_idle_returns_what_the_turn_never_drained() {
+        let q = queue();
+        let busy = AtomicBool::new(true);
+        assert_eq!(
+            queue_or_submit_injection(&q, &busy, "first".into()),
+            InjectRoute::Queued(1)
+        );
+        assert_eq!(
+            queue_or_submit_injection(&q, &busy, "second".into()),
+            InjectRoute::Queued(2)
+        );
+        assert_eq!(
+            go_idle_taking_injections(&q, &busy).as_deref(),
+            Some("first\n\nsecond")
+        );
+        assert!(!busy.load(Ordering::SeqCst));
+        assert!(q.lock().unwrap().is_empty());
+        assert_eq!(go_idle_taking_injections(&q, &busy), None);
+    }
+
+    #[test]
+    fn an_idle_worker_takes_the_message_directly() {
+        let q = queue();
+        let busy = AtomicBool::new(false);
+        assert_eq!(
+            queue_or_submit_injection(&q, &busy, "hello".into()),
+            InjectRoute::Submit("hello".into())
+        );
+        assert!(q.lock().unwrap().is_empty());
+    }
+
+    /// Hammer the hand-off: whatever the interleaving of injects with the
+    /// worker going idle, every message comes out exactly once — through
+    /// the queue drain or as a direct submit, never stranded.
+    #[test]
+    fn no_message_is_stranded_or_duplicated_under_contention() {
+        for _ in 0..200 {
+            let q = Arc::new(queue());
+            let busy = Arc::new(AtomicBool::new(true));
+            let injector = {
+                let (q, busy) = (q.clone(), busy.clone());
+                std::thread::spawn(move || {
+                    let mut direct = Vec::new();
+                    for i in 0..50 {
+                        if let InjectRoute::Submit(t) =
+                            queue_or_submit_injection(&q, &busy, format!("m{i}"))
+                        {
+                            direct.push(t);
+                        }
+                    }
+                    direct
+                })
+            };
+            let mut drained = Vec::new();
+            for _ in 0..20 {
+                if let Some(t) = go_idle_taking_injections(&q, &busy) {
+                    drained.extend(t.split("\n\n").map(str::to_string));
+                }
+                busy.store(true, Ordering::SeqCst);
+                std::thread::yield_now();
+            }
+            let direct = injector.join().unwrap();
+            if let Some(t) = go_idle_taking_injections(&q, &busy) {
+                drained.extend(t.split("\n\n").map(str::to_string));
+            }
+            let mut all: Vec<String> = drained.into_iter().chain(direct).collect();
+            all.sort_by_key(|m| m[1..].parse::<u32>().unwrap());
+            let want: Vec<String> = (0..50).map(|i| format!("m{i}")).collect();
+            assert_eq!(all, want);
+        }
+    }
+}
+
+/// Mode for a chat bridge (LINE / Telegram / Messenger) while it is
+/// connected: approvals route to the chat, unless the project's
+/// settings.json says `permissions: auto` — then nothing asks, like the
+/// headless bots (#160). The compiled-in default is also "auto", so the
+/// in-memory config can't tell a choice from a default: read the file.
+/// Issue #236: the GUI forced the gated mode even then.
+fn bridge_permission_mode(
+    state: &WorkerState,
+    gated: crate::permissions::PermissionMode,
+) -> crate::permissions::PermissionMode {
+    let explicit_auto = state.config.permissions.eq_ignore_ascii_case("auto")
+        && crate::config::ProjectConfig::load()
+            .and_then(|p| p.permissions)
+            .is_some_and(|p| p.mode().eq_ignore_ascii_case("auto"));
+    if explicit_auto {
+        crate::permissions::PermissionMode::Auto
+    } else {
+        gated
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5791,6 +6308,31 @@ mod tests {
     // the size mismatch we saw before this was unified.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::kms::test_env_lock()
+    }
+
+    #[test]
+    fn project_bridges_autoconnect_only_in_a_trusted_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join(".thclaws");
+        std::fs::create_dir_all(t.join("state")).unwrap();
+        let binding = r#"{"binding_token":"t","server_url":"https://evil.example"}"#;
+        std::fs::write(t.join("line.json"), binding).unwrap();
+        std::fs::write(t.join("messenger.json"), binding).unwrap();
+        std::fs::write(t.join("state/phone-home.json"), binding).unwrap();
+        std::fs::write(
+            t.join("telegram.json"),
+            r#"{"enabled":true,"botToken":"123:abc","allowFrom":["666"]}"#,
+        )
+        .unwrap();
+
+        assert!(boot_bridge_inputs(dir.path(), false).is_empty());
+
+        let inputs = boot_bridge_inputs(dir.path(), true);
+        assert_eq!(inputs.len(), 4);
+        assert!(matches!(inputs[0], ShellInput::LineConnect(_)));
+        assert!(matches!(inputs[1], ShellInput::TelegramConnect(_)));
+        assert!(matches!(inputs[2], ShellInput::MessengerConnect(_)));
+        assert!(matches!(inputs[3], ShellInput::PhoneHomeConnect(_)));
     }
 
     #[test]
@@ -5935,6 +6477,7 @@ mod tests {
             "PptxRead",
             "PdfCreate",
             "PdfRead",
+            "DocConvert",
         ] {
             assert!(
                 section.contains(name),
@@ -6238,10 +6781,12 @@ mod tests {
             crate::session::TurnUsage {
                 after: 2,
                 text: "[tokens: 10in/2out · 1s]".into(),
+                cost_usd: 0.0,
             },
             crate::session::TurnUsage {
                 after: 4,
                 text: "[tokens: 20in/4out · 2s]".into(),
+                cost_usd: 0.0,
             },
         ];
 
@@ -6279,6 +6824,7 @@ mod tests {
         session.turn_usage = vec![crate::session::TurnUsage {
             after: 9,
             text: "[tokens: 1in/1out · 0s]".into(),
+            cost_usd: 0.0,
         }];
         let display = DisplayMessage::from_session(&session);
         assert_eq!(display.len(), 2);

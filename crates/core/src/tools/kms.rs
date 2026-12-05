@@ -36,14 +36,28 @@ pub struct KmsReadTool;
 
 #[async_trait]
 impl Tool for KmsReadTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
     fn name(&self) -> &'static str {
         "KmsRead"
     }
 
     fn description(&self) -> &'static str {
-        "Read a single page from an attached knowledge base. Use after \
-         spotting a relevant entry in the KMS index that the user's \
-         question touches on."
+        "Read one file from an attached knowledge base. `kind: \"page\"` \
+         (default) reads a curated wiki page; `kind: \"source\"` reads the \
+         raw archived material under `sources/` that a page was built \
+         from — use it when a page cites a source you need the detail of, \
+         or when KmsSearch returns a `[source]` / `sources/…` hit. Source \
+         names may carry an extension (`spec.txt`); the bare stem also \
+         resolves. A page read ends with the notes that link TO it, so \
+         you can walk the graph backwards as well as forwards. \
+         `kind: \"index\"` needs no `page` and returns the base's whole \
+         page list with one-line summaries — the system prompt carries \
+         only each base's size and subject, so this is how you see \
+         everything it holds. Search first; read the index when you need \
+         the shape of the base rather than an answer from it."
     }
 
     fn input_schema(&self) -> Value {
@@ -51,20 +65,65 @@ impl Tool for KmsReadTool {
             "type": "object",
             "properties": {
                 "kms":  {"type": "string", "description": "KMS name (from the active list)"},
-                "page": {"type": "string", "description": "Page name (with or without .md)"}
+                "page": {"type": "string", "description": "Page name (with or without .md), or source file name when kind=source. Omit when kind=index or kind=schema."},
+                "kind": {"type": "string", "enum": ["page", "source", "index", "schema"], "description": "Which layer to read. Default \"page\". \"index\" lists every page and \"schema\" returns the base's page conventions; neither needs `page`."},
+                "section": {"type": "string", "description": "Read only the section under this heading (any part of the heading, case-insensitive). Works for pages and for markdown sources. Use after a long read came back cut."},
+                "full": {"type": "boolean", "description": "Return a long page whole instead of its first 16 KB plus an outline. Default false."},
+                "offset": {"type": "integer", "description": "kind=source only: byte offset to continue a long source from, as given in the previous read's trailer."}
             },
-            "required": ["kms", "page"]
+            "required": ["kms"]
         })
     }
 
     async fn call(&self, input: Value) -> Result<String> {
         let kms_name = req_str(&input, "kms")?;
-        let page = req_str(&input, "page")?;
+        let kind = input
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("page");
         let Some(kref) = crate::kms::resolve(kms_name) else {
             return Err(Error::Tool(format!(
                 "no KMS named '{kms_name}' (check /kms list)"
             )));
         };
+        // Prompts older than `kind: "index"` — dream, reconcile, a user's own
+        // copy of either — ask for the index as if it were a page. There is
+        // no such page, and the error sent them looking for one.
+        let asks_for_index = matches!(kind, "page" | "pages")
+            && input
+                .get("page")
+                .and_then(Value::as_str)
+                .map(|p| p.trim().trim_end_matches(".md"))
+                .is_some_and(|p| matches!(p, "index" | "_index"));
+        if matches!(kind, "index") || asks_for_index {
+            return Ok(crate::kms::full_index(&kref));
+        }
+        if matches!(kind, "schema") {
+            let schema = crate::kms::read_schema(&kref);
+            return Ok(if schema.trim().is_empty() {
+                format!("KMS '{}' has no SCHEMA.md.", kref.name)
+            } else {
+                schema
+            });
+        }
+        // `page` is required for everything except the index, and the
+        // schema can no longer say so — it is checked here instead.
+        let page = req_str(&input, "page")?;
+        if matches!(kind, "source" | "sources") {
+            let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let section = input
+                .get("section")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return read_source(&kref, page, offset, section);
+        }
+        if !matches!(kind, "page" | "pages") {
+            return Err(Error::Tool(format!(
+                "KmsRead: invalid kind '{kind}' — use \"page\", \"source\", \"index\" or \"schema\""
+            )));
+        }
         let path = kref.page_path(page)?;
         let body = std::fs::read_to_string(&path)
             .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
@@ -81,12 +140,214 @@ impl Tool for KmsReadTool {
         // "no verification record" hint rather than a date-based
         // alarm so existing user-curated content isn't shouted at.
         let warning = staleness_warning(&body);
-        Ok(match warning {
+        let full = input.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let section = input
+            .get("section")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let body = fit_page(&body, section, full)?;
+        let body = match warning {
             Some(w) => format!("{w}\n\n{body}"),
             None => body,
-        })
+        };
+        // Backlinks are computed per read and never stored (see
+        // `kms::backlink_map`), so the tool result is the only place the
+        // model can learn who points at this note.
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(page)
+            .to_string();
+        Ok(format!("{body}{}", backlink_footer(&kref, &stem)))
     }
 }
+
+/// What one `KmsRead` of a page may put into context. A page has no
+/// size limit on disk — the largest in the vault this was measured on is
+/// 48.7 KB, 1.3 KB under the point where the agent spills a tool result
+/// to a file — and most questions need one section of it.
+const PAGE_READ_MAX_BYTES: usize = 16 * 1024;
+
+/// Opens the trailer of a cut page read. `KmsWrite` refuses content that
+/// carries it: a page written back from a cut read is a page cut in half.
+const CUT_MARK: &str = "[cut:";
+
+/// After a tool changes a knowledge base. The owner's rule (2026-09-19):
+/// writing is fine, writing unannounced is not. A rule in the prompt is
+/// forgotten by the time the answer is composed; this is the last thing
+/// the model reads before composing it, and it reaches `/dream`, workflows
+/// and subagents too, which never see the chat prelude.
+const TELL_USER: &str = "\n[Tell the user in your reply that you changed the knowledge base: which page, and what changed, in a line each.]";
+
+/// Largest index a char boundary at or below `max`.
+fn floor_boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start();
+    let level = t.bytes().take_while(|b| *b == b'#').count();
+    ((1..=6).contains(&level) && t[level..].starts_with(' ')).then(|| (level, t[level..].trim()))
+}
+
+/// The whole page when it fits or was asked for whole; one section when
+/// one was named; otherwise the opening, cut at a line, followed by the
+/// page's own outline so the next read can name what it wants.
+fn fit_page(body: &str, section: Option<&str>, full: bool) -> Result<String> {
+    if let Some(want) = section {
+        let want = crate::kms::fold_for_compare(want);
+        let lines: Vec<&str> = body.lines().collect();
+        let start = lines.iter().position(|l| {
+            heading(l).is_some_and(|(_, t)| crate::kms::fold_for_compare(t).contains(&want))
+        });
+        let Some(start) = start else {
+            let have: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| heading(l).map(|h| h.1))
+                .collect();
+            return Err(Error::Tool(format!(
+                "no section matching '{}' — this page has: {}",
+                section.unwrap_or_default(),
+                if have.is_empty() {
+                    "(no headings)".into()
+                } else {
+                    have.join(" · ")
+                }
+            )));
+        };
+        let level = heading(lines[start]).map(|h| h.0).unwrap_or(1);
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| heading(l).is_some_and(|(lv, _)| lv <= level))
+            .map(|i| start + 1 + i)
+            .unwrap_or(lines.len());
+        let text = lines[start..end].join("\n");
+        let cut = floor_boundary(&text, PAGE_READ_MAX_BYTES * 2);
+        return Ok(text[..cut].to_string());
+    }
+    if full || body.len() <= PAGE_READ_MAX_BYTES {
+        return Ok(body.to_string());
+    }
+    let mut cut = floor_boundary(body, PAGE_READ_MAX_BYTES);
+    if let Some(nl) = body[..cut].rfind('\n') {
+        cut = nl;
+    }
+    let outline: Vec<String> = body[cut..]
+        .lines()
+        .filter_map(heading)
+        .map(|(lv, t)| format!("{}- {t}", "  ".repeat(lv.saturating_sub(1))))
+        .collect();
+    let mut out = format!(
+        "{}\n\n{CUT_MARK} first {} KB of {} KB shown. Read one part with `section: \"<heading>\"`, \
+         or everything with `full: true`. This is NOT the whole page: never KmsWrite a page \
+         back from a cut read — read it with `full: true` first.",
+        &body[..cut],
+        cut / 1024,
+        body.len() / 1024
+    );
+    if outline.is_empty() {
+        out.push(']');
+    } else {
+        out.push_str(&format!(" Sections not shown:\n{}\n]", outline.join("\n")));
+    }
+    Ok(out)
+}
+
+/// Notes linking to `stem`, as a trailing line on a `KmsRead` result.
+/// Empty when nothing links here, so an isolated note costs nothing.
+fn backlink_footer(kref: &crate::kms::KmsRef, stem: &str) -> String {
+    const SHOWN: usize = 30;
+    let links = crate::kms::backlink_map(kref)
+        .remove(stem)
+        .unwrap_or_default();
+    if links.is_empty() {
+        return String::new();
+    }
+    let total = links.len();
+    let shown: Vec<String> = links
+        .iter()
+        .take(SHOWN)
+        .map(|(slug, title)| {
+            if title == slug {
+                format!("[[{slug}]]")
+            } else {
+                format!("[[{slug}|{title}]]")
+            }
+        })
+        .collect();
+    let more = if total > SHOWN {
+        format!(" · +{} more", total - SHOWN)
+    } else {
+        String::new()
+    };
+    format!(
+        "\n\n---\nLinked from ({total}): {}{more}",
+        shown.join(" · ")
+    )
+}
+
+/// Read a file out of `sources/`. Raw archived material is unbounded
+/// in size (an ingested log, a PDF text dump), so the read is capped
+/// and a truncation notice is prepended — the model gets the head of
+/// the document plus an explicit instruction on how to reach the rest,
+/// rather than a silently-clipped body it will treat as complete.
+fn read_source(
+    kref: &crate::kms::KmsRef,
+    name: &str,
+    offset: usize,
+    section: Option<&str>,
+) -> Result<String> {
+    let path = crate::kms::source_path(kref, name)?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Tool(format!("read {}: {e}", path.display())))?;
+    let file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    let header = format!("[source: sources/{file} — raw archived material, not curated]\n\n");
+    // An ingested document is markdown as often as not, and a model that
+    // has just learned `section:` from a cut page uses it here too. It was
+    // ignored, so two reads asking for two sections each came back as the
+    // same first 16 KB. A source with no such heading says so, with the
+    // headings it does have, instead of answering a different question.
+    if let Some(want) = section {
+        return Ok(format!("{header}{}", fit_page(&raw, Some(want), false)?));
+    }
+    if offset == 0 && raw.len() <= SOURCE_READ_MAX_BYTES {
+        return Ok(format!("{header}{raw}"));
+    }
+    // A model echoes the offset it was given, but nothing makes it land on
+    // a character: round up rather than slice through one.
+    let mut start = offset.min(raw.len());
+    while start < raw.len() && !raw.is_char_boundary(start) {
+        start += 1;
+    }
+    let end = start + floor_boundary(&raw[start..], SOURCE_READ_MAX_BYTES);
+    let rest = if end < raw.len() {
+        format!(
+            " Continue with `offset: {end}`, or go straight to the part you need with \
+             KmsSearch(kms, pattern: \"<term>\", scope: \"sources\")."
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "{header}[bytes {start}–{end} of {}.{rest}]\n\n{}",
+        raw.len(),
+        &raw[start..end],
+    ))
+}
+
+/// Cap for a single `KmsRead(kind: "source")`. Sits under the agent
+/// loop's `TOOL_RESULT_CONTEXT_LIMIT` (50 KB) so a source read lands
+/// in context whole instead of being spilled to disk with only a
+/// preview left behind.
+const SOURCE_READ_MAX_BYTES: usize = 16 * 1024;
 
 /// Inspect a page's frontmatter and return a one-line `[note: …]`
 /// banner if it looks stale or unverified. `verified: YYYY-MM-DD`
@@ -101,7 +362,16 @@ fn staleness_warning(body: &str) -> Option<String> {
     if fm.is_empty() {
         return None;
     }
+    // A research note is checked claim by claim as it is written. Ones
+    // from before that was recorded as `verified:` say so with `claims:`,
+    // and telling the model to distrust them contradicts the prompt that
+    // calls the base authoritative — on every read of every such page.
+    let checked_on_write = fm
+        .get("claims")
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
     match fm.get("verified") {
+        None if checked_on_write => None,
         None => Some(
             "[note: this page has no `verified:` frontmatter — provenance is best-effort, treat factual claims with caution]"
                 .to_string(),
@@ -146,21 +416,34 @@ pub struct KmsSearchTool;
 
 #[async_trait]
 impl Tool for KmsSearchTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
     fn name(&self) -> &'static str {
         "KmsSearch"
     }
 
     fn description(&self) -> &'static str {
-        "Search one knowledge base. Two modes, exactly one of which \
+        "Search one knowledge base across BOTH layers — curated `pages/` \
+         and raw archived `sources/`. Two modes, exactly one of which \
          must be provided:\n\
-         - `query`: natural-language BM25 search across page title \
-         (×4 boost), topic (×2), and body. Returns ranked hits with \
-         snippet previews. Optional `tags` / `category` filters narrow \
-         the candidate set. Requires the `kms_search_index` feature \
-         build; falls back to regex with an advisory when unavailable.\n\
-         - `pattern`: regex grep across page bodies, returns matching \
-         lines as `page:line:text`. Use for exact-shape lookups (find \
-         a specific TODO marker, function name, error code)."
+         - `query`: ranked BM25 search across title, slug and aliases (×4 \
+         boost), topic (×2), and body. The default — use it first. Words \
+         match in any script; Thai, Chinese and Japanese match on any part \
+         of a word, as written. Returns ranked hits marked `[page]` or \
+         `[source]` with snippet previews. Optional `tags` / `category` \
+         filters narrow the candidate set. Requires the `kms_search_index` \
+         feature build; falls back to regex with an advisory when \
+         unavailable.\n\
+         - `pattern`: case-insensitive regex grep, returns matching lines as \
+         `pages/<stem>:line:text` or `sources/<file>:line:text`. Use for \
+         exact-shape lookups (a TODO marker, function name, error code, a \
+         regex). Output is budgeted; files past the budget are listed by name \
+         with their match counts.\n\
+         Follow a `[source]` / `sources/…` hit with \
+         `KmsRead(kind: \"source\", page: \"<stem>\")`. Use `scope` to \
+         restrict a search to one layer; the default searches both."
     }
 
     fn input_schema(&self) -> Value {
@@ -170,6 +453,7 @@ impl Tool for KmsSearchTool {
                 "kms":      {"type": "string", "description": "KMS name (see /kms list)"},
                 "query":    {"type": "string", "description": "Natural-language search query (BM25). Mutually exclusive with `pattern`."},
                 "pattern":  {"type": "string", "description": "Regex pattern (line grep). Mutually exclusive with `query`."},
+                "scope":    {"type": "string", "enum": ["all", "pages", "sources"], "description": "Which layer to search. `all` (default) covers curated pages AND raw archived sources; `pages` = curated only; `sources` = raw archive only."},
                 "tags":     {"type": "array", "items": {"type": "string"}, "description": "Optional: limit `query` results to pages tagged with ANY of these. Ignored for `pattern`."},
                 "category": {"type": "string", "description": "Optional: limit `query` results to pages whose frontmatter `category:` matches exactly."},
                 "limit":    {"type": "integer", "description": "Max hits for `query` (default 10, capped at 50)."}
@@ -188,6 +472,7 @@ impl Tool for KmsSearchTool {
 
         let query = input.get("query").and_then(|v| v.as_str()).map(str::trim);
         let pattern = input.get("pattern").and_then(|v| v.as_str()).map(str::trim);
+        let scope = SearchScope::parse(input.get("scope").and_then(|v| v.as_str()))?;
         match (
             query.filter(|s| !s.is_empty()),
             pattern.filter(|s| !s.is_empty()),
@@ -201,61 +486,436 @@ impl Tool for KmsSearchTool {
                 "KmsSearch: provide either `query` (BM25 ranked) or `pattern` (regex line grep)"
                     .into(),
             )),
-            (Some(q), None) => kms_search_query_path(&kref, kms_name, q, &input),
-            (None, Some(p)) => kms_search_pattern_path(&kref, kms_name, p),
+            (Some(q), None) => kms_search_query_path(&kref, kms_name, q, &input, scope),
+            (None, Some(p)) => kms_search_pattern_scoped(&kref, kms_name, p, scope),
         }
     }
 }
 
-/// Existing regex line-grep path — byte-identical to pre-Tier-2
-/// behaviour for scripts memoising the `page:line:text` format.
+/// Which layer a search covers. `sources/` used to be unreachable from
+/// every search path — regex walked `pages/` only and the BM25 index
+/// never saw a source document — so anything `/kms ingest` archived
+/// was undiscoverable by the model that was supposed to use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchScope {
+    Pages,
+    Sources,
+    All,
+}
+
+impl SearchScope {
+    fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).unwrap_or("all") {
+            "" | "all" | "both" => Ok(SearchScope::All),
+            "pages" | "page" => Ok(SearchScope::Pages),
+            "sources" | "source" => Ok(SearchScope::Sources),
+            other => Err(Error::Tool(format!(
+                "KmsSearch: invalid scope '{other}' — use \"pages\", \"sources\", or \"all\""
+            ))),
+        }
+    }
+
+    fn covers_pages(self) -> bool {
+        matches!(self, SearchScope::Pages | SearchScope::All)
+    }
+
+    fn covers_sources(self) -> bool {
+        matches!(self, SearchScope::Sources | SearchScope::All)
+    }
+}
+
+/// Max matching lines returned per file, so one pathological page
+/// (a log ingested as a source, a table of every SKU) can't crowd
+/// every other file out of the result.
+const PATTERN_MATCHES_PER_FILE: usize = 12;
+/// Max matching lines returned overall. The pre-fix path was
+/// unbounded — a `pattern: "."` against a KMS holding an ingested
+/// PDF returned the whole corpus into the model's context.
+const PATTERN_MATCHES_TOTAL: usize = 200;
+/// Matching lines longer than this many **bytes** are trimmed around the
+/// match. It was a character count, which for Thai is three times the
+/// bytes: 200 hits × 300 Thai characters came to 106 KB on a 39-page
+/// base, past the tool-result spill limit.
+const PATTERN_LINE_MAX: usize = 300;
+/// Byte budget for the matching lines of one search. Past it the search
+/// keeps going but reports only *which files* still match, so a page is
+/// never hidden by the pages that sort before it.
+const PATTERN_BYTES_TOTAL: usize = 8 * 1024;
+/// How many over-budget files are named before the rest are counted.
+const PATTERN_OVERFLOW_NAMES: usize = 60;
+
+/// Regex line-grep across `pages/` and (new) `sources/`. Hits are
+/// prefixed with their layer — `pages/<stem>:<line>:<text>` /
+/// `sources/<stem>.<ext>:<line>:<text>` — so the model can tell a
+/// curated page from raw archived material and knows which
+/// `KmsRead(kind:)` to follow up with.
 fn kms_search_pattern_path(
     kref: &crate::kms::KmsRef,
     kms_name: &str,
     pattern: &str,
 ) -> Result<String> {
-    let re = Regex::new(pattern).map_err(|e| Error::Tool(format!("regex: {e}")))?;
-    let pages_dir = kref.pages_dir();
-    // Refuse to walk if `pages/` itself is a symlink. Entry-level
-    // symlink filtering below can't save us from a `pages -> /etc`
-    // symlink because /etc's contents aren't themselves symlinks.
-    if let Ok(md) = std::fs::symlink_metadata(&pages_dir) {
-        if md.file_type().is_symlink() {
-            return Err(Error::Tool(format!(
-                "kms '{kms_name}' has a symlinked pages/ directory — refusing to read"
-            )));
-        }
-    }
-    let Ok(entries) = std::fs::read_dir(&pages_dir) else {
-        return Ok(String::new());
-    };
-    let mut results: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        // Skip symlinks to prevent `ln -s ~/.ssh/id_rsa pages/leak.md`
-        // style exfiltration via grep.
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if !path.extension().map(|e| e == "md").unwrap_or(false) {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            continue;
+    kms_search_pattern_scoped(kref, kms_name, pattern, SearchScope::All)
+}
+
+fn kms_search_pattern_scoped(
+    kref: &crate::kms::KmsRef,
+    kms_name: &str,
+    pattern: &str,
+    scope: SearchScope,
+) -> Result<String> {
+    // Case-insensitive: this is how a knowledge base gets looked up, and
+    // `(?-i)` is there for the rare exact-case search. A pattern that is
+    // not valid regex — a title with a parenthesis, `C++` — is searched
+    // literally rather than refused.
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .or_else(|_| {
+            regex::RegexBuilder::new(&regex::escape(pattern))
+                .case_insensitive(true)
+                .build()
+        })
+        .map_err(|e| Error::Tool(format!("regex: {e}")))?;
+
+    // (sort_key, rendered_line) so output orders by layer → stem →
+    // line NUMBER. The old code sorted the rendered strings, which
+    // put line 10 before line 2 inside the same page.
+    let mut results: Vec<((u8, String, usize), String)> = Vec::new();
+    let mut total = 0usize;
+    let mut truncated_files: Vec<String> = Vec::new();
+    let mut capped = false;
+    let mut bytes = 0usize;
+    // (file, matching lines not shown) once the budget is spent.
+    let mut overflow: Vec<(String, usize)> = Vec::new();
+
+    let mut scan = |label: &str,
+                    layer: u8,
+                    sort_stem: String,
+                    path: &std::path::Path,
+                    results: &mut Vec<((u8, String, usize), String)>,
+                    total: &mut usize|
+     -> bool {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return true;
         };
-        let page_name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let mut per_file = 0usize;
+        let mut unshown = 0usize;
         for (i, line) in contents.lines().enumerate() {
-            if re.is_match(line) {
-                results.push(format!("{}:{}:{}", page_name, i + 1, line));
+            if !re.is_match(line) {
+                continue;
+            }
+            if per_file >= PATTERN_MATCHES_PER_FILE {
+                truncated_files.push(label.to_string());
+                return true;
+            }
+            // Out of room: keep scanning, but only count. Stopping here
+            // used to hide every file that sorts after the cut-off, and
+            // with the page list gone from the system prompt a hidden
+            // match is a page the model never learns exists.
+            if *total >= PATTERN_MATCHES_TOTAL || bytes >= PATTERN_BYTES_TOTAL {
+                unshown += 1;
+                continue;
+            }
+            let rendered = format!("{label}:{}:{}", i + 1, trim_match_line(line, &re));
+            bytes += rendered.len() + 1;
+            results.push(((layer, sort_stem.clone(), i + 1), rendered));
+            per_file += 1;
+            *total += 1;
+        }
+        if unshown > 0 {
+            overflow.push((label.to_string(), unshown));
+        }
+        true
+    };
+
+    if scope.covers_pages() {
+        let pages_dir = kref.pages_dir();
+        // Refuse to walk if `pages/` itself is a symlink. Entry-level
+        // symlink filtering below can't save us from a `pages -> /etc`
+        // symlink because /etc's contents aren't themselves symlinks.
+        if let Ok(md) = std::fs::symlink_metadata(&pages_dir) {
+            if md.file_type().is_symlink() {
+                return Err(Error::Tool(format!(
+                    "kms '{kms_name}' has a symlinked pages/ directory — refusing to read"
+                )));
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&pages_dir) {
+            let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                // Skip symlinks to prevent `ln -s ~/.ssh/id_rsa
+                // pages/leak.md` style exfiltration via grep.
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.extension().map(|e| e == "md").unwrap_or(false) {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                paths.push((stem, path));
+            }
+            paths.sort();
+            for (stem, path) in paths {
+                if !scan(
+                    &format!("pages/{stem}"),
+                    0,
+                    stem.clone(),
+                    &path,
+                    &mut results,
+                    &mut total,
+                ) {
+                    capped = true;
+                    break;
+                }
             }
         }
     }
-    results.sort();
-    Ok(results.join("\n"))
+
+    if !capped && scope.covers_sources() {
+        let sources_dir = kref.sources_dir();
+        if let Ok(md) = std::fs::symlink_metadata(&sources_dir) {
+            if md.file_type().is_symlink() {
+                return Err(Error::Tool(format!(
+                    "kms '{kms_name}' has a symlinked sources/ directory — refusing to read"
+                )));
+            }
+        }
+        for src in crate::kms::list_sources(kref) {
+            let path = sources_dir.join(src.file_name());
+            if !scan(
+                &format!("sources/{}", src.file_name()),
+                1,
+                src.stem.clone(),
+                &path,
+                &mut results,
+                &mut total,
+            ) {
+                capped = true;
+                break;
+            }
+        }
+    }
+
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<String> = results.into_iter().map(|(_, line)| line).collect();
+    truncated_files.sort();
+    truncated_files.dedup();
+    if !truncated_files.is_empty() {
+        out.push(format!(
+            "\n[{} file(s) had more than {PATTERN_MATCHES_PER_FILE} matches — showing the first {PATTERN_MATCHES_PER_FILE} of each: {}]",
+            truncated_files.len(),
+            truncated_files.join(", "),
+        ));
+    }
+    if capped {
+        out.push(format!(
+            "[result cap {PATTERN_MATCHES_TOTAL} reached — narrow the pattern or set scope: \"pages\"]"
+        ));
+    }
+    if !overflow.is_empty() {
+        let more: usize = overflow.iter().map(|(_, n)| n).sum();
+        let mut names: Vec<String> = overflow
+            .iter()
+            .take(PATTERN_OVERFLOW_NAMES)
+            .map(|(label, n)| format!("{label} ({n})"))
+            .collect();
+        if overflow.len() > PATTERN_OVERFLOW_NAMES {
+            names.push(format!(
+                "… and {} more file(s)",
+                overflow.len() - PATTERN_OVERFLOW_NAMES
+            ));
+        }
+        out.push(format!(
+            "\n[output budget reached — {more} more matching line(s) not shown, in: {}. \
+             Read those files, or narrow the pattern / set scope: \"pages\".]",
+            names.join(", ")
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Keep a matching line readable in tool output: a line under the cap
+/// passes through unchanged, a longer one is windowed around the first
+/// match so the interesting part survives instead of the first 300
+/// bytes of a minified blob.
+fn trim_match_line(line: &str, re: &Regex) -> String {
+    let line = line.trim_end();
+    if line.len() <= PATTERN_LINE_MAX {
+        return line.to_string();
+    }
+    let hit = re.find(line).map(|m| m.start()).unwrap_or(0);
+    // A byte window around the match, each end walked back to a
+    // character boundary — a Thai character is three bytes and a window
+    // edge lands inside one two times in three.
+    let mut start = hit.saturating_sub(PATTERN_LINE_MAX / 2);
+    while !line.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + PATTERN_LINE_MAX).min(line.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lead = if start > 0 { "…" } else { "" };
+    let tail = if end < line.len() { "…" } else { "" };
+    format!("{lead}{}{tail}", &line[start..end])
+}
+
+/// One result row for the KMS sidebar's search box.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UiHit {
+    /// `"page"` or `"source"`.
+    pub kind: &'static str,
+    /// What the viewer opens: the page stem, or the source's stem.
+    pub name: String,
+    /// The file as it is on disk, for display (`spec.txt`).
+    pub file: String,
+    pub title: String,
+    /// The line that matched, windowed around the match — not the page's
+    /// opening line, which says nothing about why this page came back.
+    pub snippet: String,
+}
+
+/// Search one KMS for the sidebar. Ranked when this build has the index;
+/// a literal scan otherwise, or when the index cannot be used — the box
+/// must never be the thing that says "search is unavailable". The second
+/// value is a note for the UI when the results are degraded.
+pub fn ui_search(
+    kref: &crate::kms::KmsRef,
+    query: &str,
+    limit: usize,
+) -> (Vec<UiHit>, Option<String>) {
+    let query = query.trim();
+    if query.chars().count() < 2 {
+        return (Vec::new(), None);
+    }
+    let limit = limit.clamp(1, 50);
+    // Any of the query's words, literally, for picking the line to show.
+    let words: Vec<String> = query.split_whitespace().map(regex::escape).collect();
+    let line_re =
+        regex::RegexBuilder::new(&format!("{}|{}", regex::escape(query), words.join("|")))
+            .case_insensitive(true)
+            .build()
+            .ok();
+    let path_of = |kind: &str, file: &str| match kind {
+        "page" => kref.pages_dir().join(format!("{file}.md")),
+        _ => kref.sources_dir().join(file),
+    };
+    let snippet_for = |kind: &str, file: &str, fallback: &str| -> String {
+        let Some(re) = line_re.as_ref() else {
+            return fallback.to_string();
+        };
+        std::fs::read_to_string(path_of(kind, file))
+            .ok()
+            .and_then(|raw| {
+                let (_, body) = crate::kms::parse_frontmatter(&raw);
+                body.lines()
+                    .map(str::trim)
+                    .find(|l| !l.starts_with('#') && re.is_match(l))
+                    .map(|l| trim_match_line(l, re))
+            })
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let stem_of = |file: &str| {
+        file.rsplit_once('.')
+            .map(|(s, _)| s.to_string())
+            .unwrap_or_else(|| file.to_string())
+    };
+
+    // A block, because `#[cfg]` is only stable on a statement, not on an
+    // `if` expression.
+    #[cfg(feature = "kms_search_index")]
+    {
+        let ranked = if kref.read_only() {
+            // A shared KMS is mounted read-only; its index cannot be built.
+            Err(crate::kms_search_index::IndexError::Busy)
+        } else {
+            crate::kms_search_index::ensure_fresh(&kref.root).and_then(|fresh| {
+                let idx = crate::kms_search_index::get_or_open(&kref.root)?;
+                Ok((fresh, idx.search(query, &[], None, limit)?))
+            })
+        };
+        if let Ok((fresh, found)) = ranked {
+            let hits = found
+                .into_iter()
+                .map(|h| {
+                    let kind = h.kind.as_str();
+                    let name = match h.kind {
+                        crate::kms_search_index::DocKind::Page => h.page.clone(),
+                        crate::kms_search_index::DocKind::Source => stem_of(&h.page),
+                    };
+                    UiHit {
+                        kind,
+                        snippet: snippet_for(kind, &h.page, &h.snippet_preview),
+                        title: h.title.unwrap_or_else(|| name.clone()),
+                        name,
+                        file: h.page,
+                    }
+                })
+                .collect();
+            let note = fresh
+                .busy
+                .then(|| "another thClaws process is updating the index — the newest edits may be missing".to_string());
+            return (hits, note);
+        }
+    }
+
+    // Literal scan: every file containing the whole query, most matches first.
+    let Some(re) = regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+        .ok()
+    else {
+        return (Vec::new(), None);
+    };
+    let mut scored: Vec<(usize, UiHit)> = Vec::new();
+    let mut scan = |kind: &'static str, file: String, path: std::path::PathBuf| {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let count = re.find_iter(&raw).count();
+        if count == 0 {
+            return;
+        }
+        let (fm, _) = crate::kms::parse_frontmatter(&raw);
+        let name = if kind == "page" {
+            file.clone()
+        } else {
+            stem_of(&file)
+        };
+        scored.push((
+            count,
+            UiHit {
+                kind,
+                title: fm
+                    .get("title")
+                    .map(|t| t.trim().trim_matches('"').to_string())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| name.clone()),
+                snippet: snippet_for(kind, &file, ""),
+                name,
+                file,
+            },
+        ));
+    };
+    if let Some(listing) = crate::kms::browse(&kref.name) {
+        for p in listing.pages {
+            let path = kref.pages_dir().join(format!("{}.md", p.name));
+            scan("page", p.name, path);
+        }
+    }
+    for src in crate::kms::list_sources(kref) {
+        let file = src.file_name();
+        let path = kref.sources_dir().join(&file);
+        scan("source", file, path);
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    let hits = scored.into_iter().take(limit).map(|(_, h)| h).collect();
+    (hits, Some("unranked — literal matches only".to_string()))
 }
 
 /// BM25 path — only available when the `kms_search_index` Cargo
@@ -269,13 +929,14 @@ fn kms_search_query_path(
     _kms_name: &str,
     query: &str,
     input: &Value,
+    scope: SearchScope,
 ) -> Result<String> {
     // dev-plan/41: a shared KMS is mounted read-only, so the BM25 index
     // (written under `<root>/.index`) can't be built there — auto-rebuild
     // would EROFS. Fall back to a read-only literal line-grep so `query:`
     // still works on shared KMSes (degraded: no ranking, but no writes).
     if kref.read_only() {
-        return kms_search_pattern_path(kref, _kms_name, &regex::escape(query));
+        return kms_search_pattern_scoped(kref, _kms_name, &regex::escape(query), scope);
     }
 
     // Parse optional filters.
@@ -300,36 +961,40 @@ fn kms_search_query_path(
         .map(|n| n as usize)
         .unwrap_or(10);
 
-    // Auto-build-on-stale (Tier 3.A): if the manifest is missing or
-    // its index_version doesn't match the current binary, do a full
-    // rebuild from disk before serving. Cheap on first-touch
-    // (single rebuild per KMS per binary version); transparent on
-    // steady state (manifest hit → no rebuild).
-    let index_dir = kref.root.join(".index");
-    let needs_build = match read_manifest(&index_dir) {
-        Some(m) => m.index_version != crate::kms_search_index::INDEX_VERSION,
-        None => !index_dir.join("meta.json").exists(),
-    };
+    // Bring the index up to date with the disk first: a rebuild when it
+    // is from another index version (or has no manifest at all), otherwise
+    // only the files whose mtime or size changed — which is what makes a
+    // page edited in Obsidian findable. If the index cannot be used at all
+    // the search still answers, by literal grep, and says so.
     let mut advisory = String::new();
-    if needs_build {
-        match crate::kms_search_index::full_rebuild(&kref.root) {
-            Ok(n) => {
-                write_manifest(&index_dir);
-                advisory = format!("[index rebuilt — {n} page(s) indexed]\n\n");
+    match crate::kms_search_index::ensure_fresh(&kref.root) {
+        Ok(f) => {
+            if let Some(n) = f.rebuilt {
+                advisory = format!("[index rebuilt — {n} document(s) indexed]\n\n");
+            } else if f.busy {
+                advisory = "[another thClaws process is writing this index — results may miss \
+                            the latest edits]\n\n"
+                    .to_string();
             }
-            Err(e) => {
-                return Err(Error::Tool(format!(
-                    "KmsSearch: index rebuild failed: {e}\nFall back to `pattern:` or run /kms reindex"
-                )));
-            }
+        }
+        Err(e) => {
+            let grep = kms_search_pattern_scoped(kref, _kms_name, &regex::escape(query), scope)?;
+            return Ok(format!(
+                "[ranked search unavailable ({e}) — literal matches instead; /kms reindex to repair]\n\n{grep}"
+            ));
         }
     }
 
     let idx = crate::kms_search_index::get_or_open(&kref.root)
         .map_err(|e| Error::Tool(format!("KmsSearch: open index: {e}")))?;
     let cat_ref = category.filter(|s| !s.is_empty());
+    let kind_filter = match scope {
+        SearchScope::All => None,
+        SearchScope::Pages => Some(crate::kms_search_index::DocKind::Page),
+        SearchScope::Sources => Some(crate::kms_search_index::DocKind::Source),
+    };
     let hits = idx
-        .search(query, &tags, cat_ref, limit)
+        .search_scoped(query, &tags, cat_ref, limit, kind_filter)
         .map_err(|e| Error::Tool(format!("KmsSearch: query: {e}")))?;
 
     Ok(format_hits(&advisory, &hits))
@@ -341,6 +1006,7 @@ fn kms_search_query_path(
     _kms_name: &str,
     _query: &str,
     _input: &Value,
+    _scope: SearchScope,
 ) -> Result<String> {
     Err(Error::Tool(
         "KmsSearch `query:` requires the kms_search_index feature; \
@@ -416,7 +1082,7 @@ pub fn run_slash_search(name: &str, query: &str, is_pattern: bool) -> String {
                 "kms": kref.name,
                 "query": query,
             });
-            match kms_search_query_path(kref, &kref.name, query, &input) {
+            match kms_search_query_path(kref, &kref.name, query, &input, SearchScope::All) {
                 Ok(s) => s,
                 Err(e) => format!("(error: {e})"),
             }
@@ -430,6 +1096,9 @@ pub fn run_slash_search(name: &str, query: &str, is_pattern: bool) -> String {
 }
 
 #[cfg(feature = "kms_search_index")]
+const HITS_BYTES_TOTAL: usize = 12 * 1024;
+
+#[cfg(feature = "kms_search_index")]
 fn format_hits(advisory: &str, hits: &[crate::kms_search_index::SearchHit]) -> String {
     if hits.is_empty() {
         return format!(
@@ -439,10 +1108,31 @@ fn format_hits(advisory: &str, hits: &[crate::kms_search_index::SearchHit]) -> S
     let mut out = String::new();
     out.push_str(advisory);
     for (i, h) in hits.iter().enumerate() {
+        // Measured in bytes: a Thai preview is three per character, so a
+        // count of hits says little about what lands in context.
+        if out.len() > HITS_BYTES_TOTAL {
+            out.push_str(&format!(
+                "\n… {} more hit(s) not shown — narrow the query.\n",
+                hits.len() - i
+            ));
+            break;
+        }
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("[score {:.2}] page: {}\n", h.score, h.page));
+        // The layer is load-bearing for the follow-up read: a `page`
+        // hit is `KmsRead(page: …)`, a `source` hit needs
+        // `KmsRead(kind: "source", page: …)` — and the name carries
+        // its extension.
+        match h.kind {
+            crate::kms_search_index::DocKind::Page => {
+                out.push_str(&format!("[score {:.2}] page: {}\n", h.score, h.page))
+            }
+            crate::kms_search_index::DocKind::Source => out.push_str(&format!(
+                "[score {:.2}] source: {}  (read with KmsRead kind:\"source\")\n",
+                h.score, h.page
+            )),
+        }
         if let Some(title) = &h.title {
             out.push_str(&format!("  title: {title}\n"));
         }
@@ -460,36 +1150,6 @@ fn format_hits(advisory: &str, hits: &[crate::kms_search_index::SearchHit]) -> S
 /// index. Lives at `<kms_root>/.index/manifest.json`. Read on every
 /// query to decide whether to auto-rebuild; written after every
 /// full_rebuild.
-#[cfg(feature = "kms_search_index")]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IndexManifest {
-    index_version: u32,
-    /// Unix seconds (i64 for serde compat; never negative in practice).
-    last_full_rebuild_at: i64,
-}
-
-#[cfg(feature = "kms_search_index")]
-fn read_manifest(index_dir: &std::path::Path) -> Option<IndexManifest> {
-    let path = index_dir.join("manifest.json");
-    let raw = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-#[cfg(feature = "kms_search_index")]
-fn write_manifest(index_dir: &std::path::Path) {
-    let _ = std::fs::create_dir_all(index_dir);
-    let manifest = IndexManifest {
-        index_version: crate::kms_search_index::INDEX_VERSION,
-        last_full_rebuild_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
-        let _ = std::fs::write(index_dir.join("manifest.json"), json);
-    }
-}
-
 /// M6.25 BUG #1: write a KMS page. Create-or-replace; if the content
 /// includes YAML frontmatter (`---\n...\n---\n`), it's preserved and
 /// `updated:` is bumped to today. New pages get `created:` stamped.
@@ -531,13 +1191,12 @@ impl Tool for KmsWriteTool {
          verification record]` banner.\n\
          \n\
          `created:` / `updated:` are auto-stamped. The tool injects a \
-         canonical `# {title}\\nDescription: {topic}\\n---` block before \
-         the body so every page has a uniform header — DO NOT include \
-         that block yourself (it will be added automatically). If you \
-         intentionally want a different leading heading, write your own \
-         `# heading` as the body's first line and the tool will respect \
-         it. Missing `title:` falls back to the page filename; missing \
-         `topic:` skips the Description line."
+         `# {title}` heading before the body so every page has a \
+         uniform header — DO NOT write that heading yourself (it will \
+         be added automatically). If you intentionally want a different \
+         leading heading, write your own `# heading` as the body's \
+         first line and the tool will respect it. Missing `title:` \
+         falls back to the page filename."
     }
 
     fn input_schema(&self) -> Value {
@@ -546,7 +1205,7 @@ impl Tool for KmsWriteTool {
             "properties": {
                 "kms":     {"type": "string", "description": "KMS name (from the active list)"},
                 "page":    {"type": "string", "description": "Page name (with or without .md). No path separators."},
-                "content": {"type": "string", "description": "Full page content. Include YAML frontmatter with `title:`, `topic:`, AND `sources:` at the top; the body follows below. The tool auto-injects `# {title}\\nDescription: {topic}\\n---` before the body."}
+                "content": {"type": "string", "description": "Full page content. Include YAML frontmatter with `title:`, `topic:`, AND `sources:` at the top; the body follows below. The tool auto-injects a `# {title}` heading before the body."}
             },
             "required": ["kms", "page", "content"]
         })
@@ -578,12 +1237,36 @@ impl Tool for KmsWriteTool {
         // The `KmsRead` staleness banner is the second layer of the
         // same enforcement.
         let provenance_warning = check_provenance(content);
+        if content.contains(CUT_MARK) && content.contains("KB shown.") {
+            return Err(Error::Tool(
+                "this content carries the trailer of a cut KmsRead, so it is not the whole page. \
+                 Read the page with `full: true`, then write."
+                    .into(),
+            ));
+        }
+        let before = kref
+            .page_path(page)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
         let path = crate::kms::write_page(&kref, page, content)?;
-        let base = format!("wrote {} ({} bytes)", path.display(), content.len());
-        Ok(match provenance_warning {
-            Some(w) => format!("{base}\nwarning: {w}"),
-            None => base,
-        })
+        let mut base = format!("wrote {} ({} bytes)", path.display(), content.len());
+        // A rewrite from a partial read looks exactly like this. It can
+        // also be a real condensation, so it is said, not refused.
+        if before > PAGE_READ_MAX_BYTES && content.len() < before / 2 {
+            base.push_str(&format!(
+                "\nwarning: this replaced a {} KB page with {} KB. If you did not mean to drop \
+                 most of it, you wrote from a partial read — tell the user.",
+                before / 1024,
+                content.len() / 1024
+            ));
+        }
+        if let Some(w) = provenance_warning {
+            base.push_str(&format!("\nwarning: {w}"));
+        }
+        base.push_str(TELL_USER);
+        Ok(base)
     }
 }
 
@@ -595,6 +1278,10 @@ pub struct KmsWriteSourceTool;
 
 #[async_trait]
 impl Tool for KmsWriteSourceTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
     fn name(&self) -> &'static str {
         "KmsWriteSource"
     }
@@ -693,6 +1380,10 @@ pub struct KmsAppendTool;
 
 #[async_trait]
 impl Tool for KmsAppendTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
     fn name(&self) -> &'static str {
         "KmsAppend"
     }
@@ -735,9 +1426,80 @@ impl Tool for KmsAppendTool {
         deny_if_read_only(&kref)?;
         let path = crate::kms::append_to_page(&kref, page, content)?;
         Ok(format!(
-            "appended {} bytes to {}",
+            "appended {} bytes to {}{TELL_USER}",
             content.len(),
             path.display()
+        ))
+    }
+}
+
+/// Change part of a page without resending the rest of it.
+pub struct KmsEditTool;
+
+#[async_trait]
+impl Tool for KmsEditTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
+    fn name(&self) -> &'static str {
+        "KmsEdit"
+    }
+
+    fn description(&self) -> &'static str {
+        "Replace one exact span of text in a knowledge-base page, leaving the rest \
+         untouched. Use it for any change smaller than the page: a corrected figure, \
+         a fixed typo, one rewritten paragraph, an entry added to or removed from \
+         `sources:` in the frontmatter. Prefer it to KmsWrite — it costs the span, \
+         not the page, and cannot drop what it does not mention. `old` must match the \
+         page text exactly (copy it from a KmsRead) and occur once; include enough \
+         surrounding text to make it unique."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "kms":  {"type": "string", "description": "KMS name"},
+                "page": {"type": "string", "description": "Page name (with or without .md)"},
+                "old":  {"type": "string", "description": "Exact text to replace, as it appears in the page"},
+                "new":  {"type": "string", "description": "Text to put in its place. Empty string deletes the span."},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring exactly one. Default false."}
+            },
+            "required": ["kms", "page", "old", "new"]
+        })
+    }
+
+    fn requires_approval(&self, _input: &Value) -> bool {
+        true
+    }
+
+    async fn call(&self, input: Value) -> Result<String> {
+        let kms_name = req_str(&input, "kms")?;
+        let page = req_str(&input, "page")?;
+        let old = req_str(&input, "old")?;
+        // `new` may legitimately be empty, which `req_str` rejects.
+        let new = input
+            .get("new")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Tool("missing `new`".into()))?;
+        let replace_all = input
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        crate::workflow::check_kms_write_capability(kms_name)?;
+        let Some(kref) = crate::kms::resolve(kms_name) else {
+            return Err(Error::Tool(format!(
+                "no KMS named '{kms_name}' (check /kms list)"
+            )));
+        };
+        deny_if_read_only(&kref)?;
+        let (path, n) = crate::kms::edit_page(&kref, page, old, new, replace_all)?;
+        Ok(format!(
+            "edited {} — {n} replacement(s), {} → {} bytes{TELL_USER}",
+            path.display(),
+            old.len() * n,
+            new.len() * n
         ))
     }
 }
@@ -750,15 +1512,26 @@ pub struct KmsDeleteTool;
 
 #[async_trait]
 impl Tool for KmsDeleteTool {
+    fn requires_gate(&self) -> Option<&'static str> {
+        Some(super::KMS_EXISTS_GATE)
+    }
+
     fn name(&self) -> &'static str {
         "KmsDelete"
     }
 
     fn description(&self) -> &'static str {
-        "Delete a single page from an attached knowledge base. \
+        "Delete ONE page from an attached knowledge base. \
          Removes the file, prunes the index.md bullet, and logs the \
-         removal. Use during consolidation to retire duplicates or \
-         stale entries — never as a casual cleanup."
+         removal. Use it to retire a duplicate or stale page, or when \
+         the user asks to remove a specific page. \
+         It cannot delete a whole knowledge base. When the user wants \
+         an entire KMS gone, do NOT remove its folder or edit \
+         settings with Bash/Edit: that skips the trash and leaves the \
+         KMS listed. Tell the user to run `/kms drop <name> --force` \
+         (or use Delete on the KMS in the Knowledge sidebar); it moves \
+         the KMS to the trash, detaches it, and `/kms restore <name>` \
+         brings it back."
     }
 
     fn input_schema(&self) -> Value {
@@ -789,7 +1562,7 @@ impl Tool for KmsDeleteTool {
         };
         deny_if_read_only(&kref)?;
         let path = crate::kms::delete_page(&kref, page)?;
-        Ok(format!("deleted {}", path.display()))
+        Ok(format!("deleted {}{TELL_USER}", path.display()))
     }
 }
 
@@ -988,6 +1761,382 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_reaches_the_source_layer() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.sources_dir().join("spec.txt"), "raw archived text").unwrap();
+
+        // Bare stem and full filename both resolve.
+        for name in ["spec", "spec.txt"] {
+            let out = KmsReadTool
+                .call(json!({"kms": "nb", "page": name, "kind": "source"}))
+                .await
+                .unwrap();
+            assert!(out.contains("raw archived text"), "{out}");
+            assert!(out.contains("[source: sources/spec.txt"), "{out}");
+        }
+    }
+
+    /// dev-plan/64 P2.4: what a page read costs is bounded in bytes, cut
+    /// on a line and never through a character, and the cut says how to
+    /// reach the rest.
+    #[test]
+    fn a_long_page_comes_back_cut_with_its_outline() {
+        let para = "ความฉลาดล้นเหลือ ".repeat(40);
+        let mut page = String::from("# หัวเรื่อง\n\n");
+        for i in 0..20 {
+            page.push_str(&format!("## ส่วนที่ {i}\n\n{para}\n\n"));
+        }
+        assert!(page.len() > PAGE_READ_MAX_BYTES * 2);
+
+        let cut = fit_page(&page, None, false).unwrap();
+        assert!(cut.len() < PAGE_READ_MAX_BYTES + 2_000, "{}", cut.len());
+        assert!(
+            cut.contains("section:") && cut.contains("full: true"),
+            "{cut}"
+        );
+        assert!(cut.contains("- ส่วนที่ 19"), "outline names what was cut");
+        assert!(!cut.contains("- ส่วนที่ 0\n"), "and not what was shown");
+
+        assert_eq!(fit_page(&page, None, true).unwrap(), page);
+
+        let one = fit_page(&page, Some("ส่วนที่ 7"), false).unwrap();
+        assert!(one.starts_with("## ส่วนที่ 7\n"), "{one}");
+        assert!(!one.contains("ส่วนที่ 8"), "stops at the next heading");
+
+        let err = fit_page(&page, Some("ไม่มี"), false).unwrap_err().to_string();
+        assert!(err.contains("ส่วนที่ 3"), "a miss lists the headings: {err}");
+
+        let short = "# T\n\nbody\n";
+        assert_eq!(fit_page(short, None, false).unwrap(), short);
+    }
+
+    /// dev-plan/64 P2.5: no knowledge base, no knowledge-base tools in the
+    /// request — except the two that make the first one. Making it brings
+    /// the rest in without rebuilding the registry.
+    #[test]
+    fn kms_tools_appear_once_a_kms_exists() {
+        let _home = scoped_home();
+        let mut reg = crate::tools::ToolRegistry::new();
+        reg.register(std::sync::Arc::new(KmsReadTool));
+        reg.register(std::sync::Arc::new(KmsSearchTool));
+        reg.register(std::sync::Arc::new(KmsAppendTool));
+        reg.register(std::sync::Arc::new(KmsEditTool));
+        reg.register(std::sync::Arc::new(KmsDeleteTool));
+        reg.register(std::sync::Arc::new(KmsWriteSourceTool));
+        reg.register(std::sync::Arc::new(KmsWriteTool));
+        reg.register(std::sync::Arc::new(KmsCreateTool));
+        let names = |r: &crate::tools::ToolRegistry| -> Vec<String> {
+            r.tool_defs().into_iter().map(|d| d.name).collect()
+        };
+        assert_eq!(names(&reg), vec!["KmsCreate", "KmsWrite"]);
+        create("nb", KmsScope::Project).unwrap();
+        assert_eq!(names(&reg).len(), 8);
+    }
+
+    /// A page read back cut must not be written back cut. `/dream` and
+    /// `/kms maintain` read a page, change one frontmatter line and write
+    /// the whole page: with a 16 KB read cap that halves a 35 KB page.
+    #[tokio::test]
+    async fn a_cut_read_cannot_be_written_back() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let long = format!(
+            "---\ntitle: L\nsources: []\n---\n\n## a\n\n{}\n\n## b\n\ntail\n",
+            "ก".repeat(12_000)
+        );
+        std::fs::write(k.pages_dir().join("long.md"), &long).unwrap();
+
+        let cut = KmsReadTool
+            .call(json!({"kms": "nb", "page": "long"}))
+            .await
+            .unwrap();
+        assert!(
+            cut.contains("never KmsWrite a page back from a cut read"),
+            "{}",
+            &cut[cut.len() - 400..]
+        );
+        let err = KmsWriteTool
+            .call(json!({"kms": "nb", "page": "long", "content": cut}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("full: true"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(k.pages_dir().join("long.md")).unwrap(),
+            long
+        );
+
+        // Dropping the trailer gets past the guard; the result still says
+        // what happened, and says to tell the user.
+        let out = KmsWriteTool
+            .call(json!({"kms": "nb", "page": "long", "content": "---\ntitle: L\nsources: []\n---\n\nshort\n"}))
+            .await
+            .unwrap();
+        assert!(out.contains("replaced a 35 KB page with 0 KB"), "{out}");
+        assert!(out.contains("Tell the user"), "{out}");
+
+        // Prompts older than `kind: "index"` ask for it as a page.
+        let idx = KmsReadTool
+            .call(json!({"kms": "nb", "page": "index"}))
+            .await
+            .unwrap();
+        assert!(idx.contains("nb") && idx.contains("page(s)"), "{idx}");
+    }
+
+    #[tokio::test]
+    async fn kms_edit_changes_one_span_and_nothing_else() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::Project).unwrap();
+        let tail = "ท้ายหน้า ".repeat(3_000);
+        let page = format!(
+            "---\ntitle: Baumol\nsources: [\"sess-dead\", \"sess-live\"]\nupdated: 2026-01-01\n---\n\n# Baumol\n\nตอนนั้น waktu ผ่านไป และ 50.9% ยังไต่ขึ้น\n\n{tail}\n"
+        );
+        std::fs::write(k.pages_dir().join("baumol.md"), &page).unwrap();
+        let edit = |old: &str, new: &str| {
+            KmsEditTool.call(json!({"kms": "nb", "page": "baumol", "old": old, "new": new}))
+        };
+
+        let out = edit("waktu", "เวลา").await.unwrap();
+        assert!(
+            out.contains("1 replacement") && out.contains("Tell the user"),
+            "{out}"
+        );
+        // The job `/dream` does by rewriting the page: drop one dead source.
+        edit("\"sess-dead\", ", "").await.unwrap();
+
+        let now = std::fs::read_to_string(k.pages_dir().join("baumol.md")).unwrap();
+        assert!(now.contains("ตอนนั้น เวลา ผ่านไป") && !now.contains("waktu"));
+        assert!(
+            now.contains("sess-live") && !now.contains("sess-dead"),
+            "{now}"
+        );
+        assert!(
+            now.contains(tail.trim_end()),
+            "a 27 KB tail it never saw is intact"
+        );
+        assert!(
+            !now.contains("updated: 2026-01-01"),
+            "updated: moves to today"
+        );
+
+        let twice = edit("ท้ายหน้า", "x").await.unwrap_err().to_string();
+        assert!(twice.contains("3000 times"), "{twice}");
+        let none = edit("ไม่มีข้อความนี้", "x").await.unwrap_err().to_string();
+        assert!(none.contains("does not occur"), "{none}");
+        assert!(edit("x", "y").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(k.pages_dir().join("baumol.md")).unwrap(),
+            now
+        );
+    }
+
+    #[test]
+    fn a_note_checked_on_write_is_not_called_unverified() {
+        let research = "---\ntitle: T\nclaims: 4\nsources: [1, 2]\n---\nbody\n";
+        assert_eq!(staleness_warning(research), None);
+        let hand = "---\ntitle: T\n---\nbody\n";
+        assert!(staleness_warning(hand).unwrap().contains("no `verified:`"));
+        let old = "---\ntitle: T\nclaims: 4\nverified: 2020-01-01\n---\nbody\n";
+        assert!(staleness_warning(old).unwrap().contains("days ago"));
+    }
+
+    #[tokio::test]
+    async fn read_rejects_unknown_kind() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        std::fs::write(k.pages_dir().join("p.md"), "body").unwrap();
+        let err = KmsReadTool
+            .call(json!({"kms": "nb", "page": "p", "kind": "wat"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid kind"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_source_truncates_with_a_recovery_hint() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.sources_dir().join("big.log"), "x".repeat(200_000)).unwrap();
+        let out = KmsReadTool
+            .call(json!({"kms": "nb", "page": "big", "kind": "source"}))
+            .await
+            .unwrap();
+        assert!(out.contains("bytes 0–16384 of 200000"), "{}", &out[..300]);
+        assert!(out.contains("scope: "), "no recovery hint: {}", &out[..300]);
+        assert!(
+            out.len() < 17_000,
+            "exceeded the read cap: {} bytes",
+            out.len()
+        );
+
+        // dev-plan/64 P2.4: the rest of a long source is reachable. It used
+        // to be the first 40 KB or nothing — for an HTML dump, the site's
+        // navigation. An offset that lands inside a character rounds up.
+        // A name cut at the archive's length limit, asked for uncut.
+        let cut_name =
+            "gdcatalog-go-th-dataset-tags-e0-b8-84-e0-b8-a7-e0-b8-b2-e0-b8-a1-e0-b8-a2-e0-b8-";
+        std::fs::write(
+            k.sources_dir().join(format!("{cut_name}.md")),
+            "ครัวเรือนยากจนแฝง",
+        )
+        .unwrap();
+        let got = KmsReadTool
+            .call(json!({"kms": "nb", "page": format!("{cut_name}a1-e0-b8-88-e0-b8-99"), "kind": "source"}))
+            .await
+            .unwrap();
+        assert!(got.contains("ครัวเรือนยากจนแฝง"), "{got}");
+        assert!(
+            KmsReadTool
+                .call(json!({"kms": "nb", "page": "bigger-than-big", "kind": "source"}))
+                .await
+                .is_err(),
+            "a short stem is a coincidence, not a cut"
+        );
+
+        // A section of a markdown source, not its first 16 KB again.
+        let md = format!(
+            "# Doc\n\n## 9.0 ก่อน\n\n{}\n\n## 9.1 Baumol กลับหัว\n\nเนื้อหา 9.1\n\n## 9.2 หลัง\n\nx\n",
+            "ก".repeat(10_000)
+        );
+        std::fs::write(k.sources_dir().join("doc.md"), md).unwrap();
+        let sec = KmsReadTool
+            .call(json!({"kms": "nb", "page": "doc.md", "kind": "source", "section": "9.1"}))
+            .await
+            .unwrap();
+        assert!(
+            sec.contains("เนื้อหา 9.1") && !sec.contains("9.2 หลัง"),
+            "{sec}"
+        );
+        assert!(sec.len() < 500, "{}", sec.len());
+        let miss = KmsReadTool
+            .call(json!({"kms": "nb", "page": "doc.md", "kind": "source", "section": "ไม่มีหัวข้อนี้"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(miss.contains("9.1 Baumol"), "{miss}");
+
+        std::fs::write(k.sources_dir().join("th.txt"), "ก".repeat(20_000)).unwrap();
+        let next = KmsReadTool
+            .call(json!({"kms": "nb", "page": "th", "kind": "source", "offset": 16_384}))
+            .await
+            .unwrap();
+        assert!(
+            next.contains("bytes 16386–32769 of 60000"),
+            "{}",
+            &next[..300]
+        );
+        let last = KmsReadTool
+            .call(json!({"kms": "nb", "page": "th", "kind": "source", "offset": 59_000}))
+            .await
+            .unwrap();
+        assert!(!last.contains("Continue with"), "{}", &last[..300]);
+    }
+
+    #[tokio::test]
+    async fn pattern_search_covers_the_source_layer() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(k.pages_dir().join("p.md"), "curated marker\n").unwrap();
+        std::fs::write(k.sources_dir().join("s.txt"), "archived marker\n").unwrap();
+
+        let all = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "marker"}))
+            .await
+            .unwrap();
+        assert!(all.contains("pages/p:1:"), "{all}");
+        assert!(all.contains("sources/s.txt:1:"), "{all}");
+
+        let pages_only = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "marker", "scope": "pages"}))
+            .await
+            .unwrap();
+        assert!(pages_only.contains("pages/p"), "{pages_only}");
+        assert!(!pages_only.contains("sources/"), "{pages_only}");
+
+        let sources_only = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "marker", "scope": "sources"}))
+            .await
+            .unwrap();
+        assert!(sources_only.contains("sources/s.txt"), "{sources_only}");
+        assert!(!sources_only.contains("pages/"), "{sources_only}");
+    }
+
+    #[tokio::test]
+    async fn pattern_search_rejects_bad_scope() {
+        let _home = scoped_home();
+        create("nb", KmsScope::User).unwrap();
+        let err = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "x", "scope": "everything"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid scope"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pattern_search_orders_by_line_number_not_lexically() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        let mut body = String::new();
+        for i in 1..=12 {
+            body.push_str(&format!("hit {i}\n"));
+        }
+        std::fs::write(k.pages_dir().join("p.md"), body).unwrap();
+        let out = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "^hit"}))
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        // Sorting the rendered strings put line 10 before line 2.
+        assert!(lines[0].starts_with("pages/p:1:"), "{out}");
+        assert!(lines[1].starts_with("pages/p:2:"), "{out}");
+        assert!(lines[9].starts_with("pages/p:10:"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn pattern_search_caps_matches_per_file() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        let body = "noise\n".repeat(500);
+        std::fs::write(k.pages_dir().join("p.md"), body).unwrap();
+        let out = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "noise"}))
+            .await
+            .unwrap();
+        let hits = out.lines().filter(|l| l.starts_with("pages/p:")).count();
+        // Unbounded before — a broad pattern returned the whole corpus
+        // straight into the model's context.
+        assert_eq!(hits, 12, "{out}");
+        assert!(
+            out.contains("more than 12 matches"),
+            "no truncation note: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pattern_search_windows_very_long_lines() {
+        let _home = scoped_home();
+        let k = create("nb", KmsScope::User).unwrap();
+        let line = format!("{}NEEDLE{}", "a".repeat(2000), "b".repeat(2000));
+        std::fs::write(k.pages_dir().join("p.md"), line).unwrap();
+        let out = KmsSearchTool
+            .call(json!({"kms": "nb", "pattern": "NEEDLE"}))
+            .await
+            .unwrap();
+        assert!(out.contains("NEEDLE"), "match window lost the match: {out}");
+        assert!(
+            out.chars().count() < 500,
+            "line not windowed: {}",
+            out.len()
+        );
+    }
+
+    #[tokio::test]
     async fn read_unknown_kms_errors() {
         let _home = scoped_home();
         let err = KmsReadTool
@@ -1007,7 +2156,9 @@ mod tests {
             .call(json!({"kms": "nb", "pattern": "hello"}))
             .await
             .unwrap();
-        assert_eq!(out, "a:3:hello world");
+        // Hits are layer-prefixed so a curated page is distinguishable
+        // from raw archived material in the same result set.
+        assert_eq!(out, "pages/a:3:hello world");
     }
 
     #[tokio::test]
@@ -1131,6 +2282,116 @@ mod tests {
         assert!(out.contains("p:1:find-me here"), "missing hit: {out}");
     }
 
+    /// A Thai search must fit in the context window AND name every page
+    /// that matched. The caps used to be in characters, so a common Thai
+    /// word returned 106 KB on a 39-page base; and the search simply
+    /// stopped at its cap, so pages that sort late were never mentioned.
+    #[tokio::test]
+    async fn a_thai_pattern_search_is_bounded_and_names_every_matching_page() {
+        let _home = scoped_home();
+        let k = create("th", KmsScope::User).unwrap();
+        // Forty pages, each with several long Thai lines that match.
+        let line = format!("{} ความฉลาด {}", "ก".repeat(200), "ข".repeat(200));
+        for i in 0..40 {
+            let body = std::iter::repeat(line.as_str())
+                .take(6)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(k.pages_dir().join(format!("page-{i:02}.md")), body).unwrap();
+        }
+        let out = kms_search_pattern_scoped(&k, "th", "ความฉลาด", SearchScope::Pages).unwrap();
+
+        assert!(
+            out.len() < 2 * PATTERN_BYTES_TOTAL,
+            "unbounded result: {} bytes",
+            out.len()
+        );
+        for i in 0..40 {
+            assert!(
+                out.contains(&format!("pages/page-{i:02}")),
+                "page-{i:02} matched and was never mentioned:\n{out}"
+            );
+        }
+        assert!(out.contains("output budget reached"), "{out}");
+        // Every shown line is windowed around the match, on a char boundary.
+        assert!(out.contains("ความฉลาด"), "{out}");
+    }
+
+    /// The sidebar's search box: finds text *inside* pages and sources,
+    /// in Thai written without spaces, and shows the line that matched.
+    /// It has to work in every build — ranked when the index feature is
+    /// compiled in, a literal scan when it is not.
+    #[tokio::test]
+    async fn the_sidebar_search_finds_thai_inside_pages_and_sources() {
+        let _home = scoped_home();
+        let k = create("th", KmsScope::User).unwrap();
+        std::fs::write(
+            k.pages_dir().join("labour-law.md"),
+            "---\ntitle: กฎหมายแรงงานไทย\n---\n\n# กฎหมายแรงงานไทย\n\nบทนำทั่วไปของหน้า\n\nนายจ้างต้องจ่ายค่าล่วงเวลาแก่ลูกจ้างตามกฎหมาย\n",
+        )
+        .unwrap();
+        std::fs::write(k.pages_dir().join("weather.md"), "ฝนตกหนักในภาคใต้\n").unwrap();
+        std::fs::create_dir_all(k.sources_dir()).unwrap();
+        std::fs::write(
+            k.sources_dir().join("ministry-report.txt"),
+            "รายงานกระทรวง: อัตราค่าล่วงเวลาปี 2569\n",
+        )
+        .unwrap();
+
+        let (hits, note) = ui_search(&k, "ค่าล่วงเวลา", 30);
+        let mut found: Vec<(&str, &str)> = hits.iter().map(|h| (h.kind, h.name.as_str())).collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![("page", "labour-law"), ("source", "ministry-report")]
+        );
+
+        let page = hits.iter().find(|h| h.kind == "page").unwrap();
+        assert_eq!(page.title, "กฎหมายแรงงานไทย");
+        assert!(
+            page.snippet.contains("ค่าล่วงเวลา"),
+            "snippet must be the matching line, not the page's first: {:?}",
+            page.snippet
+        );
+        // A source opens by its stem; the extension is for display.
+        let src = hits.iter().find(|h| h.kind == "source").unwrap();
+        assert_eq!(
+            (src.name.as_str(), src.file.as_str()),
+            ("ministry-report", "ministry-report.txt")
+        );
+
+        if cfg!(feature = "kms_search_index") {
+            assert!(note.is_none(), "{note:?}");
+        } else {
+            assert!(note.is_some_and(|n| n.contains("unranked")));
+        }
+        // One character is not a search; neither is nothing.
+        assert!(ui_search(&k, "ค", 30).0.is_empty());
+        assert!(ui_search(&k, "  ", 30).0.is_empty());
+        assert!(ui_search(&k, "ไม่มีคำนี้ในคลัง", 30).0.is_empty());
+        #[cfg(feature = "kms_search_index")]
+        crate::kms_search_index::drop_cached(&k.root);
+    }
+
+    /// Case should not decide whether a note is found, and a query that
+    /// is not valid regex is a literal, not an error.
+    #[tokio::test]
+    async fn pattern_search_ignores_case_and_survives_bad_regex() {
+        let _home = scoped_home();
+        let k = create("notes", KmsScope::User).unwrap();
+        std::fs::write(k.pages_dir().join("p.md"), "Jevons Paradox (1865) and C++").unwrap();
+        let hit = |p: &str| kms_search_pattern_scoped(&k, "notes", p, SearchScope::Pages).unwrap();
+        assert!(
+            hit("jevons paradox").contains("pages/p:1"),
+            "case-insensitive"
+        );
+        assert!(
+            hit("Paradox (1865").contains("pages/p:1"),
+            "unbalanced paren is literal"
+        );
+        assert!(hit("C++").contains("pages/p:1"), "`C++` is literal");
+    }
+
     #[tokio::test]
     async fn slash_search_unknown_kms_returns_clear_message() {
         let _home = scoped_home();
@@ -1138,13 +2399,13 @@ mod tests {
         assert!(out.contains("no KMS named 'nope'"), "got: {out}");
     }
 
-    /// `pattern:` output stays byte-identical to pre-Tier-2 for
-    /// scripts that memoised the format. (The same fixture as
-    /// `search_returns_page_line_matches` above; re-asserted here
-    /// alongside `query:` to make the back-compat contract obvious
-    /// in one place.)
+    /// `pattern:` hit format. This deliberately BROKE the old
+    /// `<stem>:<line>:<text>` shape: once `sources/` joined the search,
+    /// a bare stem was ambiguous (a page and a source may share one)
+    /// and the caller had no way to know which `KmsRead(kind:)` to
+    /// follow up with. The layer prefix is now part of the contract.
     #[tokio::test]
-    async fn pattern_path_output_unchanged() {
+    async fn pattern_hits_are_layer_prefixed() {
         let _home = scoped_home();
         let k = create("nb", KmsScope::User).unwrap();
         std::fs::write(k.pages_dir().join("p.md"), "one\ntwo\nfind-me\n").unwrap();
@@ -1152,7 +2413,7 @@ mod tests {
             .call(json!({"kms": "nb", "pattern": "find-me"}))
             .await
             .unwrap();
-        assert_eq!(out, "p:3:find-me");
+        assert_eq!(out, "pages/p:3:find-me");
     }
 
     // ─── M6.25 BUG #1: write/append tools ─────────────────────────────────

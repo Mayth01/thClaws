@@ -23,62 +23,6 @@ use std::sync::{Arc, RwLock};
 pub const TOOL_NAME: &str = "Task";
 pub const DEFAULT_MAX_DEPTH: usize = 3;
 
-/// S335 worker: shared per-session store of background subagent results.
-/// The root `Task` tool creates one; child `Task` tools propagate the same
-/// `Arc` so a worker spawned at any depth is pollable at any depth. The
-/// `Arc` lives in the session's tool registry — dropped with the session.
-#[derive(Default)]
-pub struct WorkerStore {
-    inner: std::sync::Mutex<std::collections::HashMap<String, WorkerStatus>>,
-    active: std::sync::atomic::AtomicUsize,
-}
-
-#[derive(Clone)]
-pub enum WorkerStatus {
-    Running,
-    Done(String),
-    Error(String),
-}
-
-impl WorkerStore {
-    /// S335: free-tier RPM + the shared credit pool — never more than this
-    /// many workers running concurrently per session.
-    pub const MAX_CONCURRENT: usize = 3;
-
-    /// Reserve a worker slot. Fails once [`MAX_CONCURRENT`](Self::MAX_CONCURRENT)
-    /// workers are in flight (the poll tool + one-line turn-start notice
-    /// keep the parent aware without blocking).
-    pub fn try_acquire(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let current = self.active.load(Ordering::Relaxed);
-        current < Self::MAX_CONCURRENT
-            && self
-                .active
-                .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-    }
-
-    pub fn release(&self) {
-        use std::sync::atomic::Ordering;
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
-
-    pub fn start(&self, id: String) {
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(id, WorkerStatus::Running);
-    }
-
-    pub fn finish(&self, id: &str, status: WorkerStatus) {
-        self.inner.lock().unwrap().insert(id.to_string(), status);
-    }
-
-    pub fn get(&self, id: &str) -> Option<WorkerStatus> {
-        self.inner.lock().unwrap().get(id).cloned()
-    }
-}
-
 /// File-write tools that 47.2 `writePaths` scoping wraps. Each takes a
 /// target path under one of the keys in [`WRITE_PATH_KEYS`]; the wrapper
 /// refuses a target outside the agent def's globs before delegating.
@@ -93,6 +37,7 @@ const WRITE_TOOL_NAMES: &[&str] = &[
     "XlsxEdit",
     "PdfCreate",
     "EpubCreate",
+    "DocConvert",
     "NotebookEdit",
 ];
 const WRITE_PATH_KEYS: &[&str] = &["path", "file_path", "notebook_path", "out", "output_path"];
@@ -106,6 +51,14 @@ struct PathScopedWriteTool {
     inner: Arc<dyn Tool>,
     globs: Arc<globset::GlobSet>,
     patterns: Vec<String>,
+}
+
+/// Where a write will actually land. Delegates to the sandbox's resolver so
+/// the glob check and the sandbox check cannot disagree about the
+/// destination — including for a dangling symlink, which both used to treat
+/// as an ordinary non-existent file (issue #219).
+fn resolve_destination(abs: &std::path::Path) -> std::path::PathBuf {
+    crate::sandbox::resolve_landing(abs)
 }
 
 impl PathScopedWriteTool {
@@ -125,10 +78,19 @@ impl PathScopedWriteTool {
         } else {
             cwd.join(p)
         };
-        let rel = abs
-            .strip_prefix(&cwd)
+        // Match where the write LANDS, not how it was spelled. Globbing
+        // the raw path let `output/../escape.txt` satisfy `output/**`
+        // while the file appeared at the workspace root: the glob saw
+        // the `..`, the filesystem resolved it away (public issue #204).
+        let resolved = resolve_destination(&abs);
+        // cwd is canonicalised to match — otherwise a symlinked working
+        // directory (macOS `/tmp` → `/private/tmp`) makes every strip
+        // fail and every relative glob stop matching.
+        let base = cwd.canonicalize().unwrap_or(cwd);
+        let rel = resolved
+            .strip_prefix(&base)
             .map(|r| r.to_path_buf())
-            .unwrap_or(abs);
+            .unwrap_or(resolved);
         let cand = rel.to_string_lossy().replace('\\', "/");
         if self.globs.is_match(&cand) {
             Ok(())
@@ -155,6 +117,9 @@ impl Tool for PathScopedWriteTool {
     }
     fn requires_approval(&self, input: &Value) -> bool {
         self.inner.requires_approval(input)
+    }
+    fn forces_approval(&self, input: &Value) -> bool {
+        self.inner.forces_approval(input)
     }
     fn parallelizable(&self) -> bool {
         self.inner.parallelizable()
@@ -240,20 +205,6 @@ pub trait AgentFactory: Send + Sync {
         child_depth: usize,
     ) -> Result<Agent>;
 
-    /// S335 worker: build a child with a per-call `model` pin and extra
-    /// tools merged onto the kit. Default = plain `build` (no overrides) —
-    /// test stubs and exotic factories need no changes.
-    async fn build_worker(
-        &self,
-        prompt: &str,
-        agent_def: Option<&AgentDef>,
-        child_depth: usize,
-        _model_pin: Option<&str>,
-        _extra_tools: &[String],
-    ) -> Result<Agent> {
-        self.build(prompt, agent_def, child_depth).await
-    }
-
     /// The factory's base model id — used to attribute a subagent's
     /// token usage when its `agent_def` doesn't pin its own model.
     /// Default `"unknown"` keeps test stubs simple.
@@ -333,102 +284,19 @@ fn subagent_model<'a>(
         return session_model;
     };
     let same_provider = crate::providers::ProviderKind::detect(session_model) == Some(pk);
+    // A cloud runner's provider keys are placeholders the gateway swaps out,
+    // so "has a key" proves nothing there: only a gateway route does. A pin
+    // to a provider the gateway no longer serves (DeepSeek, 2026-11) 401'd
+    // every research subagent instead of falling back.
+    let gateway_pod = std::env::var("THCLAWS_USES_GATEWAY").ok().as_deref() == Some("1")
+        || crate::workdir::is_multiuser();
     if same_provider
-        || pk.has_key_available()
+        || (!gateway_pod && pk.has_key_available())
         || crate::providers::thclaws_gateway::for_kind(config, pk).is_some()
     {
         p
     } else {
         session_model
-    }
-}
-
-/// S335 worker: poll a background subagent launched with
-/// `Task { background: true }`. Input: `{"id": "w-..."}`. Returns
-/// `running | done(result) | error(reason)`; an unknown id means the
-/// worker belonged to another (already dropped) session.
-pub struct SubagentResultTool {
-    store: Arc<WorkerStore>,
-}
-
-impl SubagentResultTool {
-    pub fn new(store: Arc<WorkerStore>) -> Self {
-        Self { store }
-    }
-}
-
-#[async_trait]
-impl Tool for SubagentResultTool {
-    fn name(&self) -> &'static str {
-        "SubagentResult"
-    }
-
-    fn description(&self) -> &'static str {
-        "Poll a background worker launched with Task { background: true }. \
-         Input: {\"id\": \"w-...\"}. Returns {\"status\": \"running\"} while \
-         it works, then {\"status\": \"done\", \"result\": ...} or \
-         {\"status\": \"error\", \"reason\": ...}."
-    }
-
-    fn input_schema(&self) -> Value {
-        json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})
-    }
-
-    fn parallelizable(&self) -> bool {
-        true
-    }
-
-    async fn call(&self, input: Value) -> Result<String> {
-        let id = req_str(&input, "id")?;
-        match self.store.get(&id) {
-            None => Err(Error::Agent(format!(
-                "unknown worker id '{id}' — the worker may belong to another session (dropped with it)"
-            ))),
-            Some(WorkerStatus::Running) => Ok(json!({"subagent_id": id, "status": "running"}).to_string()),
-            Some(WorkerStatus::Done(text)) => Ok(
-                json!({"subagent_id": id, "status": "done", "result": text}).to_string()
-            ),
-            Some(WorkerStatus::Error(reason)) => Ok(
-                json!({"subagent_id": id, "status": "error", "reason": reason}).to_string()
-            ),
-        }
-    }
-}
-
-/// Record a sub-agent's turn usage: workflow sink + global per-model
-/// tracker + per-workspace ledger. Shared by the foreground Task path and
-/// the S335 background worker (which runs in its own tokio task and can't
-/// borrow `self`).
-fn record_subagent_usage(
-    outcome_usage: Option<&crate::providers::Usage>,
-    agent_def: Option<&AgentDef>,
-    factory: &Arc<dyn AgentFactory>,
-    agent_name: Option<&str>,
-) {
-    let Some(u) = outcome_usage else { return };
-    crate::workflow::push_worker_usage(u.clone());
-    // A subagent's tokens were otherwise DROPPED outside a workflow —
-    // the orchestrator's `cumulative_usage` only counts the parent's own
-    // provider calls, not the work a Task spawned. Attribute to the
-    // subagent's *effective* model (its `agent_def` may pin a cheaper one
-    // than the parent) — same selection as the build path, so a
-    // cross-provider pin that fell back to the session model is billed to
-    // what actually ran.
-    let base_model = factory.base_model();
-    let attr_config = crate::config::AppConfig::load().unwrap_or_default();
-    let eff_model = subagent_model(
-        agent_def.and_then(|d| d.model.as_deref()),
-        &base_model,
-        &attr_config,
-    );
-    let provider = crate::providers::ProviderKind::detect(eff_model)
-        .map(|k| k.name())
-        .unwrap_or("unknown");
-    let role = agent_name.unwrap_or("subagent");
-    crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path())
-        .record(provider, eff_model, u);
-    if let Ok(cwd) = std::env::current_dir() {
-        crate::usage::append_usage_ledger(&cwd, role, provider, eff_model, u);
     }
 }
 
@@ -465,44 +333,15 @@ impl AgentFactory for ProductionAgentFactory {
 
     async fn build(
         &self,
-        prompt: &str,
-        agent_def: Option<&AgentDef>,
-        child_depth: usize,
-    ) -> Result<Agent> {
-        self.build_inner(prompt, agent_def, child_depth, None, &[]).await
-    }
-
-    async fn build_worker(
-        &self,
-        prompt: &str,
-        agent_def: Option<&AgentDef>,
-        child_depth: usize,
-        model_pin: Option<&str>,
-        extra_tools: &[String],
-    ) -> Result<Agent> {
-        self.build_inner(prompt, agent_def, child_depth, model_pin, extra_tools)
-            .await
-    }
-}
-
-impl ProductionAgentFactory {
-    /// Shared implementation. `model_pin` (per-call override) wins over the
-    /// agent def's own pin; `extra_tools` merge onto the kit AFTER the
-    /// allow/deny lists, so a worker call can add e.g. `Write` to the
-    /// gatherer preset without widening the agent def itself.
-    async fn build_inner(
-        &self,
         _prompt: &str,
         agent_def: Option<&AgentDef>,
         child_depth: usize,
-        model_pin: Option<&str>,
-        extra_tools: &[String],
     ) -> Result<Agent> {
         // Snapshot the live parent state ONCE — system + tools +
         // model/provider are all needed and we want them to come from
         // the same instant (so a refresh between reads can't tear,
         // e.g. a model id from provider A paired with provider B).
-        let (_parent_system, base_tools, session_model, provider) = {
+        let (parent_system, base_tools, session_model, provider) = {
             // L2: recover from a poisoned lock instead of panicking — the
             // only writers do trivial field assignments, so the inner
             // data is always consistent even if a writer panicked.
@@ -521,7 +360,7 @@ impl ProductionAgentFactory {
         // if that build unexpectedly fails we degrade to the session model on
         // the parent provider rather than misrouting the pinned id.
         let (model, provider): (String, Arc<dyn Provider>) =
-            match model_pin.or(agent_def.and_then(|d| d.model.as_deref())) {
+            match agent_def.and_then(|d| d.model.as_deref()) {
                 None => (session_model.clone(), provider),
                 Some(pin) => {
                     let sub_config = crate::config::AppConfig::load().unwrap_or_default();
@@ -541,20 +380,26 @@ impl ProductionAgentFactory {
                 }
             };
 
-        // System prompt (S334): lean base, not the parent's full prompt.
-        // The sub-agent runs a BOUNDED delegation — it does not inherit the
-        // parent's CLAUDE.md + memory + KMS + skills cascade (~40-50K
-        // tokens/call). It gets its own role instructions (if any) plus the
-        // canonical subagent-mode text. The tools carry their own docs, and
-        // safety invariants are STRUCTURALLY enforced (D-GOV-4 blocked
-        // tools / Python gates), not prompt-carried — so nothing is lost.
+        // System prompt: parent's full prompt + (optional) agent
+        // instructions + (when nested) the subagent-mode addendum.
         let mut system = agent_def
-            .map(|d| d.instructions.clone())
-            .unwrap_or_default();
-        system.push_str(&crate::prompts::load(
-            "subagent",
-            crate::prompts::defaults::SUBAGENT,
-        ));
+            .map(|d| {
+                if d.instructions.is_empty() {
+                    parent_system.clone()
+                } else {
+                    format!(
+                        "{}\n\n# Agent instructions\n{}",
+                        parent_system, d.instructions
+                    )
+                }
+            })
+            .unwrap_or_else(|| parent_system.clone());
+        if child_depth > 0 {
+            system.push_str(&crate::prompts::load(
+                "subagent",
+                crate::prompts::defaults::SUBAGENT,
+            ));
+        }
         let max_iter = agent_def
             .map(|d| d.max_iterations)
             .unwrap_or(self.max_iterations);
@@ -582,14 +427,6 @@ impl ProductionAgentFactory {
         if let Some(def) = agent_def {
             for name in &def.disallowed_tools {
                 tools.remove(name);
-            }
-        }
-
-        // S335 worker: per-call `tools` merge — extra names from the Task
-        // input land on top of whatever the allow/deny lists produced.
-        for name in extra_tools {
-            if let Some(tool) = base_tools.get(name) {
-                tools.register(tool);
             }
         }
 
@@ -752,14 +589,7 @@ impl ProductionAgentFactory {
             if let Some(c) = self.cancel.clone() {
                 child_tool = child_tool.with_cancel(c);
             }
-            // S335 worker: each child owns its own store for v1 — a worker
-            // spawned BY a worker is pollable within that subtree. Sharing
-            // the root store across depths would need the store on the
-            // factory snapshot; folded as a later refinement.
-            let child_store = child_tool.worker_store();
-            let child_tool: Arc<dyn crate::tools::Tool> = Arc::new(child_tool);
-            tools.register(child_tool.clone());
-            tools.register(Arc::new(SubagentResultTool::new(child_store)));
+            tools.register(Arc::new(child_tool));
         }
 
         // M6.33 SUB4: thread parent's cancel token into the child agent
@@ -768,7 +598,10 @@ impl ProductionAgentFactory {
             .with_max_iterations(max_iter)
             .with_max_tokens(self.max_tokens)
             .with_approver(self.approver.clone())
-            .with_permission_mode(self.permission_mode);
+            // The live mode, not the one captured at worker start: after
+            // auto → `/permissions ask` the child would otherwise keep Auto
+            // and run Write/Bash without asking.
+            .with_permission_mode(crate::permissions::live_mode().unwrap_or(self.permission_mode));
         if let Some(c) = self.cancel.clone() {
             agent = agent.with_cancel(c);
         }
@@ -791,10 +624,6 @@ pub struct SubAgentTool {
     /// `collect_agent_turn_with_cancel` so ctrl-C reaches a runaway
     /// subagent. None when no parent cancel is wired (CLI today).
     cancel: Option<CancelToken>,
-    /// S335 worker: session-scoped background-worker store. Created in
-    /// `new()`, shared with `SubagentResultTool` at registration, and
-    /// propagated to child Task tools so nested workers stay pollable.
-    worker_store: Arc<WorkerStore>,
 }
 
 impl SubAgentTool {
@@ -807,21 +636,7 @@ impl SubAgentTool {
                 &crate::plugins::plugin_agent_dirs(),
             ),
             cancel: None,
-            worker_store: Arc::new(WorkerStore::default()),
         }
-    }
-
-    /// The session's worker store — wire the same `Arc` into
-    /// `SubagentResultTool` at registration so the model can poll.
-    pub fn worker_store(&self) -> Arc<WorkerStore> {
-        self.worker_store.clone()
-    }
-
-    /// Share an existing session store (child Task tools use this so a
-    /// worker spawned at any depth is pollable at any depth).
-    pub fn with_worker_store(mut self, store: Arc<WorkerStore>) -> Self {
-        self.worker_store = store;
-        self
     }
 
     pub fn with_depth(mut self, depth: usize) -> Self {
@@ -875,7 +690,10 @@ impl Tool for SubAgentTool {
         "Launch a sub-agent with its own history to handle a bounded subtask. \
          The sub-agent runs independently, may call tools (and spawn further \
          sub-agents up to the recursion limit), and returns its final response \
-         as text. Use `agent` to pick a named agent definition from agents.json."
+         as text. Use `agent` to pick a named agent definition from agents.json. \
+         When several subtasks are independent, emit all their `Task` calls in \
+         a SINGLE message — they run concurrently. Batching them with a tool \
+         that isn't read-only forces the whole message to run one call at a time."
     }
 
     fn input_schema(&self) -> Value {
@@ -899,20 +717,6 @@ impl Tool for SubAgentTool {
                         if agent_names.is_empty() { "none configured".to_string() }
                         else { agent_names.join(", ") }
                     )
-                },
-                "background": {
-                    "type": "boolean",
-                    "description": "S335 worker: spawn detached — returns a worker id (w-...) immediately instead of blocking; poll it with the SubagentResult tool.",
-                    "default": false
-                },
-                "model": {
-                    "type": "string",
-                    "description": "S335 worker: pin the worker to a specific model id (overrides the agent def's model)."
-                },
-                "tools": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "S335 worker: extra tool names to ADD to the worker's kit (merged after allow/deny lists)."
                 }
             },
             "required": ["prompt"]
@@ -942,17 +746,6 @@ impl Tool for SubAgentTool {
 
         let prompt = req_str(&input, "prompt")?.to_string();
         let agent_name = input.get("agent").and_then(Value::as_str);
-        // S335 worker call contract: `background: true` spawns detached
-        // (returns an id immediately; poll via SubagentResult). Optional
-        // per-call overrides: `model` pins the worker's model, `tools`
-        // merges extra names onto the kit.
-        let background = input.get("background").and_then(Value::as_bool).unwrap_or(false);
-        let model_pin = input.get("model").and_then(Value::as_str);
-        let extra_tools: Vec<String> = input
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect())
-            .unwrap_or_default();
 
         // Look up named agent definition if specified.
         let agent_def = agent_name.and_then(|name| self.agent_defs.get(name));
@@ -970,83 +763,7 @@ impl Tool for SubAgentTool {
         }
 
         let child_depth = self.depth + 1;
-        let agent = self
-            .factory
-            .build_worker(&prompt, agent_def, child_depth, model_pin, &extra_tools)
-            .await?;
-
-        // S335 worker: background delegation. Build the agent FIRST (no API
-        // call happens here — `run_turn` does that) so config/recursion
-        // errors surface synchronously; only the LLM turn runs detached.
-        if background {
-            if !self.worker_store.try_acquire() {
-                return Ok(format!(
-                    "worker concurrency cap of {} reached — poll an existing worker (SubagentResult) or wait for one to finish",
-                    WorkerStore::MAX_CONCURRENT
-                ));
-            }
-            let id = format!(
-                "w-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            );
-            self.worker_store.start(id.clone());
-            let store = self.worker_store.clone();
-            let factory = self.factory.clone();
-            let def_for_usage = agent_def.cloned();
-            let name_for_usage = agent_name.map(String::from);
-            let cancel = self.cancel.clone();
-            let id_in_task = id.clone();
-            tokio::spawn(async move {
-                let outcome =
-                    match collect_agent_turn_with_cancel(agent.run_turn(prompt), cancel).await {
-                        Ok(o) => o,
-                        Err(e) => {
-                            store.finish(&id_in_task, WorkerStatus::Error(format!("{e}")));
-                            store.release();
-                            eprintln!("\x1b[31m[worker {id_in_task} error: {e}]\x1b[0m");
-                            return;
-                        }
-                    };
-                persist_subagent_session(
-                    &agent,
-                    &factory.base_model(),
-                    name_for_usage.as_deref().unwrap_or("Task"),
-                );
-                record_subagent_usage(
-                    outcome.usage.as_ref(),
-                    def_for_usage.as_ref(),
-                    &factory,
-                    name_for_usage.as_deref(),
-                );
-                let text = if outcome.text.is_empty() {
-                    // Same empty-text handling as the foreground path:
-                    // surface tool activity instead of a spurious error.
-                    if outcome.tool_calls.is_empty() {
-                        "(worker returned no text and no tool calls)".to_string()
-                    } else {
-                        format!(
-                            "(worker finished without a final text message; ran {} tool call(s): {})",
-                            outcome.tool_calls.len(),
-                            outcome.tool_calls.join(", ")
-                        )
-                    }
-                } else {
-                    outcome.text
-                };
-                store.finish(&id_in_task, WorkerStatus::Done(text));
-                store.release();
-                // Turn-start surface: one line. The result itself is
-                // delivered via the SubagentResult poll tool.
-                eprintln!("\x1b[32m[worker {id_in_task} done]\x1b[0m");
-            });
-            return Ok(json!({"subagent_id": id.clone(), "status": "running",
-                "note": "background worker started — poll with SubagentResult {\"id\": ...}"})
-                .to_string());
-        }
-
+        let agent = self.factory.build(&prompt, agent_def, child_depth).await?;
         let stream = agent.run_turn(prompt);
         // M6.33 SUB4: collect_agent_turn_with_cancel observes the
         // parent's cancel token between stream events. Pre-fix the
@@ -1064,13 +781,40 @@ impl Tool for SubAgentTool {
         // dev-plan/32 Stage I: push this turn's Usage to the workflow
         // usage sink if one is active on this thread. No-op outside
         // `/workflow run` — model-driven Task calls and tests stay
-        // unaffected. Shared with the background worker path (S335).
-        record_subagent_usage(
-            outcome.usage.as_ref(),
-            agent_def,
-            &self.factory,
-            agent_name,
-        );
+        // unaffected.
+        if let Some(u) = outcome.usage.as_ref() {
+            crate::workflow::push_worker_usage(u.clone());
+
+            // A subagent's tokens were otherwise DROPPED outside a
+            // workflow — the orchestrator's `cumulative_usage` only
+            // counts the parent's own provider calls, not the work a
+            // Task spawned. Record the subagent's usage to the global
+            // per-model tracker AND the per-workspace ledger so a
+            // task's true cost (orchestrator + every subagent) is
+            // captured. Attribute to the subagent's *effective* model
+            // (its `agent_def` may pin a cheaper one than the parent) —
+            // same selection as the build path, so a cross-provider pin that
+            // fell back to the session model is billed to what actually ran.
+            let base_model = self.factory.base_model();
+            // Same selection as the build path (same config-driven usability
+            // check) so a cross-provider pin is billed to what actually ran.
+            let attr_config = crate::config::AppConfig::load().unwrap_or_default();
+            let eff_model = subagent_model(
+                agent_def.and_then(|d| d.model.as_deref()),
+                &base_model,
+                &attr_config,
+            );
+            let provider = crate::providers::ProviderKind::detect(eff_model)
+                .map(|k| k.name())
+                .unwrap_or("unknown");
+            let role = agent_name.unwrap_or("subagent");
+            // The per-model tracker gets it from the session's next footer
+            // (`take_side_usage`), which knows the session's own usage dir.
+            crate::usage::note_side_usage(eff_model, u);
+            if let Ok(cwd) = std::env::current_dir() {
+                crate::usage::append_usage_ledger(&cwd, role, provider, eff_model, u);
+            }
+        }
 
         if outcome.text.is_empty() {
             // L1: distinguish "did nothing" from "acted but produced no
@@ -1111,7 +855,6 @@ fn open_gates_for_allowlist(def: &crate::agent_defs::AgentDef, base_tools: &Tool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::AgentEvent;
     use crate::error::Error;
     use crate::providers::{EventStream, Provider, ProviderEvent, StreamRequest};
     use crate::tools::ToolRegistry;
@@ -1187,6 +930,22 @@ mod tests {
         );
 
         std::env::remove_var("THCLAWS_GATEWAY_API_KEY");
+
+        // Cloud runner: a placeholder key for an unrouted provider is not
+        // usable — the pin falls back to the session model.
+        std::env::set_var("DEEPSEEK_API_KEY", "placeholder");
+        assert_eq!(
+            subagent_model(Some("deepseek-v4-flash"), "claude-sonnet-4-6", &empty),
+            "deepseek-v4-flash",
+            "desktop: a local key makes the pin usable"
+        );
+        std::env::set_var("THCLAWS_USES_GATEWAY", "1");
+        assert_eq!(
+            subagent_model(Some("deepseek-v4-flash"), "claude-sonnet-4-6", &empty),
+            "claude-sonnet-4-6"
+        );
+        std::env::remove_var("THCLAWS_USES_GATEWAY");
+        std::env::remove_var("DEEPSEEK_API_KEY");
         std::env::remove_var("THCLAWS_DISABLE_KEYCHAIN");
     }
 
@@ -1268,93 +1027,6 @@ mod tests {
         let tool = SubAgentTool::new(factory);
         let out = tool.call(json!({"prompt": "go"})).await.unwrap();
         assert_eq!(out, "done");
-    }
-
-    #[tokio::test]
-    async fn background_worker_spawns_and_polls_to_done() {
-        let factory = SimpleFactory::new(vec![vec![text_script(&["worker-result"])]]);
-        let tool = SubAgentTool::new(factory);
-        let out = tool
-            .call(json!({"prompt": "go", "background": true}))
-            .await
-            .unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        let id = v["subagent_id"].as_str().unwrap().to_string();
-        assert_eq!(v["status"], "running");
-        assert!(id.starts_with("w-"), "worker id prefix: {id}");
-
-        // The call returned before the turn ran — but the worker's tokio
-        // task shares this runtime, so it must complete as we poll.
-        let poll = SubagentResultTool::new(tool.worker_store());
-        let mut result = String::new();
-        for _ in 0..100 {
-            result = poll.call(json!({"id": id.clone()})).await.unwrap();
-            if result.contains("\"done\"") {
-                break;
-            }
-            assert!(result.contains("\"running\""), "lifecycle: {result}");
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            result.contains("worker-result"),
-            "worker result text, got: {result}"
-        );
-        // Cap slot released after completion.
-        use std::sync::atomic::Ordering;
-        assert_eq!(
-            tool.worker_store().active.load(Ordering::Relaxed),
-            0,
-            "worker slot freed"
-        );
-    }
-
-    #[test]
-    fn worker_cap_limits_concurrent() {
-        let store = Arc::new(WorkerStore::default());
-        assert!(store.try_acquire());
-        assert!(store.try_acquire());
-        assert!(store.try_acquire());
-        assert!(
-            !store.try_acquire(),
-            "4th concurrent worker refused (cap {})",
-            WorkerStore::MAX_CONCURRENT
-        );
-        store.release();
-        assert!(store.try_acquire(), "slot freed after release");
-    }
-
-    #[tokio::test]
-    async fn poll_unknown_worker_errors() {
-        let store = Arc::new(WorkerStore::default());
-        let poll = SubagentResultTool::new(store);
-        let err = poll.call(json!({"id": "w-nope"})).await.unwrap_err();
-        assert!(
-            err.to_string().contains("unknown worker"),
-            "actionable error, got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn background_build_failure_fails_fast_and_releases_slot() {
-        // No scripts → SimpleFactory::build errors → the background call
-        // must surface the error synchronously (not async in the poll)
-        // and must not leak the acquired cap slot.
-        let factory = SimpleFactory::new(vec![]);
-        let tool = SubAgentTool::new(factory);
-        let err = tool
-            .call(json!({"prompt": "boom", "background": true}))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("factory exhausted"),
-            "build error surfaces sync, got: {err}"
-        );
-        use std::sync::atomic::Ordering;
-        assert_eq!(
-            tool.worker_store().active.load(Ordering::Relaxed),
-            0,
-            "cap slot released after failed build"
-        );
     }
 
     #[tokio::test]
@@ -1521,13 +1193,8 @@ mod tests {
             "child should see initial tools, got {names1:?}"
         );
         assert!(
-            child1.system_text().contains("# Sub-agent mode"),
-            "child should get the lean sub-agent system (S334); got: {:?}",
-            child1.system_text()
-        );
-        assert!(
-            !child1.system_text().contains("INITIAL_SYSTEM"),
-            "lean system must NOT inherit the parent's full prompt; got: {:?}",
+            child1.system_text().contains("INITIAL_SYSTEM"),
+            "child should see initial system; got: {:?}",
             child1.system_text()
         );
 
@@ -1560,14 +1227,13 @@ mod tests {
             "child built after refresh must NOT see old tool, got {names2:?}"
         );
         assert!(
-            child2.system_text().contains("# Sub-agent mode"),
-            "child built after refresh still gets the lean sub-agent system; got: {:?}",
+            child2.system_text().contains("REFRESHED_SYSTEM"),
+            "child built after refresh must see fresh system; got: {:?}",
             child2.system_text()
         );
         assert!(
-            !child2.system_text().contains("INITIAL_SYSTEM")
-                && !child2.system_text().contains("REFRESHED_SYSTEM"),
-            "lean system must never carry the snapshot's system (S334); got: {:?}",
+            !child2.system_text().contains("INITIAL_SYSTEM"),
+            "child built after refresh must NOT see stale system; got: {:?}",
             child2.system_text()
         );
         // The grok-main/deepseek-workers bug: an unpinned subagent must
@@ -1837,6 +1503,27 @@ mod tests {
         assert!(!tool.requires_approval(&json!({"prompt": "go"})));
     }
 
+    /// `parallelizable() == true` only pays off if the model actually
+    /// emits ≥2 `Task` blocks in one message, so the schema description
+    /// has to say so. Pre-fix it never mentioned batching and the
+    /// prompt's Collaboration section actively forbade it — subagents
+    /// ran one at a time despite the concurrent fast-path in
+    /// `agent::run_turn`.
+    #[test]
+    fn subagent_tool_description_advertises_concurrent_fan_out() {
+        let tool = SubAgentTool::new(SimpleFactory::new(vec![]));
+        assert!(tool.parallelizable());
+        let d = tool.description();
+        assert!(
+            d.contains("SINGLE message"),
+            "description must tell the model to batch Task calls, got: {d}"
+        );
+        assert!(
+            d.contains("run concurrently"),
+            "description must say a batch runs concurrently, got: {d}"
+        );
+    }
+
     fn tool_call_script(id: &str, name: &str, args: &str) -> Vec<ProviderEvent> {
         vec![
             ProviderEvent::MessageStart {
@@ -1952,6 +1639,99 @@ mod tests {
         assert!(
             format!("{err}").contains("writePaths"),
             "expected writePaths denial, got: {err}"
+        );
+    }
+
+    /// Public issue #204: `output/../traversal.txt` matched the glob
+    /// `output/**` as a string while the write landed at the workspace
+    /// root. The three rows are the reporter's own control table.
+    #[tokio::test]
+    async fn write_paths_scoping_resolves_parent_traversal() {
+        struct OkWrite;
+        #[async_trait]
+        impl Tool for OkWrite {
+            fn name(&self) -> &'static str {
+                "Write"
+            }
+            fn description(&self) -> &'static str {
+                "mock"
+            }
+            fn input_schema(&self) -> Value {
+                json!({})
+            }
+            async fn call(&self, _input: Value) -> Result<String> {
+                Ok("wrote".into())
+            }
+        }
+        let scoped = PathScopedWriteTool {
+            inner: Arc::new(OkWrite),
+            globs: Arc::new(build_write_globset(&["output/**".to_string()]).unwrap()),
+            patterns: vec!["output/**".into()],
+        };
+
+        assert_eq!(
+            scoped
+                .call(json!({"path": "output/allowed.txt", "content": "x"}))
+                .await
+                .unwrap(),
+            "wrote"
+        );
+
+        for escape in [
+            "outside.txt",
+            "output/../traversal.txt",
+            // Deeper and doubled — one `..` stripped is not a fix.
+            "output/a/b/../../../traversal.txt",
+            "output/./../traversal.txt",
+        ] {
+            let err = scoped
+                .call(json!({"path": escape, "content": "x"}))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err}").contains("writePaths"),
+                "{escape} should be refused, got: {err}"
+            );
+        }
+
+        // `..` that stays inside the scope is still legal — the fix
+        // resolves paths, it does not ban a character.
+        assert_eq!(
+            scoped
+                .call(json!({"path": "output/sub/../kept.txt", "content": "x"}))
+                .await
+                .unwrap(),
+            "wrote"
+        );
+    }
+
+    /// The other half of #204's suggested fix: a symlink must be followed
+    /// before the globs see the path, or `output/link/escape.txt` walks
+    /// out the same way `..` did.
+    #[test]
+    fn resolve_destination_follows_symlinks_and_new_tails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("output")).unwrap();
+        std::fs::create_dir(root.join("elsewhere")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("output/link")).unwrap();
+
+        // A file that does not exist yet still resolves, via its parent.
+        assert_eq!(
+            resolve_destination(&root.join("output/new.txt")),
+            root.join("output/new.txt")
+        );
+        // `..` collapses even when nothing along the way exists.
+        assert_eq!(
+            resolve_destination(&root.join("output/../up.txt")),
+            root.join("up.txt")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_destination(&root.join("output/link/escape.txt")),
+            root.join("elsewhere/escape.txt"),
+            "a symlinked directory must resolve before the globs match"
         );
     }
 }

@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { KeyRound, X, Check, Trash2, Link as LinkIcon } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
+import { useBranding } from "../hooks/useBranding";
 import { SecretsBackendDialog } from "./SecretsBackendDialog";
 import {
   isOpenRouterFreeOnly,
   setOpenRouterFreeOnly,
   refreshOpenRouterFreeOnly,
-} from "./ModelPickerModal";
+} from "./openrouterFreeOnly";
 
 type KeyStatus = {
   provider: string;
@@ -61,11 +62,18 @@ const PROVIDER_LABELS: Record<string, string> = {
   azure: "Azure AI Foundry",
   vllm: "vLLM (self-hosted)",
   llamacpp: "llama.cpp (self-hosted)",
+  litellm: "LiteLLM Proxy (self-hosted)",
   "openai-compat": "OpenAI-Compatible (custom endpoint)",
   tavily: "Tavily Search",
   "brave-search": "Brave Search",
   serpapi: "SerpAPI (Google Search)",
+  youcom: "You.com Search",
+  serply: "Serply (Google Search)",
+  keenable: "Keenable (web search for agents)",
   hal: "HAL Public API (YouTube transcript + Web scrape)",
+  ltx: "LTX (video generation + native audio)",
+  iapp: "iApp (Thai image generation)",
+  aiserver: "AI Server Suite",
 };
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
@@ -203,8 +211,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const featuredEntries = llmEntries.filter(([, row]) => row.key?.featured === true);
   const additionalEntries = llmEntries.filter(([, row]) => row.key?.featured !== true);
   const serviceEntries = Array.from(providers.entries()).filter(
-    ([, row]) => row.key?.kind === "service",
+    ([provider, row]) => row.key?.kind === "service" && provider !== "aiserver",
   );
+  const aiserverRow = providers.get("aiserver");
 
   const handleSaveKey = (provider: string) => {
     const key = (keyDrafts[provider] ?? "").trim();
@@ -311,6 +320,38 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <AgentIdentitySection />
           <AutoLearnSection />
 
+          {aiserverRow && (
+            <>
+              <div
+                className="text-[10px] uppercase tracking-wider mt-2"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                AI Server Suite
+              </div>
+              <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                A Suite box on your network: its address and an{" "}
+                <span className="font-mono">ais_</span> key from its owner. Its models
+                appear under LiteLLM, and the AI Server shell opens all nine
+                capabilities. Prefer <span className="font-mono">https://&lt;box&gt;:8101</span>{" "}
+                when the network is not your own: over http the key is not encrypted.
+              </p>
+              {renderProviderCard(
+                "aiserver",
+                aiserverRow,
+                keyDrafts,
+                setKeyDrafts,
+                urlDrafts,
+                setUrlDrafts,
+                handleSaveKey,
+                handleClearKey,
+                handleSaveUrl,
+                handleClearUrl,
+                busy,
+                flash,
+              )}
+            </>
+          )}
+
           {featuredEntries.length > 0 && (
             <div className="flex items-center justify-between mt-2 gap-3">
               <div
@@ -391,6 +432,43 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </>
           )}
         </div>
+        <AboutBuild />
+      </div>
+    </div>
+  );
+}
+
+/** Which org build this is — shown only on a customer build or when an org
+ *  policy is active, so an open-core Settings panel is unchanged. Support
+ *  matches the fingerprint against the build's release manifest. */
+function AboutBuild() {
+  const b = useBranding();
+  if (!b.customer_build && !b.policy) return null;
+  const row = (label: string, value?: string | null) =>
+    value ? (
+      <div className="flex justify-between gap-3">
+        <span style={{ color: "var(--text-secondary)" }}>{label}</span>
+        <span className="font-mono text-right break-all" style={{ color: "var(--text-primary)" }}>
+          {value}
+        </span>
+      </div>
+    ) : null;
+  return (
+    <div
+      className="mt-4 pt-3 text-xs space-y-1"
+      style={{ borderTop: "1px solid var(--border)" }}
+    >
+      <div className="font-semibold mb-1" style={{ color: "var(--text-primary)" }}>
+        About this build — {b.name}
+      </div>
+      {row("Policy issuer", b.policy?.issuer)}
+      {row("Issued", b.policy?.issued_at)}
+      {row("Expires", b.policy ? (b.policy.expires_at ?? "never") : null)}
+      {row("Verified with", b.policy?.key_source)}
+      {row("Key fingerprint", b.pubkey_fingerprint)}
+      {row("Support", b.support_email)}
+      <div className="pt-1" style={{ color: "var(--text-secondary)" }}>
+        powered by thClaws
       </div>
     </div>
   );
@@ -465,6 +543,62 @@ function renderProviderCard(
       )}
 
       {provider === "openrouter" && <OpenRouterFreeOnlyToggle />}
+      {provider === "aiserver" && <AiServerCheck />}
+    </div>
+  );
+}
+
+type AiServerCheckResult = {
+  ok: boolean;
+  base?: string;
+  version?: string;
+  error?: string;
+  capabilities?: { id: string; available: boolean }[];
+};
+
+/** Settings' Test for the Suite: reachable, a Suite, the key accepted, and
+ *  which of its nine capabilities are up. */
+function AiServerCheck() {
+  const [result, setResult] = useState<AiServerCheckResult | null>(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(
+    () =>
+      subscribe((msg) => {
+        if (msg.type === "aiserver_check_result") {
+          setResult(msg as unknown as AiServerCheckResult);
+          setChecking(false);
+        }
+      }),
+    [],
+  );
+  const caps = result?.capabilities ?? [];
+  const up = caps.filter((c) => c.available);
+  return (
+    <div className="mt-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+      <button
+        type="button"
+        className="px-2 py-1 rounded"
+        style={{ border: "1px solid var(--border)", color: "var(--text-primary)" }}
+        disabled={checking}
+        onClick={() => {
+          setChecking(true);
+          setResult(null);
+          send({ type: "aiserver_check" });
+        }}
+      >
+        {checking ? "Testing…" : "Test"}
+      </button>
+      {result && !result.ok && (
+        <span className="ml-2" style={{ color: "var(--danger, #e5484d)" }}>
+          {result.error}
+        </span>
+      )}
+      {result?.ok && (
+        <span className="ml-2">
+          Suite {result.version} · {up.length}/{caps.length} capabilities up
+          {up.length > 0 && <> ({up.map((c) => c.id).join(", ")})</>}
+        </span>
+      )}
     </div>
   );
 }
@@ -537,6 +671,10 @@ function useGatewaySettings(): GatewaySettings {
   useEffect(() => {
     ensureGatewaySubscription();
     gatewayListeners.add(setState);
+    // Priming from an external store on subscribe — the case the rule
+    // itself names as legitimate: the cache may have been filled by
+    // another instance between this one's initializer and this effect.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (cachedGatewaySettings) setState(cachedGatewaySettings);
     return () => {
       gatewayListeners.delete(setState);
@@ -793,6 +931,8 @@ interface CloudConfig {
   token_length: number;
   env_var_set: boolean;
   token_writable: boolean;
+  effective_url: string;
+  policy_cloud: boolean;
 }
 
 // dev-plan/51 P3b: runs a `/cloud push|pull` slash command in the shared
@@ -825,7 +965,10 @@ function CloudSection() {
     token_length: 0,
     env_var_set: false,
     token_writable: true,
+    effective_url: "https://thclaws.cloud",
+    policy_cloud: false,
   });
+  const [signingIn, setSigningIn] = useState(false);
   const [urlDraft, setUrlDraft] = useState("");
   const [tokenDraft, setTokenDraft] = useState("");
   const [flash, setFlash] = useState<{ ok: boolean; msg: string } | undefined>(undefined);
@@ -846,7 +989,22 @@ function CloudSection() {
           token_length: typeof next.token_length === "number" ? next.token_length : 0,
           env_var_set: !!next.env_var_set,
           token_writable: !!next.token_writable,
+          effective_url: next.effective_url ?? next.url ?? next.default_url ?? "https://thclaws.cloud",
+          policy_cloud: !!next.policy_cloud,
         });
+      } else if (msg.type === "cloud_sign_out_result") {
+        const r = msg as { ok?: boolean; warning?: string | null; error?: string | null };
+        setFlash(
+          r.ok
+            ? { ok: !r.warning, msg: r.warning ?? "signed out" }
+            : { ok: false, msg: r.error ?? "sign-out failed" },
+        );
+        send({ type: "cloud_config_get" });
+      } else if (msg.type === "cloud_browser_login_result") {
+        const r = msg as { ok?: boolean; error?: string | null };
+        setSigningIn(false);
+        setFlash(r.ok ? { ok: true, msg: "signed in" } : { ok: false, msg: r.error ?? "sign-in failed" });
+        send({ type: "cloud_config_get" });
       } else if (msg.type === "phone_home_pair_ack") {
         const r = msg as { ok?: boolean; error?: string; pending?: boolean };
         if (r.ok && r.pending) setPhoneHome({ pending: true, msg: "pairing… (see chat)" });
@@ -889,6 +1047,11 @@ function CloudSection() {
     const trimmed = tokenDraft.trim();
     if (!trimmed || isSentinel(trimmed)) return;
     send({ type: "cloud_config_set", token: trimmed });
+  };
+  const onBrowserLogin = () => {
+    setSigningIn(true);
+    setFlash({ ok: true, msg: "finish signing in in your browser…" });
+    send({ type: "cloud_browser_login" });
   };
   const onClearToken = () => {
     send({ type: "cloud_config_set", token: "" });
@@ -956,6 +1119,42 @@ function CloudSection() {
         />
         <SaveButton onClick={onSaveUrl} disabled={!urlDirty} />
         <ClearButton onClick={onClearUrl} disabled={!cfg.url} title="Clear configured URL" />
+      </div>
+
+      <div className="flex items-center gap-2 mb-2">
+        <button
+          onClick={onBrowserLogin}
+          disabled={signingIn || !cfg.token_writable}
+          className="px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap"
+          style={{
+            background: "var(--accent)",
+            color: "#fff",
+            border: "1px solid var(--border)",
+            opacity: signingIn || !cfg.token_writable ? 0.6 : 1,
+          }}
+          title={`Sign in at ${cfg.effective_url} and store a token for this machine`}
+        >
+          {signingIn ? "Waiting for browser…" : "Sign in with browser"}
+        </button>
+        {cfg.policy_cloud && (
+          <button
+            onClick={() => send({ type: "cloud_sign_out" })}
+            disabled={signingIn}
+            className="px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap"
+            style={{
+              background: "transparent",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+            title="Revoke this machine's sign-in on the server and forget it here"
+          >
+            Sign out
+          </button>
+        )}
+        <span className="text-xs font-mono" style={{ color: "var(--text-secondary)" }}>
+          {cfg.effective_url}
+          {cfg.policy_cloud ? " (set by your organisation)" : ""}
+        </span>
       </div>
 
       <FieldLabel

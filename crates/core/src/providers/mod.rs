@@ -46,6 +46,7 @@ pub mod anthropic;
 pub mod assemble;
 pub mod gateway;
 pub mod gemini;
+pub mod headless;
 pub mod ollama;
 pub mod ollama_cloud;
 pub mod openai;
@@ -60,6 +61,8 @@ pub mod thclaws_gateway;
 pub enum ProviderKind {
     Anthropic,
     AtlasCloud,
+    Unifically,
+    Requesty,
     MetaAi,
     NineRouter,
     AgentSdk,
@@ -89,6 +92,20 @@ pub enum ProviderKind {
     /// `DashScope` but a different account / region / key, so it
     /// gets its own variant and `qwen-cloud/` model namespace.
     QwenCloud,
+    /// Alibaba Cloud Model Studio "SIS" workspace endpoints
+    /// (`ws-<id>.<region>.maas.aliyuncs.com/compatible-mode/v1`).
+    /// Same OpenAI-compatible wire as [`DashScope`], so it follows
+    /// [`QwenCloud`]'s shape: own variant, own key, own `sis/` model
+    /// namespace, Additional tier, BYOK only (the metered gateway sells
+    /// the ten Featured providers and dropped the regional Alibaba
+    /// siblings on 2026-08-10).
+    ///
+    /// Unlike every other hosted provider it has NO default endpoint:
+    /// the host carries a workspace id, so it differs per account.
+    /// `SIS_BASE_URL` is required and `build_provider` refuses without
+    /// it — a shared default would silently route one account's traffic
+    /// into another's workspace.
+    Sis,
     ZAi,
     LMStudio,
     /// vLLM (`vllm serve`) — the standard self-hosted inference server for
@@ -103,6 +120,21 @@ pub enum ProviderKind {
     /// 8080, no auth. Serves one GGUF at a time and ignores the `model`
     /// field in the request, so any id routes correctly.
     LlamaCpp,
+    /// LiteLLM Proxy (`litellm --config config.yaml`) — the self-hosted
+    /// OpenAI-compatible router, default port 4000. Split out of
+    /// [`OpenAICompat`] so it gets its own `litellm/` namespace, base-URL
+    /// env and Settings row. Model ids are whatever `model_name` aliases
+    /// the operator declared in `model_list`, so no default can be right —
+    /// `list_models` fills the picker from the live `/models`, and
+    /// `/model/info` supplies the real context window.
+    ///
+    /// Auth is optional: a proxy started without `master_key` accepts any
+    /// bearer, one with virtual keys wants `LITELLM_API_KEY`. Unlike vLLM /
+    /// llama.cpp this is a *router*, not an inference server — the model it
+    /// resolves to usually lives at OpenAI/Anthropic/etc., so it is
+    /// deliberately absent from [`Self::is_local`] and the org-policy
+    /// gateway's local bypass.
+    LiteLlm,
     AzureAIFoundry,
     OpenAICompat,
     DeepSeek,
@@ -163,6 +195,26 @@ impl ProviderTier {
     }
 }
 
+/// Human-readable "where this provider actually points" — the env var
+/// the user set, resolved to its current value. Used when a listing
+/// comes back empty so the message names the endpoint that was asked
+/// rather than a provider label the user never typed.
+pub fn endpoint_hint(kind: ProviderKind) -> String {
+    let (var, default) = match kind {
+        ProviderKind::OpenAICompat => ("OPENAI_COMPAT_BASE_URL", "http://localhost:8000/v1"),
+        ProviderKind::LiteLlm => ("LITELLM_BASE_URL", "http://localhost:4000/v1"),
+        ProviderKind::Ollama | ProviderKind::OllamaAnthropic => {
+            ("OLLAMA_BASE_URL", "http://localhost:11434")
+        }
+        _ => return crate::model_catalogue::provider_kind_name(kind).to_string(),
+    };
+    let base = std::env::var(var)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default.to_string());
+    format!("{base} ({var})")
+}
+
 impl ProviderKind {
     /// Curated display order for the Featured tier in model pickers — the
     /// priority order the product promotes. Additional providers follow,
@@ -221,6 +273,8 @@ impl ProviderKind {
     pub const ALL: &'static [Self] = &[
         Self::Anthropic,
         Self::AtlasCloud,
+        Self::Unifically,
+        Self::Requesty,
         Self::MetaAi,
         Self::NineRouter,
         Self::AgentSdk,
@@ -235,10 +289,12 @@ impl ProviderKind {
         Self::OllamaCloud,
         Self::DashScope,
         Self::QwenCloud,
+        Self::Sis,
         Self::ZAi,
         Self::LMStudio,
         Self::VLlm,
         Self::LlamaCpp,
+        Self::LiteLlm,
         Self::AzureAIFoundry,
         Self::OpenAICompat,
         Self::DeepSeek,
@@ -255,6 +311,8 @@ impl ProviderKind {
         match self {
             Self::Anthropic => "anthropic",
             Self::AtlasCloud => "atlascloud",
+            Self::Unifically => "unifically",
+            Self::Requesty => "requesty",
             Self::MetaAi => "meta",
             Self::NineRouter => "9router",
             Self::AgentSdk => "anthropic-agent",
@@ -269,10 +327,12 @@ impl ProviderKind {
             Self::OllamaCloud => "ollama-cloud",
             Self::DashScope => "dashscope",
             Self::QwenCloud => "qwen-cloud",
+            Self::Sis => "sis",
             Self::ZAi => "zai",
             Self::LMStudio => "lmstudio",
             Self::VLlm => "vllm",
             Self::LlamaCpp => "llamacpp",
+            Self::LiteLlm => "litellm",
             Self::AzureAIFoundry => "azure",
             Self::OpenAICompat => "openai-compat",
             Self::DeepSeek => "deepseek",
@@ -290,6 +350,8 @@ impl ProviderKind {
         match self {
             Self::Anthropic => "claude-sonnet-4-6",
             Self::AtlasCloud => "atlascloud/qwen/qwen3.5-flash",
+            Self::Unifically => "unifically/google/gemini-3.5-flash",
+            Self::Requesty => "requesty/openai/gpt-4o-mini",
             // muse-spark reasons before it answers, so it needs a large
             // output budget — see the catalogue's max_output note.
             Self::MetaAi => "meta/muse-spark-1.2",
@@ -327,6 +389,12 @@ impl ProviderKind {
             // reaches the upstream (which expects bare `qwen-max`,
             // `qwen-plus`, etc.).
             Self::QwenCloud => "qc/qwen-max",
+            // Bootstrap only — enough to establish a connection so the
+            // user can `/model sis/<id>` from the live roster. A SIS
+            // workspace serves whatever its owner enabled, so no id is
+            // guaranteed present; this one was verified against a real
+            // workspace on 2026-09-10.
+            Self::Sis => "sis/qwen3.8-flash",
             Self::ZAi => "zai/glm-5.2",
             // Most LMStudio installs change models constantly; this is a
             // placeholder that lets the connection establish so the user
@@ -343,6 +411,11 @@ impl ProviderKind {
             // llama-server ignores the request's `model` field entirely (one
             // GGUF per process), so this placeholder actually works as-is.
             Self::LlamaCpp => "llamacpp/local-model",
+            // LiteLLM routes on the operator's own `model_name` aliases, so
+            // like vLLM there is no id we can know up front. `gpt-4o-mini` is
+            // the alias LiteLLM's own quickstart config ships with; the picker
+            // replaces it with the live `/models` listing.
+            Self::LiteLlm => "litellm/gpt-4o-mini",
             // Azure AI Foundry deployments are user-specific (each subscription
             // names its own deployments), so there's no sensible default. The
             // placeholder routes to the right provider but forces the user to
@@ -404,16 +477,20 @@ impl ProviderKind {
         match self {
             Self::TokenRouter => Some("TOKENROUTER_BASE_URL"),
             Self::AtlasCloud => Some("ATLASCLOUD_BASE_URL"),
+            Self::Unifically => Some("UNIFICALLY_BASE_URL"),
+            Self::Requesty => Some("REQUESTY_BASE_URL"),
             Self::MetaAi => Some("META_BASE_URL"),
             Self::NineRouter => Some("NINEROUTER_BASE_URL"),
             Self::DashScope => Some("DASHSCOPE_BASE_URL"),
             Self::QwenCloud => Some("QWENCLOUD_BASE_URL"),
+            Self::Sis => Some("SIS_BASE_URL"),
             Self::Ollama => Some("OLLAMA_BASE_URL"),
             Self::OllamaAnthropic => Some("OLLAMA_BASE_URL"),
             Self::ZAi => Some("ZAI_BASE_URL"),
             Self::LMStudio => Some("LMSTUDIO_BASE_URL"),
             Self::VLlm => Some("VLLM_BASE_URL"),
             Self::LlamaCpp => Some("LLAMACPP_BASE_URL"),
+            Self::LiteLlm => Some("LITELLM_BASE_URL"),
             Self::AzureAIFoundry => Some("AZURE_AI_FOUNDRY_ENDPOINT"),
             Self::OpenAICompat => Some("OPENAI_COMPAT_BASE_URL"),
             Self::DeepSeek => Some("DEEPSEEK_BASE_URL"),
@@ -441,11 +518,37 @@ impl ProviderKind {
                 | Self::LMStudio
                 | Self::VLlm
                 | Self::LlamaCpp
+                | Self::LiteLlm
                 | Self::AzureAIFoundry
                 | Self::OpenAICompat
                 // Self-hosted router: base URL / port varies per user, so the
                 // Settings base-URL field must be editable (not a fixed default).
                 | Self::NineRouter,
+        )
+    }
+
+    /// True when the *endpoint* owns the model list, not the shipped
+    /// catalogue: Ollama lists what the user pulled, and a proxy
+    /// (LiteLLM / vLLM / llama.cpp / LMStudio / an internal gateway) lists
+    /// the operator's own aliases. For these, a successful `list_models()`
+    /// is the complete, authoritative set — the catalogue may only supply
+    /// *metadata* (context window) for an id the endpoint confirms.
+    ///
+    /// Why it matters: `/model <id>` caches a probed context window under
+    /// the provider key (`model_catalogue::upsert_cache_entry`), but the
+    /// endpoint is per-machine/per-URL. Letting those cached rows *add*
+    /// ids made every model the user ever switched to linger in `/models`
+    /// forever, long after the proxy stopped serving it.
+    pub fn lists_from_endpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Ollama
+                | Self::OllamaAnthropic
+                | Self::LMStudio
+                | Self::VLlm
+                | Self::LlamaCpp
+                | Self::LiteLlm
+                | Self::OpenAICompat
         )
     }
 
@@ -456,6 +559,8 @@ impl ProviderKind {
         match self {
             Self::TokenRouter => Some("https://api.tokenrouter.com/v1"),
             Self::AtlasCloud => Some("https://api.atlascloud.ai/v1"),
+            Self::Unifically => Some("https://api.unifically.com/v1"),
+            Self::Requesty => Some("https://router.requesty.ai/v1"),
             Self::MetaAi => Some("https://api.meta.ai/v1"),
             // Self-hosted router; localhost default. Override per user via
             // NINEROUTER_BASE_URL for a remote / non-default-port instance.
@@ -478,6 +583,11 @@ impl ProviderKind {
             Self::VLlm => Some("http://localhost:8000/v1"),
             // `llama-server` binds 127.0.0.1:8080 and exposes /v1.
             Self::LlamaCpp => Some("http://localhost:8080/v1"),
+            // `litellm --config config.yaml` binds 0.0.0.0:4000 and exposes
+            // the OpenAI surface at the root — `/v1` is accepted too, and is
+            // what keeps the derived `/models` and `/model/info` probes on
+            // the same prefix.
+            Self::LiteLlm => Some("http://localhost:4000/v1"),
             Self::AzureAIFoundry => Some("https://{resource}.services.ai.azure.com"),
             // Generic OAI-compat: users always set their own URL; this
             // placeholder just hints at the expected shape (path ending in /v1).
@@ -515,6 +625,9 @@ impl ProviderKind {
     /// `OpenAICompat` is deliberately NOT listed even though it's usually a
     /// local runtime — its base URL is user-supplied and can point anywhere,
     /// and the safe default for a privacy gate is to treat unknown as remote.
+    /// `LiteLlm` is out for the same reason: the proxy is self-hosted, but it
+    /// is a router whose upstream is normally OpenAI/Anthropic/…, so the text
+    /// does leave the host.
     pub fn is_local(&self) -> bool {
         matches!(
             self,
@@ -531,7 +644,9 @@ impl ProviderKind {
     pub fn has_key_available(&self) -> bool {
         // OpenAI-compatible endpoints are local runtimes (vLLM / llama.cpp /
         // SGLang / Atlas) — auth optional, never require a key to be usable.
-        if matches!(self, Self::OpenAICompat) {
+        // LiteLLM the same: a proxy started without `master_key` takes any
+        // bearer, so a missing LITELLM_API_KEY must not mark it unusable.
+        if matches!(self, Self::OpenAICompat | Self::LiteLlm) {
             return true;
         }
         let Some(env_var) = self.api_key_env() else {
@@ -556,6 +671,8 @@ impl ProviderKind {
             Self::OpenRouter => Some("OPENROUTER_API_KEY"),
             Self::TokenRouter => Some("TOKENROUTER_API_KEY"),
             Self::AtlasCloud => Some("ATLASCLOUD_API_KEY"),
+            Self::Unifically => Some("UNIFICALLY_API_KEY"),
+            Self::Requesty => Some("REQUESTY_API_KEY"),
             Self::MetaAi => Some("META_API_KEY"),
             Self::NineRouter => Some("NINEROUTER_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
@@ -564,11 +681,16 @@ impl ProviderKind {
             Self::OllamaCloud => Some("OLLAMA_CLOUD_API_KEY"),
             Self::DashScope => Some("DASHSCOPE_API_KEY"),
             Self::QwenCloud => Some("QWENCLOUD_API_KEY"),
+            Self::Sis => Some("SIS_API_KEY"),
             Self::ZAi => Some("ZAI_API_KEY"),
             Self::LMStudio => None, // Local runtime, no auth.
             // Self-hosted; auth only if started with --api-key, which
             // users set through the generic compat provider instead.
             Self::VLlm | Self::LlamaCpp => None,
+            // Optional — set only when the proxy runs with a master key or
+            // mints virtual keys. Absent, `build_provider` sends a
+            // placeholder bearer rather than refusing to build.
+            Self::LiteLlm => Some("LITELLM_API_KEY"),
             Self::AzureAIFoundry => Some("AZURE_AI_FOUNDRY_API_KEY"),
             Self::OpenAICompat => Some("OPENAI_COMPAT_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
@@ -658,6 +780,8 @@ impl ProviderKind {
             Self::OpenAI
             | Self::OpenAIResponses
             | Self::AtlasCloud
+            | Self::Unifically
+            | Self::Requesty
             | Self::MetaAi
             // 9router uses full `9router/<alias>/<model>` ids; no short-alias
             // table (the alias segment is 9router's own, typed explicitly).
@@ -669,10 +793,12 @@ impl ProviderKind {
             | Self::OllamaCloud
             | Self::DashScope
             | Self::QwenCloud
+            | Self::Sis
             | Self::ZAi
             | Self::LMStudio
             | Self::VLlm
             | Self::LlamaCpp
+            | Self::LiteLlm
             | Self::AzureAIFoundry
             | Self::OpenAICompat
             | Self::DeepSeek
@@ -698,6 +824,10 @@ impl ProviderKind {
             Some(Self::OpenRouter)
         } else if model.starts_with("atlascloud/") {
             Some(Self::AtlasCloud)
+        } else if model.starts_with("unifically/") {
+            Some(Self::Unifically)
+        } else if model.starts_with("requesty/") {
+            Some(Self::Requesty)
         } else if model.starts_with("meta/") {
             // Meta AI (api.meta.ai) — BYOK only, no gateway route. Ids look
             // like meta/muse-spark-1.2; the prefix is stripped before the
@@ -757,6 +887,11 @@ impl ProviderKind {
             // `qc/` prefix is stripped before the request reaches the
             // upstream so it sees the bare `qwen-*` id.
             Some(Self::QwenCloud)
+        } else if model.starts_with("sis/") {
+            // Alibaba Model Studio workspace endpoint. Models look like
+            // `sis/qwen3.8-flash`; the prefix is stripped before the
+            // request reaches the upstream, which expects the bare id.
+            Some(Self::Sis)
         } else if model.starts_with("dashscope/") {
             // Alibaba Cloud mainland DashScope routing prefix. Models look
             // like `dashscope/qwen-max`, `dashscope/deepseek-v3.2`,
@@ -810,6 +945,12 @@ impl ProviderKind {
             // llama.cpp's llama-server. The id after the prefix is cosmetic
             // (the server serves whichever GGUF it was started with).
             Some(Self::LlamaCpp)
+        } else if model.starts_with("litellm/") {
+            // Self-hosted LiteLLM proxy. Models look like
+            // litellm/<model_name-alias>, and an alias may itself be
+            // namespaced (litellm/azure/gpt-4o) — only the leading
+            // "litellm/" is stripped, so the rest survives to the proxy.
+            Some(Self::LiteLlm)
         } else if model.starts_with("oa/") {
             Some(Self::OllamaAnthropic)
         } else if model.starts_with("ollama/") {
@@ -906,6 +1047,83 @@ pub(crate) fn redact_key(text: &str, key: &str) -> String {
     text.replace(key, "<redacted-api-key>")
 }
 
+/// The gateway's quota refusal on an install in quota mode (HTTP 429,
+/// `error.type = "quota_exceeded"`). Unlike a rate-limit 429 it won't clear
+/// in seconds, so the agent loop must not retry it.
+pub fn is_quota_exceeded(raw: &str) -> bool {
+    raw.contains("\"quota_exceeded\"")
+}
+
+/// "You've used this month's SIS thClaws credits (1,000/1,000). They reset
+/// on 1 Nov. Ask your administrator for more."
+pub fn quota_exceeded_message(raw: &str) -> Option<String> {
+    quota_exceeded_message_at(raw, &crate::branding::current().name, &chrono::Local)
+}
+
+fn quota_exceeded_message_at<Tz: chrono::TimeZone>(
+    raw: &str,
+    product: &str,
+    tz: &Tz,
+) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if !is_quota_exceeded(raw) {
+        return None;
+    }
+    let err = raw
+        .find('{')
+        .and_then(|i| {
+            serde_json::Deserializer::from_str(&raw[i..])
+                .into_iter::<serde_json::Value>()
+                .next()
+        })
+        .and_then(|v| v.ok())
+        .and_then(|v| v.get("error").cloned());
+    let field = |k: &str| err.as_ref().and_then(|e| e.get(k));
+    let daily = field("period").and_then(|p| p.as_str()) == Some("day");
+    let mut msg = format!(
+        "You've used {} {product} credits",
+        if daily { "today's" } else { "this month's" }
+    );
+    let used = field("used_credits").and_then(|x| x.as_f64());
+    let limit = field("limit_credits").and_then(|x| x.as_f64());
+    if let (Some(u), Some(l)) = (used, limit) {
+        msg.push_str(&format!(" ({}/{})", group_thousands(u), group_thousands(l)));
+    }
+    msg.push('.');
+    let resets = field("resets_at")
+        .and_then(|x| x.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(tz));
+    if let Some(t) = resets {
+        if daily {
+            msg.push_str(&format!(" They reset at {}.", t.format("%H:%M on %-d %b")));
+        } else {
+            msg.push_str(&format!(" They reset on {}.", t.format("%-d %b")));
+        }
+    }
+    msg.push_str(" Ask your administrator for more.");
+    Some(msg)
+}
+
+/// 1234.6 → "1,235".
+pub fn group_thousands(n: f64) -> String {
+    let n = n.round() as i64;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
 /// Turn a provider error string into a one-line human-readable message
 /// the chat UI can show in an error bubble. Handles the common shape
 /// providers surface as `Error::Provider("http <status> <text>: <body>")`,
@@ -920,6 +1138,26 @@ pub(crate) fn redact_key(text: &str, key: &str) -> String {
 /// from the HTTP status. Falls back to the original text when nothing
 /// parses.
 pub fn humanize_provider_error(raw: &str) -> String {
+    if let Some(msg) = crate::policy::unreachable_gateway_message(raw) {
+        return msg;
+    }
+    if crate::cloud::browser_login::is_token_expired(raw) {
+        let cfg = crate::config::ProjectConfig::load().unwrap_or_default();
+        let url = crate::cloud::resolve_cloud_url(None, cfg.cloud.as_ref());
+        return crate::cloud::browser_login::relogin_hint(&url);
+    }
+    if let Some(msg) = quota_exceeded_message(raw) {
+        return msg;
+    }
+    if let Some(msg) = crate::desktop_update::client_update_message(raw) {
+        crate::desktop_update::note_error(raw);
+        return msg;
+    }
+    if raw.contains("\"access_revoked\"") {
+        return "Your organisation has ended this account's access to its AI gateway. \
+                Contact your administrator."
+            .into();
+    }
     let trimmed = raw
         .trim_start_matches("Error: ")
         .trim_start_matches("provider error: ")
@@ -996,6 +1234,45 @@ mod humanize_tests {
     }
 
     #[test]
+    fn humanize_names_a_lapsed_sign_in_and_revoked_access() {
+        let expired = r#"provider error: 401 Unauthorized: {"error":"Your sign-in has expired — sign in again.","code":"token_expired"}"#;
+        let out = humanize_provider_error(expired);
+        assert!(out.contains("has expired"), "{out}");
+        assert!(out.contains("cloud login --browser"), "{out}");
+        let revoked = r#"provider error: 403 Forbidden: {"error":"x","code":"access_revoked"}"#;
+        assert!(humanize_provider_error(revoked).contains("administrator"));
+    }
+
+    #[test]
+    fn quota_exceeded_reads_as_credits_not_a_rate_limit() {
+        use super::{group_thousands, is_quota_exceeded, quota_exceeded_message_at};
+        let tz = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+        let month = r#"provider error: http 429 Too Many Requests: {"error":{"type":"quota_exceeded","period":"month","message":"Monthly credit limit reached","used_credits":1000.4,"limit_credits":1000,"resets_at":"2026-10-31T17:00:00Z"}}"#;
+        assert!(is_quota_exceeded(month));
+        assert_eq!(
+            quota_exceeded_message_at(month, "SIS thClaws", &tz).unwrap(),
+            "You've used this month's SIS thClaws credits (1,000/1,000). They reset on 1 Nov. Ask your administrator for more."
+        );
+        let day = r#"http 429: {"error":{"type":"quota_exceeded","period":"day","used_credits":12500,"limit_credits":12000,"resets_at":"2026-10-01T17:00:00+00:00"}}"#;
+        assert_eq!(
+            quota_exceeded_message_at(day, "thClaws", &tz).unwrap(),
+            "You've used today's thClaws credits (12,500/12,000). They reset at 00:00 on 2 Oct. Ask your administrator for more."
+        );
+        let bare = r#"http 429: {"error":{"type":"quota_exceeded"}}"#;
+        assert_eq!(
+            quota_exceeded_message_at(bare, "thClaws", &tz).unwrap(),
+            "You've used this month's thClaws credits. Ask your administrator for more."
+        );
+        assert!(humanize_provider_error(month).starts_with("You've used this month's"));
+
+        let rate = r#"provider error: http 429 Too Many Requests: {"error":{"type":"rate_limited","message":"slow down"}}"#;
+        assert!(!is_quota_exceeded(rate));
+        assert_eq!(humanize_provider_error(rate), "Rate limited: slow down");
+        assert_eq!(group_thousands(1234567.0), "1,234,567");
+        assert_eq!(group_thousands(999.0), "999");
+    }
+
+    #[test]
     fn server_5xx_labels_as_provider_error() {
         let raw = r#"provider error: http 503 Service Unavailable: {"error":{"message":"Backend is busy"}}"#;
         let out = humanize_provider_error(raw);
@@ -1061,6 +1338,132 @@ impl Drop for RawDump {
     }
 }
 
+/// One knob for reasoning depth across every provider. thClaws stores
+/// and transports it as a token budget (`StreamRequest::thinking_budget`)
+/// so old settings files (`thinkingBudget: 10000`) keep working; each
+/// provider maps the level onto whatever it exposes:
+///
+/// | level | Anthropic budget | OpenAI o*/gpt-5 effort | DeepSeek/GLM | Qwen | Gemini 2.5 budget (flash/pro) | Gemini 3 level | Ollama |
+/// |---|---|---|---|---|---|---|---|
+/// | 0 off    | none   | minimal/low | disabled | off           | 0 / 128    | low  | think:false |
+/// | 1 low    | 2 048  | low         | enabled  | on, 2 048     | 2 048      | low  | think:true  |
+/// | 2 medium | 10 000 | medium      | enabled  | on, 10 000    | 10 000     | high | think:true  |
+/// | 3 high   | 32 000 | high        | enabled  | on, 32 000    | 24 576/32 000 | high | think:true |
+/// | 4 xhigh  | 128 000¹ | xhigh, else high | enabled | on, capped² | 24 576/32 768 | high | think:true |
+/// | 5 max    | 256 000¹ | the highest it takes | enabled | on, capped² | 24 576/32 768 | high | think:true |
+/// | auto     | provider default (no field sent) |||||||
+///
+/// ¹ Adaptive Anthropic models take `xhigh`/`max` by name; budget models get
+///   the budget capped below `max_tokens`. ² Below the output cap.
+///
+/// `xhigh` and `max` are #213: models that offer them could not be asked
+/// for them. A model without them gets the nearest value it does accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    pub const LOW_BUDGET: u32 = 2_048;
+    pub const MEDIUM_BUDGET: u32 = 10_000;
+    pub const HIGH_BUDGET: u32 = 32_000;
+    pub const XHIGH_BUDGET: u32 = 128_000;
+    pub const MAX_BUDGET: u32 = 256_000;
+
+    /// `0`–`5`, `off|low|medium|high|xhigh|max`, or `auto` (→ `None`). A bare
+    /// number ≥ 100 is taken as a raw token budget (legacy `/thinking N`).
+    pub fn parse(s: &str) -> Option<Option<u32>> {
+        let t = s.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "auto" | "default" => Some(None),
+            "0" | "off" | "none" => Some(Some(0)),
+            "1" | "low" | "min" | "minimal" => Some(Some(Self::LOW_BUDGET)),
+            "2" | "medium" | "med" | "mid" => Some(Some(Self::MEDIUM_BUDGET)),
+            "3" | "high" => Some(Some(Self::HIGH_BUDGET)),
+            "4" | "xhigh" | "x-high" => Some(Some(Self::XHIGH_BUDGET)),
+            // A real ceiling now: the highest value the model accepts, and
+            // a budget every provider caps at what the request allows.
+            "5" | "max" => Some(Some(Self::MAX_BUDGET)),
+            _ => t.parse::<u32>().ok().filter(|n| *n >= 100).map(|n| Some(n)),
+        }
+    }
+
+    pub fn to_budget(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Low => Self::LOW_BUDGET,
+            Self::Medium => Self::MEDIUM_BUDGET,
+            Self::High => Self::HIGH_BUDGET,
+            Self::XHigh => Self::XHIGH_BUDGET,
+            Self::Max => Self::MAX_BUDGET,
+        }
+    }
+
+    /// Bucket any budget back into a level; `None` = auto. The upper two
+    /// thresholds are the ones Anthropic's adaptive models already used,
+    /// so a raw `/thinking 100000` means the same thing everywhere.
+    pub fn from_budget(b: Option<u32>) -> Option<Self> {
+        match b {
+            None => None,
+            Some(0) => Some(Self::Off),
+            Some(n) if n <= 4_096 => Some(Self::Low),
+            Some(n) if n <= 16_000 => Some(Self::Medium),
+            Some(n) if n <= 64_000 => Some(Self::High),
+            Some(n) if n <= 200_000 => Some(Self::XHigh),
+            Some(_) => Some(Self::Max),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+            Self::XHigh => 4,
+            Self::Max => 5,
+        }
+    }
+
+    /// `{level, name, budget}` for the sidebar selector; `level: null` = auto.
+    pub fn json(b: Option<u32>) -> serde_json::Value {
+        match Self::from_budget(b) {
+            None => serde_json::json!({"level": null, "name": "auto", "budget": null}),
+            Some(l) => serde_json::json!({"level": l.number(), "name": l.name(), "budget": b}),
+        }
+    }
+
+    /// `thinking_update` envelope broadcast after any change.
+    pub fn update_payload(b: Option<u32>) -> serde_json::Value {
+        serde_json::json!({"type": "thinking_update", "thinking": Self::json(b)})
+    }
+
+    /// Human label for status lines: `2 medium (10000 tokens)` / `auto`.
+    pub fn describe(b: Option<u32>) -> String {
+        match (Self::from_budget(b), b) {
+            (None, _) => "auto (provider default)".to_string(),
+            (Some(l), Some(n)) => format!("{} {} ({n} tokens)", l.number(), l.name()),
+            (Some(l), None) => format!("{} {}", l.number(), l.name()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamRequest {
     pub model: String,
@@ -1068,7 +1471,14 @@ pub struct StreamRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDef>,
     pub max_tokens: u32,
-    /// Anthropic extended-thinking budget. `None` disables thinking.
+    /// Extended-thinking budget — the wire form of [`ThinkingLevel`]
+    /// (`ThinkingLevel::to_budget` / `from_budget`). `None` = provider default; `Some(0)` =
+    /// explicitly OFF on providers that expose a switch (DeepSeek/GLM
+    /// `thinking.type=disabled`, Qwen `enable_thinking=false`, OpenAI
+    /// o-series/gpt-5 `reasoning_effort=low`, Gemini flash
+    /// `thinkingBudget=0`); Anthropic sends no thinking block either way.
+    /// Research uses `Some(0)`: a 10k-char digest on deepseek-v4 spent
+    /// 5–13k reasoning tokens (77–89 s) versus 4–7 s with thinking off.
     pub thinking_budget: Option<u32>,
     /// Per-call override for the per-chunk idle timeout. `None` falls
     /// back to the global `stream_chunk_timeout()` (driven by the user
@@ -1102,6 +1512,41 @@ pub struct Usage {
     /// as `None`. `Some(0)` ⇒ provider explicitly reported zero
     /// reasoning tokens (distinct from "didn't report").
     pub reasoning_output_tokens: Option<u32>,
+}
+
+impl Usage {
+    /// Every prompt token the provider read: uncached + cache reads + cache
+    /// writes. `input_tokens` holds the uncached part only (Anthropic's
+    /// convention), but the gateway, the provider bill and the web Usage
+    /// page all call the whole prompt "input" — showing the uncached part
+    /// as `in` made one turn read 16k here and 32k there.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input_tokens as u64
+            + self.cache_read_input_tokens.unwrap_or(0) as u64
+            + self.cache_creation_input_tokens.unwrap_or(0) as u64
+    }
+
+    /// The `Nin/Nout` part of a `[tokens: …]` line, each side broken down
+    /// by type: `in` includes cache, `out` includes thinking.
+    pub fn tokens_note(&self) -> String {
+        let r = self.cache_read_input_tokens.unwrap_or(0);
+        let w = self.cache_creation_input_tokens.unwrap_or(0);
+        let cache = match (r, w) {
+            (0, 0) => String::new(),
+            (r, 0) => format!(" ({r} cached)"),
+            (0, w) => format!(" ({w} cache-write)"),
+            (r, w) => format!(" ({r} cached, {w} cache-write)"),
+        };
+        let thinking = match self.reasoning_output_tokens.unwrap_or(0) {
+            0 => String::new(),
+            t => format!(" ({t} thinking)"),
+        };
+        format!(
+            "{}in{cache}/{}out{thinking}",
+            self.prompt_tokens(),
+            self.output_tokens
+        )
+    }
 }
 
 impl Default for Usage {
@@ -1263,6 +1708,11 @@ pub fn provider_has_credentials(cfg: &crate::config::AppConfig) -> bool {
 /// no-auth local provider). Same logic the GUI's auto-fallback path uses.
 pub fn kind_has_credentials(kind: Option<ProviderKind>) -> bool {
     let Some(kind) = kind else { return false };
+    // A gateway-locked install has no credentials of its own: only the
+    // gateway route (checked separately by callers) makes a provider usable.
+    if crate::shared::gateway_providers_locked() {
+        return false;
+    }
     match kind {
         ProviderKind::AgentSdk => true,
         ProviderKind::Ollama
@@ -1273,7 +1723,8 @@ pub fn kind_has_credentials(kind: Option<ProviderKind>) -> bool {
         | ProviderKind::LlamaCpp => true,
         // OpenAI-compatible = local runtimes (vLLM / llama.cpp / SGLang / Atlas)
         // pointed at OPENAI_COMPAT_BASE_URL; auth is optional (key sent if set).
-        ProviderKind::OpenAICompat => true,
+        // LiteLLM is self-hosted with optional auth on the same terms.
+        ProviderKind::OpenAICompat | ProviderKind::LiteLlm => true,
         // ChatGptCodex auths via a file-based OAuth token, not an env
         // var, so the generic api_key_env() probe below always misses.
         ProviderKind::ChatGptCodex => {
@@ -1294,6 +1745,243 @@ pub fn kind_has_credentials(kind: Option<ProviderKind>) -> bool {
     }
 }
 
+/// Whether `kind` is something this user could actually send a request to —
+/// by its own credentials, or with the gateway supplying them.
+///
+/// The model picker lists only reachable providers (issue #215). Kept as its
+/// own function rather than inlined in the loop so the rule can be tested: it
+/// decides what a user sees, and getting it wrong in the strict direction
+/// makes working providers vanish, which is worse than the noise it removes.
+/// The providers a gateway-locked install serves (`THCLAWS_GATEWAY_PROVIDERS`
+/// set), in display order: the ones its gateway routes for this config.
+/// `/providers` lists exactly these there instead of the Featured /
+/// Additional tiers, most of which that install cannot reach.
+pub fn locked_install_providers(cfg: &crate::config::AppConfig) -> Vec<ProviderKind> {
+    ProviderKind::display_ordered()
+        .into_iter()
+        .filter(|k| thclaws_gateway::for_kind(cfg, *k).is_some())
+        .collect()
+}
+
+/// Every provider a locked install offers — the kinds whose gateway segment
+/// the lock routes — whether or not the user has signed in yet.
+/// [`locked_install_providers`] is the usable subset (needs a credential).
+pub fn locked_offered_providers() -> Vec<ProviderKind> {
+    let routed = crate::shared::gateway_routed_providers();
+    ProviderKind::display_ordered()
+        .into_iter()
+        .filter(|k| {
+            thclaws_gateway::provider_segment(*k)
+                .is_some_and(|s| routed.iter().any(|r| r.eq_ignore_ascii_case(s)))
+        })
+        .collect()
+}
+
+/// On a locked install with no credential for its gateway, the one thing to
+/// tell the user: sign in to their organisation. `None` otherwise.
+pub fn locked_sign_in_hint() -> Option<String> {
+    if !crate::shared::gateway_providers_locked() || thclaws_gateway::has_access_key() {
+        return None;
+    }
+    Some(sign_in_hint_for(&crate::branding::current().name))
+}
+
+fn sign_in_hint_for(name: &str) -> String {
+    format!(
+        "Not signed in to {name} — Settings → Sign in with browser, or run `thclaws cloud login --browser`."
+    )
+}
+
+/// The model a locked install must switch to when `current` isn't served
+/// by any of the `routed` gateway segments; `None` when `current` is fine.
+/// Prefers `default_model`, else the first routed provider's own default.
+pub fn locked_model_override(
+    current: &str,
+    routed: &[String],
+    default_model: Option<&str>,
+) -> Option<String> {
+    let served = |seg: &str| routed.iter().any(|r| r.trim().eq_ignore_ascii_case(seg));
+    if routed.iter().all(|r| r.trim().is_empty()) {
+        return None;
+    }
+    if ProviderKind::detect(current)
+        .and_then(thclaws_gateway::provider_segment)
+        .is_some_and(served)
+    {
+        return None;
+    }
+    if let Some(d) = default_model.map(str::trim).filter(|d| !d.is_empty()) {
+        return Some(d.to_string());
+    }
+    routed.iter().find_map(|seg| {
+        ProviderKind::display_ordered()
+            .into_iter()
+            .find(|k| {
+                thclaws_gateway::provider_segment(*k)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(seg.trim()))
+            })
+            .map(|k| k.default_model().to_string())
+    })
+}
+
+pub(crate) fn kind_is_reachable(cfg: &crate::config::AppConfig, kind: ProviderKind) -> bool {
+    kind_has_credentials(Some(kind)) || thclaws_gateway::for_kind(cfg, kind).is_some()
+}
+
+/// The `<provider>/` prefix a listing from `kind`'s endpoint must carry so
+/// a copied id routes back through [`ProviderKind::detect`]. Mirrors the
+/// `with_strip_model_prefix` argument each arm of `repl::build_provider`
+/// passes; `openai-compat` is the one place where the prefix (`oai/`) and
+/// the provider name diverge.
+fn listing_model_prefix(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::LMStudio => "lmstudio/",
+        ProviderKind::VLlm => "vllm/",
+        ProviderKind::LlamaCpp => "llamacpp/",
+        ProviderKind::LiteLlm => "litellm/",
+        ProviderKind::OpenAICompat => "oai/",
+        _ => "",
+    }
+}
+
+/// Build a throwaway provider whose only job is `list_models()` — for a
+/// `kind` that is NOT necessarily the session's active one. `build_provider`
+/// can't serve this: it derives the kind from `config.model`, so the picker
+/// could never ask "what does the LiteLLM box have?" while the user sits on
+/// Anthropic.
+///
+/// Same env resolution as [`openai::probe_compat_limits`]: per-kind base-URL
+/// env → `default_endpoint()`, key from the keychain → the per-kind env →
+/// a placeholder (these backends have optional auth and ignore the header
+/// when unset). Returns `None` for a kind the endpoint doesn't own.
+pub fn build_listing_provider(kind: ProviderKind) -> Option<std::sync::Arc<dyn Provider>> {
+    if !kind.lists_from_endpoint() {
+        return None;
+    }
+    let base = kind
+        .endpoint_env()
+        .and_then(|v| std::env::var(v).ok())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| kind.default_endpoint().map(String::from))?;
+    if matches!(kind, ProviderKind::Ollama | ProviderKind::OllamaAnthropic) {
+        // Both Ollama kinds list from the same native `/api/tags`.
+        return Some(std::sync::Arc::new(
+            crate::providers::ollama::OllamaProvider::new().with_base_url(base),
+        ));
+    }
+    let key = crate::secrets::get(kind.name())
+        .or_else(|| kind.api_key_env().and_then(|v| std::env::var(v).ok()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "local-no-auth".to_string());
+    let url = if base.ends_with("/chat/completions") {
+        base
+    } else {
+        format!("{}/chat/completions", base.trim_end_matches('/'))
+    };
+    Some(std::sync::Arc::new(
+        crate::providers::openai::OpenAIProvider::new(key)
+            .with_base_url(url)
+            .with_strip_model_prefix(listing_model_prefix(kind)),
+    ))
+}
+
+/// Ask `kind`'s endpoint for its model list, bounded so an unreachable host
+/// can't stall a picker. `None` = we could not reach it (keep the catalogue);
+/// `Some(ids)` = the authoritative set, empty included.
+pub async fn live_model_ids(kind: ProviderKind, timeout_ms: u64) -> Option<Vec<String>> {
+    let provider = build_listing_provider(kind)?;
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        provider.list_models(),
+    )
+    .await
+    {
+        Ok(Ok(models)) => Some(models.into_iter().map(|m| m.id).collect()),
+        _ => None,
+    }
+}
+
+/// Build the `model_picker_open` payload for the session's **active**
+/// provider — the per-provider modal `/model` (no arg) opens, and the one
+/// the GUI pops after a key is stored.
+///
+/// `None` when there is nothing worth opening: fewer than `min_rows`
+/// choices, or an endpoint-owned provider we could not reach (better no
+/// modal than a modal listing models the box does not serve).
+///
+/// Extracted from two copies that had drifted — `shell_dispatch`'s `/model`
+/// arm and `ipc`'s post-key switch.
+pub async fn build_model_picker_payload(
+    cfg: &crate::config::AppConfig,
+    min_rows: usize,
+) -> Option<String> {
+    let kind = cfg.detect_provider_kind().ok()?;
+    let name = crate::model_catalogue::provider_kind_name(kind);
+    let cat = crate::model_catalogue::EffectiveCatalogue::load();
+    let mut rows = cat.list_models_for_provider(name);
+    rows.retain(|(_, e)| e.chat != Some(false));
+    if name == "openrouter" && cfg.openrouter_free_only {
+        rows.retain(|(_, e)| e.free == Some(true));
+    }
+    // Gateway routing is strictly metered: unpriced models 400 upstream.
+    if crate::providers::thclaws_gateway::hides_unpriced_models(cfg, name) {
+        rows.retain(|(_, e)| e.input_per_mtok.is_some() && e.output_per_mtok.is_some());
+    }
+    if kind.lists_from_endpoint() {
+        // Built from the live config (not `build_listing_provider`) so each
+        // kind keeps its own id prefix — `ollama-anthropic` in particular
+        // lists over the Anthropic surface, not `/api/tags`.
+        let provider = crate::repl::build_provider(cfg).ok()?;
+        let live = tokio::time::timeout(
+            std::time::Duration::from_millis(2000),
+            provider.list_models(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let meta: std::collections::HashMap<String, crate::model_catalogue::ModelEntry> =
+            rows.drain(..).collect();
+        rows = live
+            .into_iter()
+            .map(|m| {
+                let entry = meta.get(&m.id).cloned().unwrap_or_default();
+                (m.id, entry)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if rows.len() < min_rows {
+        return None;
+    }
+    let model_rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|(id, e)| {
+            serde_json::json!({
+                "id": crate::model_catalogue::canonical_model_id(name, id),
+                "context": e.context,
+                // dev-plan/57: the window may be the provider's blanket
+                // default rather than a published figure. The picker renders
+                // those as `200k?` — printing a floor as a specification is
+                // what #190 was.
+                "context_unverified": e.context_unverified(),
+                "max_output": e.max_output,
+                // Plan-10: surfaced for the OpenRouter "Free only" toggle in
+                // the Settings modal. Other providers leave this None.
+                "free": e.free,
+            })
+        })
+        .collect();
+    Some(
+        serde_json::json!({
+            "type": "model_picker_open",
+            "provider": name,
+            "current": cfg.model,
+            "models": model_rows,
+        })
+        .to_string(),
+    )
+}
+
 /// Build the cross-provider model-list payload the sidebar's inline
 /// model picker dropdown consumes. Catalogue rows for every known
 /// provider plus a live Ollama probe so models the user just
@@ -1307,20 +1995,52 @@ pub async fn build_all_models_payload() -> String {
     let cat = crate::model_catalogue::EffectiveCatalogue::load();
     let app_cfg = crate::config::AppConfig::load().unwrap_or_default();
     let free_only_or = app_cfg.openrouter_free_only;
-    let ollama_live: Vec<String> = {
-        let base = std::env::var("OLLAMA_BASE_URL")
-            .unwrap_or_else(|_| crate::providers::ollama::DEFAULT_BASE_URL.to_string());
-        let provider = crate::providers::ollama::OllamaProvider::new().with_base_url(base);
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(800),
-            provider.list_models(),
-        )
+    // Providers whose endpoint owns the list (`lists_from_endpoint`): ask
+    // each one directly instead of rendering catalogue rows it may no
+    // longer serve. Probed concurrently so the dropdown still opens in one
+    // timeout, not one per backend.
+    //
+    // Only Ollama is probed unconditionally (long-standing behaviour — it is
+    // the one backend users expect to "just be there"); the rest need a
+    // configured base URL, so we don't knock on localhost:1234/4000/8000/8080
+    // for every user who never set them up. OllamaAnthropic is left out: it
+    // shares Ollama's host but needs `ollama-anthropic/` ids, and it has no
+    // catalogue rows either, so it has never appeared in this picker.
+    const ENDPOINT_OWNED: &[ProviderKind] = &[
+        ProviderKind::Ollama,
+        ProviderKind::LMStudio,
+        ProviderKind::VLlm,
+        ProviderKind::LlamaCpp,
+        ProviderKind::LiteLlm,
+        ProviderKind::OpenAICompat,
+    ];
+    let probe_kinds: Vec<ProviderKind> = ENDPOINT_OWNED
+        .iter()
+        .copied()
+        .filter(|k| {
+            matches!(k, ProviderKind::Ollama)
+                || k.endpoint_env()
+                    .and_then(|v| std::env::var(v).ok())
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .collect();
+    let endpoint_live: std::collections::HashMap<ProviderKind, Vec<String>> =
+        futures::future::join_all(probe_kinds.into_iter().map(|k| async move {
+            let ms = if matches!(k, ProviderKind::Ollama) {
+                800
+            } else {
+                1500
+            };
+            (k, live_model_ids(k, ms).await)
+        }))
         .await
-        {
-            Ok(Ok(models)) => models.into_iter().map(|m| m.id).collect(),
-            _ => Vec::new(),
-        }
-    };
+        .into_iter()
+        .filter_map(|(k, ids)| ids.map(|ids| (k, ids)))
+        .collect();
+    let ollama_live: Vec<String> = endpoint_live
+        .get(&ProviderKind::Ollama)
+        .cloned()
+        .unwrap_or_default();
     let opencodego_live: Vec<String> = {
         let key = std::env::var("OPENCODE_GO_API_KEY").ok();
         match key {
@@ -1363,6 +2083,22 @@ pub async fn build_all_models_payload() -> String {
         if pod && kind.tier() != ProviderTier::Featured {
             continue;
         }
+        // Issue #215: a provider the user cannot actually reach has no
+        // business in the picker. This listed all ~30 kinds fully populated
+        // from the shipped catalogue, so someone holding a single key scrolled
+        // past hundreds of models they would get a 401 from — the one they
+        // could use was the hard one to find.
+        //
+        // `kind_has_credentials` is the same predicate the GUI's auto-fallback
+        // already trusts, and it is not merely "is there an API key": keyless
+        // local runtimes (Ollama, vLLM, llama.cpp, LM Studio, OpenAI-compatible)
+        // and the file-OAuth Codex path all answer true on their own terms.
+        // The gateway arm matters just as much — a gateway-routed provider is
+        // reachable with no local key at all, and dropping it here would take
+        // away the models hosted users have.
+        if !kind_is_reachable(&app_cfg, *kind) {
+            continue;
+        }
         let provider_featured = kind.tier() == ProviderTier::Featured;
         // (id) -> (context, featured, context_unverified). `featured` =
         // gateway-servable: a Featured-tier provider with a priced catalogue
@@ -1395,9 +2131,19 @@ pub async fn build_all_models_payload() -> String {
                 ),
             );
         }
-        if matches!(kind, ProviderKind::Ollama) {
-            for id in &ollama_live {
-                model_ids.entry(id.clone()).or_insert((None, false, false));
+        // The endpoint is authoritative: keep only what it reports, and let
+        // the catalogue contribute the context window for the ids that
+        // survive. A row cached from an earlier `/model` switch no longer
+        // resurrects a model the proxy has since dropped.
+        if let Some(live) = endpoint_live.get(kind) {
+            let catalogued = std::mem::take(&mut model_ids);
+            for id in live {
+                let canonical = crate::model_catalogue::canonical_model_id(name, id);
+                let meta = catalogued
+                    .get(&canonical)
+                    .copied()
+                    .unwrap_or((None, false, false));
+                model_ids.insert(canonical, meta);
             }
         }
         if matches!(kind, ProviderKind::OpenCodeGo) {
@@ -1449,6 +2195,65 @@ pub async fn build_all_models_payload() -> String {
     .to_string()
 }
 
+/// How long a built picker payload stays good. Long enough that opening the
+/// dropdown twice in a row cannot disagree with itself; short enough that a
+/// backend started a minute ago shows up without a restart.
+const PICKER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static PICKER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, String)>>> =
+    std::sync::OnceLock::new();
+
+/// The picker payload, rebuilt at most once per [`PICKER_CACHE_TTL`].
+///
+/// Issue #215: every open re-parsed the catalogue, re-read settings **and**
+/// live-probed each endpoint-owned backend with an 800 ms / 1500 ms timeout.
+/// A probe that timed out dropped that provider's whole group, so two opens
+/// a second apart could disagree — which is what "very unreliable" meant.
+/// Caching does not make a slow endpoint fast, but it stops the same question
+/// getting two different answers while nothing has changed.
+pub async fn all_models_payload_cached() -> String {
+    if let Some(hit) = picker_cache_hit(PICKER_CACHE_TTL) {
+        return hit;
+    }
+    let body = build_all_models_payload().await;
+    picker_cache_store(&body);
+    body
+}
+
+/// The cached payload if it is still younger than `ttl`. Takes the TTL as an
+/// argument so a test can ask for the expired answer without sleeping out the
+/// real minute.
+fn picker_cache_hit(ttl: std::time::Duration) -> Option<String> {
+    PICKER_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|c| match &*c {
+            Some((at, body)) if at.elapsed() < ttl => Some(body.clone()),
+            _ => None,
+        })
+}
+
+fn picker_cache_store(body: &str) {
+    if let Ok(mut c) = PICKER_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *c = Some((std::time::Instant::now(), body.to_string()));
+    }
+}
+
+/// Drop the cached picker payload — for when something that changes the
+/// answer happened, rather than waiting out the TTL.
+pub fn invalidate_picker_cache() {
+    if let Ok(mut c) = PICKER_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *c = None;
+    }
+}
+
 /// Pick the default model for the highest-priority provider the user
 /// actually has usable credentials for — their own API key (env or
 /// keychain) **or** a gateway route — scanning in the order
@@ -1463,7 +2268,54 @@ pub async fn build_all_models_payload() -> String {
 /// a probed-reachable local runtime — in memory only — after the
 /// configured provider fails to build; this picks the preferred *paid*
 /// default when nothing is configured yet.
+/// Model ids that have left the catalogue, and what to use instead.
+///
+/// A persisted `model` counts as "explicit" at load, so the credential-aware
+/// default never re-runs for an existing workspace — a retired id would sit in
+/// `.thclaws/settings.json` forever. That is not a cosmetic problem: a model
+/// with no priced catalogue entry is not gateway-servable, so
+/// `gateway_overlay_for_model` returns `None`, routing falls through to BYOK,
+/// and a gateway user with no keys of their own gets "No keys" on a workspace
+/// that worked yesterday.
+///
+/// Both the bare id and the `deepseek/`-prefixed spelling are listed. They fail
+/// differently — the bare one matches no catalogue entry at all, while the
+/// prefixed one still resolves to OpenRouter's copy of the same retired model
+/// and would route to a DeepSeek endpoint that no longer serves it — so both
+/// need repointing.
+pub const RETIRED_MODELS: &[(&str, &str)] = &[
+    // DeepSeek retired the V4 flash line from api.deepseek.com (it left the
+    // `deepseek` catalogue block on 2026-09-10); `deepseek-flash` is the
+    // successor and is priced, hence gateway-servable.
+    ("deepseek-v4-flash", "deepseek-flash"),
+    ("deepseek/deepseek-v4-flash", "deepseek-flash"),
+];
+
+/// The successor for a retired model id, or `None` when `model` is still good.
+/// Case-insensitive to match the rest of the model-id handling here.
+pub fn retired_model_successor(model: &str) -> Option<&'static str> {
+    RETIRED_MODELS
+        .iter()
+        .find(|(old, _)| model.eq_ignore_ascii_case(old))
+        .map(|(_, new)| *new)
+}
+
 pub fn preferred_default_model(cfg: &crate::config::AppConfig) -> Option<String> {
+    // On a DGX Spark appliance the box *is* the provider: AI Server's
+    // gateway is already running on loopback and needs no credentials, so it
+    // outranks any cloud tier below. Read-only — the probe happened once at
+    // startup (`aiserver::bootstrap`), and only when nothing had pinned
+    // `LITELLM_BASE_URL`, so this cannot override a configured provider.
+    if let Some(d) = crate::aiserver::cached() {
+        return Some(d.model_id());
+    }
+    // An agent's own process under a workspace host on the box: the host
+    // found the Suite and passed its model down (it skips discovery).
+    if let Ok(m) = std::env::var("THCLAWS_AISERVER_MODEL") {
+        if !m.trim().is_empty() {
+            return Some(m.trim().to_string());
+        }
+    }
     // Ordered (provider, model) preference: the first provider the user can
     // reach — own key OR a gateway route — picks the session default. Models
     // are pinned explicitly (not `kind.default_model()`) so the credential-
@@ -1471,7 +2323,7 @@ pub fn preferred_default_model(cfg: &crate::config::AppConfig) -> Option<String>
     // each provider's standalone default. All four are priced in the
     // catalogue, so they're gateway-servable for proxied sessions.
     const ORDER: &[(ProviderKind, &str)] = &[
-        (ProviderKind::DeepSeek, "deepseek-v4-flash"),
+        (ProviderKind::DeepSeek, "deepseek-flash"),
         (ProviderKind::DashScope, "dashscope/qwen3.7-max"),
         (ProviderKind::OpenAI, "gpt-5.5"),
         (ProviderKind::Anthropic, "claude-sonnet-4-6"),
@@ -1488,6 +2340,118 @@ pub fn preferred_default_model(cfg: &crate::config::AppConfig) -> Option<String>
 
 #[cfg(test)]
 mod tests {
+
+    /// Issue #215: the picker listed every provider kind fully populated from
+    /// the shipped catalogue, so a user with one key scrolled past hundreds of
+    /// models that would 401. It now lists only what the user can reach.
+    ///
+    /// The strict direction is the dangerous one — a predicate that is too
+    /// harsh makes working providers disappear — so this pins both sides:
+    /// a keyed provider without its key is out, and a keyless local runtime
+    /// stays in.
+    #[test]
+    fn the_picker_lists_only_providers_the_user_can_reach() {
+        let _g = crate::kms::test_env_lock();
+        let cfg = crate::config::AppConfig::default();
+
+        let key_var = ProviderKind::Anthropic
+            .api_key_env()
+            .expect("anthropic is key-authenticated");
+        let prev = std::env::var(key_var).ok();
+
+        std::env::remove_var(key_var);
+        assert!(
+            !super::kind_is_reachable(&cfg, ProviderKind::Anthropic),
+            "a key-authenticated provider with no key must not be listed"
+        );
+
+        std::env::set_var(key_var, "sk-test");
+        assert!(
+            super::kind_is_reachable(&cfg, ProviderKind::Anthropic),
+            "and must come back the moment the key is set"
+        );
+        std::env::remove_var(key_var);
+
+        // Keyless by nature: reachability is the gate, not a credential.
+        // These are the ones a naive "has an API key?" check would wrongly
+        // hide, leaving local-model users with an empty picker.
+        for kind in [
+            ProviderKind::Ollama,
+            ProviderKind::LMStudio,
+            ProviderKind::VLlm,
+            ProviderKind::LlamaCpp,
+            ProviderKind::OpenAICompat,
+            ProviderKind::LiteLlm,
+        ] {
+            assert!(
+                super::kind_is_reachable(&cfg, kind),
+                "{} needs no key and must stay listed",
+                kind.name()
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var(key_var, v),
+            None => std::env::remove_var(key_var),
+        }
+    }
+    /// Issue #215, the other half: the payload is cached so two opens a second
+    /// apart cannot disagree. Three things have to hold, and each one of them
+    /// failing looks like the bug the cache was meant to fix — a stale list, a
+    /// list that never refreshes, or a list that ignores a key the user just
+    /// added.
+    #[test]
+    fn the_picker_cache_expires_and_can_be_dropped() {
+        let _g = crate::kms::test_env_lock();
+        super::invalidate_picker_cache();
+
+        assert!(
+            super::picker_cache_hit(super::PICKER_CACHE_TTL).is_none(),
+            "an empty cache must miss, not serve an empty list"
+        );
+
+        super::picker_cache_store("{\"type\":\"all_models_list\"}");
+        assert_eq!(
+            super::picker_cache_hit(super::PICKER_CACHE_TTL).as_deref(),
+            Some("{\"type\":\"all_models_list\"}"),
+            "a fresh entry is served as-is"
+        );
+
+        // The expiry path, without sleeping out the real TTL: nothing is old
+        // enough to survive a zero-length one.
+        assert!(
+            super::picker_cache_hit(std::time::Duration::ZERO).is_none(),
+            "an entry past its TTL must miss so the list can refresh"
+        );
+
+        // What `store_provider_key` relies on — a new key must not wait 60s.
+        super::invalidate_picker_cache();
+        assert!(
+            super::picker_cache_hit(super::PICKER_CACHE_TTL).is_none(),
+            "invalidation must drop the entry immediately"
+        );
+    }
+
+    /// `/models` on a user-pointed provider says which endpoint it asked,
+    /// because "no models for openai-compat" tells the user nothing about
+    /// the box they actually configured.
+    #[test]
+    fn endpoint_hint_names_the_configured_url() {
+        let _g = crate::kms::test_env_lock();
+        std::env::remove_var("OPENAI_COMPAT_BASE_URL");
+        let d = super::endpoint_hint(ProviderKind::OpenAICompat);
+        assert!(d.contains("localhost:8000"), "default shown: {d}");
+        assert!(d.contains("OPENAI_COMPAT_BASE_URL"), "names the var: {d}");
+
+        std::env::set_var("OPENAI_COMPAT_BASE_URL", "http://vllm.internal:9000/v1");
+        let set = super::endpoint_hint(ProviderKind::OpenAICompat);
+        assert!(set.contains("vllm.internal:9000"), "got: {set}");
+        std::env::remove_var("OPENAI_COMPAT_BASE_URL");
+
+        // A catalogued provider has no user endpoint — fall back to its name.
+        assert_eq!(super::endpoint_hint(ProviderKind::Anthropic), "anthropic");
+    }
+
     use super::*;
 
     // `codex/` (OpenAIResponses) models are hidden from the cross-provider
@@ -1783,6 +2747,45 @@ mod tests {
     }
 
     #[test]
+    fn sis_is_byok_only_and_has_no_shared_default_endpoint() {
+        // `sis/` routes to the workspace endpoint; bare qwen ids keep
+        // going to mainland DashScope, so the two stay distinguishable
+        // the same way `qc/` does.
+        assert_eq!(
+            ProviderKind::detect("sis/qwen3.8-flash"),
+            Some(ProviderKind::Sis)
+        );
+        assert_eq!(
+            ProviderKind::detect("qwen-max"),
+            Some(ProviderKind::DashScope),
+            "bare qwen-* must not be captured by the sis prefix"
+        );
+        assert_eq!(ProviderKind::Sis.name(), "sis");
+        assert_eq!(ProviderKind::Sis.api_key_env(), Some("SIS_API_KEY"));
+        assert_eq!(ProviderKind::Sis.endpoint_env(), Some("SIS_BASE_URL"));
+
+        // The load-bearing one. A SIS host embeds a workspace id, so a
+        // shared default would route one account's traffic into
+        // another's workspace. `build_provider` refuses without
+        // SIS_BASE_URL; this pins the absence so nobody "fixes" it by
+        // adding a plausible-looking URL.
+        assert_eq!(
+            ProviderKind::Sis.default_endpoint(),
+            None,
+            "SIS endpoints are per-workspace — there is no default to share"
+        );
+
+        // Additional, not Featured: the metered gateway sells the ten
+        // Featured providers and dropped the regional Alibaba siblings
+        // on 2026-08-10. SIS is BYOK, like QwenCloud.
+        assert_eq!(ProviderKind::Sis.tier(), ProviderTier::Additional);
+        assert!(
+            !ProviderKind::FEATURED_ORDER.contains(&ProviderKind::Sis),
+            "SIS must not appear in the Featured order"
+        );
+    }
+
+    #[test]
     fn detect_qc_prefix_routes_to_qwen_cloud_provider() {
         // `qc/` prefix is the short routing tag for Alibaba's
         // Singapore-region DashScope. Bare `qwen-*` (no prefix) still
@@ -1862,6 +2865,236 @@ mod tests {
         );
     }
 
+    /// The set of providers whose *endpoint* owns the model list. Getting
+    /// this wrong in either direction is a real bug: a missing kind keeps
+    /// showing models the box dropped, an extra one throws away a shipped
+    /// catalogue in favour of whatever a hosted API happens to enumerate.
+    #[test]
+    fn lists_from_endpoint_covers_user_pointed_backends() {
+        for k in [
+            ProviderKind::Ollama,
+            ProviderKind::OllamaAnthropic,
+            ProviderKind::LMStudio,
+            ProviderKind::VLlm,
+            ProviderKind::LlamaCpp,
+            ProviderKind::LiteLlm,
+            ProviderKind::OpenAICompat,
+        ] {
+            assert!(
+                k.lists_from_endpoint(),
+                "{} points at a user endpoint",
+                k.name()
+            );
+        }
+        for k in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAI,
+            ProviderKind::OpenRouter,
+            ProviderKind::Gemini,
+            ProviderKind::DashScope,
+            // Hosted, and its live list is probed separately in the picker.
+            ProviderKind::OpenCodeGo,
+        ] {
+            assert!(
+                !k.lists_from_endpoint(),
+                "{} ships a catalogue — don't let a listing replace it",
+                k.name()
+            );
+        }
+    }
+
+    /// `build_listing_provider` must reach the configured box, and must
+    /// re-prefix ids so a copied row pastes straight into `/model`.
+    #[tokio::test]
+    async fn live_model_ids_prefixes_and_is_authoritative() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "qwen3.8-flash-next-udq2", "object": "model"},
+                    {"id": "auto", "object": "model", "loaded": true},
+                    {"id": "qwen38-27b", "object": "model", "loaded": false},
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let _guard = crate::kms::test_env_lock();
+        let saved = std::env::var("LITELLM_BASE_URL").ok();
+        std::env::set_var("LITELLM_BASE_URL", format!("{}/v1", server.uri()));
+        let ids = live_model_ids(ProviderKind::LiteLlm, 5000).await;
+        match saved {
+            Some(v) => std::env::set_var("LITELLM_BASE_URL", v),
+            None => std::env::remove_var("LITELLM_BASE_URL"),
+        }
+
+        let mut ids = ids.expect("endpoint reachable");
+        ids.sort();
+        assert_eq!(ids, vec!["litellm/auto", "litellm/qwen3.8-flash-next-udq2"]);
+    }
+
+    /// An unreachable endpoint must report "unknown" (`None`), never an
+    /// empty list — the callers keep their catalogue rows on `None` and
+    /// would otherwise render a provider as having no models at all.
+    #[tokio::test]
+    async fn live_model_ids_is_none_when_endpoint_is_down() {
+        let _guard = crate::kms::test_env_lock();
+        let saved = std::env::var("LITELLM_BASE_URL").ok();
+        // Reserved-for-documentation address: nothing listens, connect fails.
+        std::env::set_var("LITELLM_BASE_URL", "http://127.0.0.1:1/v1");
+        let ids = live_model_ids(ProviderKind::LiteLlm, 2000).await;
+        match saved {
+            Some(v) => std::env::set_var("LITELLM_BASE_URL", v),
+            None => std::env::remove_var("LITELLM_BASE_URL"),
+        }
+        assert!(
+            ids.is_none(),
+            "unreachable endpoint is 'unknown', not 'empty'"
+        );
+    }
+
+    /// The bug this whole change exists for: `/model litellm/x` caches a
+    /// probed context window under the `litellm` provider key, but the
+    /// endpoint is per-machine. Once the operator swapped models on the
+    /// proxy, that cached row kept advertising a model `GET /v1/models` no
+    /// longer returns — in `/models`, in the sidebar picker, everywhere.
+    #[tokio::test]
+    async fn picker_payload_drops_cached_models_the_endpoint_no_longer_serves() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "qwen3.8-flash-next-udq2", "object": "model"},
+                    {"id": "auto", "object": "model"},
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let cat_dir = home.path().join("thclaws");
+        std::fs::create_dir_all(&cat_dir).expect("mkdir");
+        // A cache exactly like the one that shipped this report: `auto` is
+        // still served, `qwen38-ud-q2-mtp` is long gone, and both were
+        // written by `/model` probes against different base URLs.
+        std::fs::write(
+            cat_dir.join("model_catalogue.json"),
+            r#"{
+                "schema": 4,
+                "providers": {
+                    "litellm": {
+                        "models": {
+                            "litellm/auto": {"context": 262144, "source": "probe"},
+                            "litellm/qwen38-ud-q2-mtp": {"context": 262144, "source": "probe"}
+                        }
+                    }
+                },
+                "fallback": 128000
+            }"#,
+        )
+        .expect("write cache");
+
+        let _guard = crate::kms::test_env_lock();
+        let saved_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let saved_base = std::env::var("LITELLM_BASE_URL").ok();
+        std::env::set_var("XDG_CONFIG_HOME", home.path());
+        std::env::set_var("LITELLM_BASE_URL", format!("{}/v1", server.uri()));
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.model = "litellm/auto".to_string();
+        let payload = build_model_picker_payload(&cfg, 2).await;
+
+        match saved_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match saved_base {
+            Some(v) => std::env::set_var("LITELLM_BASE_URL", v),
+            None => std::env::remove_var("LITELLM_BASE_URL"),
+        }
+
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload.expect("picker opens for a reachable proxy"))
+                .expect("valid json");
+        let mut ids: Vec<&str> = payload["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .map(|m| m["id"].as_str().expect("id"))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec!["litellm/auto", "litellm/qwen3.8-flash-next-udq2"],
+            "the endpoint's list is the whole list"
+        );
+        // …and the cache is still useful for the ids that survived.
+        let auto = payload["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "litellm/auto")
+            .expect("auto listed");
+        assert_eq!(
+            auto["context"].as_u64(),
+            Some(262144),
+            "a surviving id keeps its cached context window"
+        );
+    }
+
+    /// Hosted providers have no endpoint to ask.
+    #[test]
+    fn build_listing_provider_declines_hosted_kinds() {
+        assert!(build_listing_provider(ProviderKind::Anthropic).is_none());
+        assert!(build_listing_provider(ProviderKind::OpenRouter).is_none());
+    }
+
+    #[test]
+    fn litellm_is_a_self_hosted_proxy_with_optional_auth() {
+        assert_eq!(
+            ProviderKind::detect("litellm/gpt-4o-mini"),
+            Some(ProviderKind::LiteLlm)
+        );
+        assert_eq!(
+            ProviderKind::detect("litellm/azure/my-deployment"),
+            Some(ProviderKind::LiteLlm),
+            "a namespaced alias keeps its inner slashes"
+        );
+        assert_eq!(ProviderKind::LiteLlm.name(), "litellm");
+        assert_eq!(
+            ProviderKind::LiteLlm.endpoint_env(),
+            Some("LITELLM_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::LiteLlm.default_endpoint(),
+            Some("http://localhost:4000/v1")
+        );
+        assert!(ProviderKind::LiteLlm.endpoint_user_configurable());
+        assert!(ProviderKind::ALL.contains(&ProviderKind::LiteLlm));
+        // The key is optional — usable (and buildable) with none set.
+        assert_eq!(ProviderKind::LiteLlm.api_key_env(), Some("LITELLM_API_KEY"));
+        assert!(ProviderKind::LiteLlm.has_key_available());
+        assert!(kind_has_credentials(Some(ProviderKind::LiteLlm)));
+        // A router, not local inference: masking and the org-policy gateway
+        // must keep treating its traffic as leaving the host.
+        assert!(!ProviderKind::LiteLlm.is_local());
+        // The EE Pack's gateway relays to the box's LiteLLM (dev-plan/73).
+        assert_eq!(
+            crate::providers::thclaws_gateway::provider_segment(ProviderKind::LiteLlm),
+            Some("litellm")
+        );
+    }
+
     // Serialises the env-var mutation in `preferred_default_model_*`
     // tests (api-key + gateway-key vars are process-global).
     static PREF_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1889,6 +3122,8 @@ mod tests {
             ProviderKind::ChatGptCodex,
             ProviderKind::AgentSdk,
             ProviderKind::AtlasCloud,
+            ProviderKind::Unifically,
+            ProviderKind::Requesty,
             ProviderKind::NineRouter,
             ProviderKind::QwenCloud,
             ProviderKind::ThaiLLM,
@@ -1927,6 +3162,42 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_install_moves_a_foreign_model_onto_its_gateway() {
+        let sis = vec!["sis".to_string()];
+        // Open-core default → the policy's default_model.
+        assert_eq!(
+            locked_model_override("claude-sonnet-4-6", &sis, Some("sis/qwen3.7-plus")).as_deref(),
+            Some("sis/qwen3.7-plus")
+        );
+        // No default_model → the first routed provider's own default.
+        assert_eq!(
+            locked_model_override("gpt-5.5", &sis, None).as_deref(),
+            Some(ProviderKind::Sis.default_model())
+        );
+        // A choice the gateway serves is kept, whatever default_model says.
+        assert_eq!(
+            locked_model_override("sis/deepseek-v3.2", &sis, Some("sis/qwen3.8-flash")),
+            None
+        );
+        // First routed provider wins, in the policy's order.
+        let two = vec!["deepseek".to_string(), "sis".to_string()];
+        assert_eq!(
+            locked_model_override("claude-sonnet-4-6", &two, None).as_deref(),
+            Some(ProviderKind::DeepSeek.default_model())
+        );
+        // No lock → nothing to do.
+        assert_eq!(locked_model_override("claude-sonnet-4-6", &[], None), None);
+    }
+
+    #[test]
+    fn the_sign_in_hint_names_the_organisation_and_both_ways_in() {
+        let h = sign_in_hint_for("SIS thClaws");
+        assert!(h.starts_with("Not signed in to SIS thClaws"));
+        assert!(h.contains("Sign in with browser"));
+        assert!(h.contains("thclaws cloud login --browser"));
+    }
+
+    #[test]
     fn display_ordered_is_featured_then_additional() {
         let ord = ProviderKind::display_ordered();
         // Every provider exactly once — no drops, no duplicates.
@@ -1950,6 +3221,63 @@ mod tests {
         );
         assert_eq!(ProviderKind::OpenAI.default_model(), "gpt-4.1");
         assert_eq!(ProviderKind::Anthropic.default_model(), "claude-sonnet-4-6");
+    }
+
+    /// Every model `preferred_default_model` can hand back must have a priced
+    /// catalogue entry, because that is exactly what makes it gateway-servable
+    /// (`gateway_overlay_for_model` → `is_priced`). When `deepseek-v4-flash`
+    /// left the `deepseek` catalogue block upstream this invariant broke
+    /// silently: the default still pointed at it, routing found no price, fell
+    /// through to BYOK, and gateway users with no keys of their own were told
+    /// "No keys". Pin the invariant rather than the one id that broke it.
+    #[test]
+    fn every_preferred_default_is_priced_and_therefore_gateway_servable() {
+        let cat = crate::model_catalogue::EffectiveCatalogue::load();
+        for (kind, model) in [
+            (ProviderKind::DeepSeek, "deepseek-flash"),
+            (ProviderKind::DashScope, "dashscope/qwen3.7-max"),
+            (ProviderKind::OpenAI, "gpt-5.5"),
+            (ProviderKind::Anthropic, "claude-sonnet-4-6"),
+        ] {
+            assert!(
+                cat.is_priced(model),
+                "{kind:?} default {model} has no priced catalogue entry, so the \
+                 gateway cannot serve it and a keyless user falls back to BYOK"
+            );
+        }
+    }
+
+    /// A workspace pinned to a retired id must land on the successor, in both
+    /// the bare and the `deepseek/`-prefixed spelling, and the successor must
+    /// itself still be a live id.
+    #[test]
+    fn retired_model_ids_repoint_to_a_live_successor() {
+        assert_eq!(
+            retired_model_successor("deepseek-v4-flash"),
+            Some("deepseek-flash")
+        );
+        assert_eq!(
+            retired_model_successor("deepseek/deepseek-v4-flash"),
+            Some("deepseek-flash")
+        );
+        // Case-insensitive, like the rest of the model-id handling.
+        assert_eq!(
+            retired_model_successor("DeepSeek-V4-Flash"),
+            Some("deepseek-flash")
+        );
+        // A live id is left alone.
+        assert_eq!(retired_model_successor("deepseek-flash"), None);
+        assert_eq!(retired_model_successor("gpt-5.5"), None);
+        // No entry may point at another retired entry, or load would need to
+        // iterate to reach a live id.
+        for (_, successor) in RETIRED_MODELS {
+            assert_eq!(
+                retired_model_successor(successor),
+                None,
+                "{successor} is itself retired — RETIRED_MODELS must map straight \
+                 to a live id"
+            );
+        }
     }
 
     #[test]
@@ -1984,7 +3312,7 @@ mod tests {
         cfg.gateway_use_for = vec!["openai".into(), "dashscope".into(), "deepseek".into()];
         assert_eq!(
             preferred_default_model(&cfg).as_deref(),
-            Some("deepseek-v4-flash")
+            Some("deepseek-flash")
         );
 
         // None configured (no gateway route, host keys cleared) → None so
@@ -2044,6 +3372,64 @@ mod tests {
         );
         assert_eq!(ProviderKind::Minimax.name(), "minimax");
         assert_eq!(ProviderKind::Minimax.default_model(), "minimax/MiniMax-M3");
+    }
+
+    #[test]
+    fn detect_unifically_prefix_routes_to_unifically_provider() {
+        assert_eq!(
+            ProviderKind::detect("unifically/google/gemini-3.5-flash"),
+            Some(ProviderKind::Unifically)
+        );
+        assert_eq!(
+            ProviderKind::detect("unifically/anthropic/claude-sonnet-5"),
+            Some(ProviderKind::Unifically)
+        );
+        assert_eq!(
+            ProviderKind::Unifically.api_key_env(),
+            Some("UNIFICALLY_API_KEY")
+        );
+        assert_eq!(
+            ProviderKind::Unifically.endpoint_env(),
+            Some("UNIFICALLY_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::Unifically.default_endpoint(),
+            Some("https://api.unifically.com/v1")
+        );
+        assert_eq!(ProviderKind::Unifically.name(), "unifically");
+        assert_eq!(
+            ProviderKind::Unifically.default_model(),
+            "unifically/google/gemini-3.5-flash"
+        );
+    }
+
+    #[test]
+    fn detect_requesty_prefix_routes_to_requesty_provider() {
+        assert_eq!(
+            ProviderKind::detect("requesty/openai/gpt-4o-mini"),
+            Some(ProviderKind::Requesty)
+        );
+        assert_eq!(
+            ProviderKind::detect("requesty/claude-sonnet-4-6"),
+            Some(ProviderKind::Requesty)
+        );
+        assert_eq!(
+            ProviderKind::Requesty.api_key_env(),
+            Some("REQUESTY_API_KEY")
+        );
+        assert_eq!(
+            ProviderKind::Requesty.endpoint_env(),
+            Some("REQUESTY_BASE_URL")
+        );
+        assert_eq!(
+            ProviderKind::Requesty.default_endpoint(),
+            Some("https://router.requesty.ai/v1")
+        );
+        assert_eq!(ProviderKind::Requesty.name(), "requesty");
+        assert_eq!(
+            ProviderKind::Requesty.default_model(),
+            "requesty/openai/gpt-4o-mini"
+        );
     }
 
     #[test]
@@ -2291,6 +3677,156 @@ mod tests {
         assert_eq!(
             ProviderKind::detect("gemma-4-26b-a4b-it"),
             Some(ProviderKind::Gemini)
+        );
+    }
+}
+
+#[cfg(test)]
+mod thinking_level_tests {
+    use super::ThinkingLevel as L;
+
+    /// `max` used to be an alias for `high`, i.e. 32_000 — a word promising a
+    /// ceiling that picked a middling number, so it was removed. #213 brings
+    /// it back as a real level: the highest value the model accepts, and a
+    /// budget no raw number can outrank (anything past 200_000 is `max` too).
+    #[test]
+    fn max_is_a_ceiling_not_an_alias_for_high() {
+        assert_eq!(L::parse("max"), Some(Some(L::MAX_BUDGET)));
+        assert!(L::MAX_BUDGET > L::XHIGH_BUDGET && L::XHIGH_BUDGET > L::HIGH_BUDGET);
+        assert_eq!(L::from_budget(L::parse("200000").unwrap()), Some(L::XHigh));
+        assert_eq!(L::from_budget(Some(1_000_000)), Some(L::Max));
+        assert_eq!(L::parse("high"), Some(Some(L::HIGH_BUDGET)));
+        assert_eq!(L::parse("3"), Some(Some(L::HIGH_BUDGET)));
+    }
+
+    #[test]
+    fn parse_levels_names_and_raw() {
+        assert_eq!(L::parse("0"), Some(Some(0)));
+        assert_eq!(L::parse("off"), Some(Some(0)));
+        assert_eq!(L::parse("1"), Some(Some(L::LOW_BUDGET)));
+        assert_eq!(L::parse("medium"), Some(Some(L::MEDIUM_BUDGET)));
+        assert_eq!(L::parse("3"), Some(Some(L::HIGH_BUDGET)));
+        assert_eq!(L::parse("auto"), Some(None));
+        assert_eq!(L::parse("12000"), Some(Some(12000)));
+        assert_eq!(L::parse("7"), None, "small bare numbers are not levels");
+        assert_eq!(L::parse("bogus"), None);
+    }
+
+    #[test]
+    fn budget_round_trips_through_buckets() {
+        for l in [L::Off, L::Low, L::Medium, L::High, L::XHigh, L::Max] {
+            assert_eq!(L::from_budget(Some(l.to_budget())), Some(l));
+        }
+        assert_eq!(L::parse("xhigh"), Some(Some(L::XHIGH_BUDGET)));
+        assert_eq!(L::parse("5"), Some(Some(L::MAX_BUDGET)));
+        assert_eq!(L::parse("max"), Some(Some(L::MAX_BUDGET)));
+        assert_eq!(L::from_budget(Some(50_000)), Some(L::High));
+        assert_eq!(L::from_budget(Some(500_000)), Some(L::Max));
+        assert_eq!(L::from_budget(None), None);
+        assert_eq!(L::from_budget(Some(12000)), Some(L::Medium));
+        assert_eq!(L::json(Some(0))["level"], 0);
+        assert!(L::json(None)["level"].is_null());
+        assert_eq!(L::update_payload(Some(32000))["thinking"]["name"], "high");
+    }
+}
+
+/// The HTTP client every provider streams through.
+///
+/// `reqwest::Client::new()` keeps idle connections forever and imposes
+/// no connect timeout. Over a long-lived process that is a slow leak of
+/// *latency*: the pool hands back a keep-alive socket the upstream shut
+/// hours ago, and with no connect timeout the request waits on the OS
+/// default before anything retries. The user sees a turn that produces
+/// no first token for tens of seconds, on every provider and every
+/// model, until the process restarts.
+///
+/// The three settings below are the same ones the cloud gateway adopted
+/// in June for exactly this symptom (`thclaws-cloud/gateway/src/state.rs`).
+/// A short idle timeout retires sockets before they go stale, TCP
+/// keepalive notices a dead peer, and `connect_timeout` fails a dead
+/// connection fast enough to retry cleanly.
+///
+/// Deliberately NO overall request timeout: a long generation is a
+/// legitimately long response, and a timeout here would sever it.
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .build()
+        // A builder failure here means the TLS backend is unusable, in
+        // which case a default client would not work either. Falling
+        // back keeps construction infallible for every caller.
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+#[cfg(test)]
+mod http_client_tests {
+    #[test]
+    fn the_usage_line_counts_cache_in_input_and_breaks_it_down() {
+        use super::Usage;
+        let u = |input: u32, w: Option<u32>, r: Option<u32>, t: Option<u32>| Usage {
+            input_tokens: input,
+            output_tokens: 78,
+            cache_creation_input_tokens: w,
+            cache_read_input_tokens: r,
+            reasoning_output_tokens: t,
+        };
+        assert_eq!(u(500, None, None, None).tokens_note(), "500in/78out");
+        assert_eq!(
+            u(500, Some(0), Some(0), Some(0)).tokens_note(),
+            "500in/78out"
+        );
+        // DeepSeek / OpenAI / Qwen: reads only; `in` is the whole prompt.
+        assert_eq!(
+            u(16_251, None, Some(16_128), None).tokens_note(),
+            "32379in (16128 cached)/78out"
+        );
+        assert_eq!(
+            u(21, Some(900), None, None).tokens_note(),
+            "921in (900 cache-write)/78out"
+        );
+        assert_eq!(
+            u(21, Some(900), Some(48_000), Some(60)).tokens_note(),
+            "48921in (48000 cached, 900 cache-write)/78out (60 thinking)"
+        );
+    }
+
+    /// Pins the settings, not the behaviour — reqwest exposes no getters,
+    /// so the guard this test gives is that the builder still accepts the
+    /// configuration and produces a client. The regression it exists for
+    /// is someone replacing a provider's `super::http_client()` with a
+    /// bare `Client::new()` again, which the grep in the sibling test
+    /// below catches.
+    #[test]
+    fn builds() {
+        let _ = super::http_client();
+    }
+
+    /// No provider may construct its own unconfigured client. A default
+    /// `reqwest::Client` keeps idle sockets forever and has no connect
+    /// timeout, which is how first-token latency degrades to tens of
+    /// seconds in a long-lived process.
+    #[test]
+    fn no_provider_uses_a_bare_client() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("providers dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("mod.rs") {
+                continue; // defines the helper + documents the anti-pattern
+            }
+            let src = std::fs::read_to_string(&path).expect("read provider");
+            if src.contains("Client::new()") {
+                offenders.push(path.file_name().unwrap().to_string_lossy().to_string());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "these providers build an unconfigured HTTP client — use super::http_client(): {offenders:?}"
         );
     }
 }

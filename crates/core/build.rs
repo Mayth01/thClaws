@@ -22,16 +22,53 @@ fn main() {
     // Always re-run when build.rs itself changes.
     println!("cargo:rerun-if-changed=build.rs");
 
-    let sha = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let dirty = match git(&["status", "--porcelain"]) {
-        Some(s) if !s.trim().is_empty() => "1",
-        Some(_) => "0",
-        None => "0",
+    // A per-customer build compiles an exported tree with no .git; the build
+    // scripts pass the commit they exported instead.
+    for v in [
+        "THCLAWS_BUILD_GIT_SHA",
+        "THCLAWS_BUILD_GIT_BRANCH",
+        "THCLAWS_BUILD_GIT_DIRTY",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+    let given = |v: &str| std::env::var(v).ok().filter(|s| !s.trim().is_empty());
+    let sha = given("THCLAWS_BUILD_GIT_SHA")
+        .or_else(|| git(&["rev-parse", "--short", "HEAD"]))
+        .unwrap_or_else(|| "unknown".into());
+    let branch = given("THCLAWS_BUILD_GIT_BRANCH")
+        .or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"]))
+        .unwrap_or_else(|| "unknown".into());
+    let dirty = match given("THCLAWS_BUILD_GIT_DIRTY") {
+        Some(d) => {
+            if d == "1" || d == "true" {
+                "1"
+            } else {
+                "0"
+            }
+        }
+        None => match git(&["status", "--porcelain"]) {
+            Some(s) if !s.trim().is_empty() => "1",
+            _ => "0",
+        },
     };
 
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
     let build_time = iso8601_utc_now();
+
+    // macOS asks for the microphone only when the program states why
+    // (NSMicrophoneUsageDescription); without it the first getUserMedia in
+    // voice mode is refused, or the process is killed. A `cargo build` binary
+    // and the release tarballs have no .app bundle to carry an Info.plist, so
+    // the statement is linked into the binary itself. Inside a .app the
+    // bundle's own Info.plist is the one macOS reads, and it carries the
+    // same key (release.yml, scripts/ee-build-macos.sh).
+    println!("cargo:rerun-if-changed=resources/macos-info.plist");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{dir}/resources/macos-info.plist"
+        );
+    }
 
     println!("cargo:rustc-env=THCLAWS_GIT_SHA={sha}");
     println!("cargo:rustc-env=THCLAWS_GIT_BRANCH={branch}");
@@ -71,6 +108,101 @@ fn main() {
         .map(|b| base64_encode(&b))
         .unwrap_or_default();
     println!("cargo:rustc-env=THCLAWS_EMBEDDED_POLICY_PUBKEY={embedded_b64}");
+
+    // Optional: bake the SIGNED policy into the binary too, so a customer
+    // without endpoint management gets ONE file instead of two. Resolved
+    // like the pubkey above: explicit env var, else the conventional
+    // `~/.config/thclaws/policy.json`.
+    //
+    // This does NOT replace the on-disk file — the runtime still prefers
+    // a file when one exists, which is what lets an org rotate policy by
+    // re-signing rather than rebuilding. The embedded copy is the
+    // fallback for "the file was never placed, or someone deleted it".
+    //
+    // Stored base64 so arbitrary JSON survives the rustc-env round trip.
+    // Not verified here: signature, expiry and binding are all checked at
+    // startup, against the same key, whichever source the policy came from.
+    println!("cargo:rerun-if-env-changed=THCLAWS_POLICY_FILE_EMBED");
+    let policy_path: Option<String> = match std::env::var("THCLAWS_POLICY_FILE_EMBED") {
+        Ok(p) if !p.trim().is_empty() => Some(p),
+        _ => default_policy_path().filter(|p| std::path::Path::new(p).exists()),
+    };
+    let embedded_policy_b64 = match policy_path {
+        Some(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            match std::fs::read(&path) {
+                Ok(bytes) => base64_encode(&bytes),
+                Err(e) => panic!("policy file at {path:?} unreadable: {e}"),
+            }
+        }
+        None => String::new(),
+    };
+    println!("cargo:rustc-env=THCLAWS_EMBEDDED_POLICY_JSON={embedded_policy_b64}");
+
+    // Refuse to start with no policy at all. Set automatically when this
+    // build carries BOTH a key and a policy — the combination that only a
+    // per-customer build produces, and the one where a missing policy can
+    // only mean the file was removed. A maintainer's local build picks up
+    // `policy.pub` alone and stays runnable, which is why the two are not
+    // conflated. `THCLAWS_REQUIRE_POLICY=1` forces it on for a customer
+    // who ships policy by MDM only and embeds nothing.
+    println!("cargo:rerun-if-env-changed=THCLAWS_REQUIRE_POLICY");
+    let forced = std::env::var("THCLAWS_REQUIRE_POLICY")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let require = forced || (!embedded_b64.is_empty() && !embedded_policy_b64.is_empty());
+    println!("cargo:rustc-env=THCLAWS_POLICY_REQUIRED={}", require as u8);
+
+    // ── Customer profile (per-customer EE builds) ────────────────────
+    //
+    // `THCLAWS_CUSTOMER=<id>` gives the build its own user-level profile
+    // (`~/.config/thclaws-<id>`, keychain service `thclaws-<id>`) so it never
+    // reads — or writes — a regular install's keys and settings. Unset =
+    // empty = `thclaws`, unchanged.
+    println!("cargo:rerun-if-env-changed=THCLAWS_CUSTOMER");
+    let customer = std::env::var("THCLAWS_CUSTOMER").unwrap_or_default();
+    let customer = customer.trim();
+    if !customer.is_empty() && !valid_customer_id(customer) {
+        panic!(
+            "THCLAWS_CUSTOMER={customer:?} is not a valid customer id: \
+             lowercase letters, digits and '-', starting with a letter or digit, at most 32 characters"
+        );
+    }
+    println!("cargo:rustc-env=THCLAWS_CUSTOMER={customer}");
+
+    // ── Customer logo (per-customer EE builds) ───────────────────────
+    //
+    // `THCLAWS_CUSTOMER_LOGO` / `THCLAWS_CUSTOMER_LOGO_DARK` name image
+    // files baked into the binary so a running build is visibly the
+    // customer's even before a policy loads. Explicit env only — never a
+    // home-dir default, so a maintainer's machine cannot leak a logo into
+    // someone else's build. Unset = empty = open-core, unchanged.
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    for (var, file, mime_var) in [
+        (
+            "THCLAWS_CUSTOMER_LOGO",
+            "customer_logo.bin",
+            "THCLAWS_CUSTOMER_LOGO_MIME",
+        ),
+        (
+            "THCLAWS_CUSTOMER_LOGO_DARK",
+            "customer_logo_dark.bin",
+            "THCLAWS_CUSTOMER_LOGO_DARK_MIME",
+        ),
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+        let (bytes, mime) = match std::env::var(var) {
+            Ok(p) if !p.trim().is_empty() => {
+                println!("cargo:rerun-if-changed={p}");
+                let bytes =
+                    std::fs::read(&p).unwrap_or_else(|e| panic!("{var} at {p:?} unreadable: {e}"));
+                (bytes, logo_mime(&p))
+            }
+            _ => (Vec::new(), ""),
+        };
+        std::fs::write(out_dir.join(file), bytes).expect("write customer logo");
+        println!("cargo:rustc-env={mime_var}={mime}");
+    }
 
     // ── Bundled SSO credentials ──────────────────────────────────────
     //
@@ -149,6 +281,32 @@ fn embed_windows_icon() {}
 /// isn't explicitly set. Mirrors the runtime loader's fallback so the
 /// solo-operator workflow is "drop the file once, both build and runtime
 /// pick it up."
+/// Conventional path for the signed policy at build time, mirroring
+/// `default_pubkey_path`. Same directory the runtime searches last.
+/// Image MIME type from the logo's extension. Anything unrecognised is
+/// refused at build time rather than served with a guessed type.
+fn logo_mime(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => panic!("customer logo {path:?}: use a .png, .svg, .jpg or .webp file"),
+    }
+}
+
+fn default_policy_path() -> Option<String> {
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())?;
+    Some(format!("{home}/.config/thclaws/policy.json"))
+}
+
 fn default_pubkey_path() -> Option<String> {
     let home = std::env::var("HOME")
         .ok()
@@ -175,7 +333,7 @@ fn decode_pubkey_bytes(raw: &[u8], path: &str) -> Vec<u8> {
             .collect::<Vec<_>>()
             .join("")
     } else {
-        trimmed.replace('\n', "").replace('\r', "")
+        trimmed.replace(['\n', '\r'], "")
     };
     let decoded = base64_decode(&inner)
         .unwrap_or_else(|e| panic!("policy pubkey at {path:?} is not valid base64: {e}"));
@@ -191,7 +349,7 @@ fn decode_pubkey_bytes(raw: &[u8], path: &str) -> Vec<u8> {
 /// Tiny self-contained base64 encoder so build.rs has no extra deps.
 fn base64_encode(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied().unwrap_or(0);
@@ -338,4 +496,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let y = y + if m <= 2 { 1 } else { 0 };
     (y, m, d)
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,31}$` — the id becomes a directory and a keychain
+/// service name.
+fn valid_customer_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }

@@ -92,7 +92,7 @@ pub struct GeminiProvider {
 impl GeminiProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key: api_key.into(),
             base_url: DEFAULT_BASE_URL.to_string(),
             next_tool_id: Arc::new(AtomicU64::new(0)),
@@ -234,6 +234,28 @@ impl GeminiProvider {
                 "maxOutputTokens": req.max_tokens,
             },
         });
+        // ThinkingLevel → Gemini. 2.5 takes a token budget (Pro's
+        // minimum is 128, so "off" clamps there); 3.x takes
+        // `thinkingLevel: low|high`. Gemma has no thinking config.
+        if let Some(level) = super::ThinkingLevel::from_budget(req.thinking_budget) {
+            let m = req.model.to_ascii_lowercase();
+            if let Some(accepted) = gemini_thinking_levels(&m) {
+                let lvl = gemini_nearest_level(level, accepted);
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingLevel": lvl});
+            } else if m.starts_with("gemini") {
+                let mut budget = level.to_budget();
+                if m.contains("pro") && budget < 128 {
+                    budget = 128;
+                }
+                if m.contains("flash") && budget > 24_576 {
+                    budget = 24_576;
+                }
+                if m.contains("pro") && budget > 32_768 {
+                    budget = 32_768;
+                }
+                body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": budget});
+            }
+        }
         // Gemma open-weights models are served via the same API but don't
         // support `systemInstruction` ("Developer instruction is not enabled")
         // or function calling ("Function calling is not enabled"). For Gemma
@@ -431,6 +453,7 @@ impl Provider for GeminiProvider {
             .json(&body)
             .send()
             .await
+            .inspect(crate::desktop_update::observe)
             .map_err(|e| Error::Provider(format!("http: {e}")))?;
 
         if !resp.status().is_success() {
@@ -661,16 +684,21 @@ pub fn parse_sse_event(raw: &str, state: &mut ParseState) -> Result<Vec<Provider
             let cached = u.get("cachedContentTokenCount").and_then(Value::as_u64);
             let cached_count = cached.unwrap_or(0);
             let uncached_input = total_input.saturating_sub(cached_count);
+            // 2.5+/3 thinking: `thoughtsTokenCount` is NOT inside
+            // candidatesTokenCount and Google bills it as output. Fold it in
+            // (the gateway does the same) and report it as reasoning, so
+            // `out` matches the bill and the thinking part shows.
+            let candidates = u
+                .get("candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let thoughts = u.get("thoughtsTokenCount").and_then(Value::as_u64);
             Usage {
                 input_tokens: uncached_input as u32,
-                output_tokens: u
-                    .get("candidatesTokenCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32,
+                output_tokens: (candidates + thoughts.unwrap_or(0)) as u32,
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: cached.map(|v| v as u32),
-                // Gemini doesn't surface reasoning-token counts.
-                reasoning_output_tokens: None,
+                reasoning_output_tokens: thoughts.map(|v| v as u32),
             }
         });
         out.push(ProviderEvent::MessageStop {
@@ -811,8 +839,77 @@ impl ThinkFilter {
     }
 }
 
+/// The `thinkingLevel` values a Gemini model accepts, or `None` when it
+/// wants a `thinkingBudget` instead.
+///
+/// Measured against the live API on 2026-09-21. Two things the ids do
+/// not tell you: `gemini-flash-latest` and `gemini-pro-latest` take a
+/// level despite not saying `3`, and the 3.x family splits — the newer
+/// models dropped `minimal`. No Gemini model accepts `none`, `xhigh` or
+/// `max`.
+///
+/// This replaces a `starts_with("gemini-3")` test that collapsed our
+/// four levels onto `low|high`, so a user asking for medium silently got
+/// high — the specific thing a reporter corrected us on in #213. The sets
+/// live in `model_catalogue.json` (`reasoning_efforts`).
+fn gemini_thinking_levels(model_lower: &str) -> Option<&'static [String]> {
+    // An unmeasured 3.x still takes a level; the conservative set is the one
+    // every measured 3.x shares.
+    static NO_MINIMAL: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec!["low".into(), "medium".into(), "high".into()]);
+    let id = model_lower.rsplit('/').next().unwrap_or(model_lower);
+    match crate::model_catalogue::reasoning_efforts(id) {
+        Some(v) if !v.is_empty() => Some(v),
+        _ if id.starts_with("gemini-3") => Some(NO_MINIMAL.as_slice()),
+        _ => None,
+    }
+}
+
+/// Our level on the set this model actually offers.
+fn gemini_nearest_level<S: AsRef<str>>(level: super::ThinkingLevel, accepted: &[S]) -> &str {
+    use super::ThinkingLevel as L;
+    let wanted: &[&str] = match level {
+        L::Off => &["minimal", "low"],
+        L::Low => &["low", "minimal"],
+        L::Medium => &["medium", "high"],
+        L::High | L::XHigh | L::Max => &["high", "medium"],
+    };
+    for w in wanted {
+        if let Some(found) = accepted.iter().find(|a| a.as_ref() == *w) {
+            return found.as_ref();
+        }
+    }
+    accepted.first().map_or("medium", |a| a.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn medium_reaches_the_models_that_have_a_medium() {
+        use crate::providers::ThinkingLevel as L;
+        let lvl = |model: &str, level| {
+            super::gemini_thinking_levels(model).map(|a| super::gemini_nearest_level(level, a))
+        };
+        // The reported bug: our four levels were collapsed onto
+        // `low|high`, so asking for medium silently got high.
+        assert_eq!(lvl("gemini-3.8-flash", L::Medium), Some("medium"));
+        assert_eq!(lvl("gemini-3.5-flash", L::Medium), Some("medium"));
+
+        // `minimal` exists on some 3.x and not others; "off" takes the
+        // lowest rung the model actually has.
+        assert_eq!(lvl("gemini-3.5-flash", L::Off), Some("minimal"));
+        assert_eq!(lvl("gemini-3.8-flash", L::Off), Some("low"));
+
+        // These take a level despite ids that do not say 3.x — they used
+        // to be handed a token budget instead.
+        assert_eq!(lvl("gemini-flash-latest", L::Medium), Some("medium"));
+        assert_eq!(lvl("gemini-pro-latest", L::High), Some("high"));
+
+        // 2.x is a budget, not a level.
+        assert_eq!(lvl("gemini-2.5-pro", L::Medium), None);
+        assert_eq!(lvl("gemini-2.0-flash", L::High), None);
+    }
     use super::*;
     use crate::providers::{assemble, collect_turn};
     use crate::types::Message;
@@ -909,6 +1006,24 @@ mod tests {
         assert_eq!(stop.output_tokens, 200);
         assert_eq!(stop.cache_read_input_tokens, Some(4500));
         assert_eq!(stop.cache_creation_input_tokens, None);
+    }
+
+    /// Thinking models bill `thoughtsTokenCount` as output on top of
+    /// candidatesTokenCount; the footer used to drop it (out 20, bill 320).
+    #[test]
+    fn parse_folds_thoughts_into_output_as_reasoning() {
+        let events = parse_all(&[
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":300,\"totalTokenCount\":420},\"modelVersion\":\"gemini-2.5-flash\"}",
+        ]);
+        let stop = events
+            .iter()
+            .find_map(|e| match e {
+                ProviderEvent::MessageStop { usage: Some(u), .. } => Some(u),
+                _ => None,
+            })
+            .expect("MessageStop with usage");
+        assert_eq!(stop.output_tokens, 320);
+        assert_eq!(stop.reasoning_output_tokens, Some(300));
     }
 
     #[test]
@@ -1203,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn build_body_places_system_in_systemInstruction() {
+    fn build_body_places_system_in_system_instruction() {
         let req = StreamRequest {
             model: "gemini-2.0-flash".into(),
             system: Some("you are helpful".into()),

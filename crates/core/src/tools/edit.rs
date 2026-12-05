@@ -11,6 +11,13 @@ impl Tool for EditTool {
         "Edit"
     }
 
+    fn audit_summary(&self, input: &Value) -> Option<super::AuditSummary> {
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|p| super::AuditSummary::targets([p.to_string()]))
+    }
+
     fn description(&self) -> &'static str {
         "Replace exactly one occurrence of `old_string` with `new_string` in a file. \
          Errors if `old_string` is not found or appears more than once, unless \
@@ -34,9 +41,24 @@ impl Tool for EditTool {
         true
     }
 
+    fn forces_approval(&self, input: &Value) -> bool {
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(crate::sandbox::Sandbox::forces_instructions_approval)
+    }
+
     async fn call(&self, input: Value) -> Result<String> {
         let raw_path = req_str(&input, "path")?;
-        let path = crate::sandbox::Sandbox::check_write(raw_path)?;
+        let path = crate::sandbox::Sandbox::check_write_approved(raw_path)?;
+        // Same rationale as Write: lead is a coordinator, never the author.
+        // Narrow exception for active merge-conflict resolution — see
+        // write.rs for the full reasoning.
+        if crate::team::is_team_lead() && !crate::team::lead_resolving_merge_conflict(&path) {
+            return Err(Error::Tool(format!(
+                "team lead may not edit source files (path: {raw_path}). Lead is a COORDINATOR — delegate every code change to the responsible teammate via SendMessage. (Exception: when a git merge is in progress and this file has `<<<<<<<` markers, you may edit the conflict markers out. That doesn't apply here.)"
+            )));
+        }
         let old = req_str(&input, "old_string")?;
         let new = req_str(&input, "new_string")?;
         let replace_all = input

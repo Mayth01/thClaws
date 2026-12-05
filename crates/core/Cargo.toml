@@ -1,6 +1,6 @@
 [package]
 name = "thclaws-core"
-version = "0.114.0"
+version = "0.159.0"
 edition = "2021"
 description = "thClaws — native Rust AI agent workspace with CLI and desktop GUI."
 license = "MIT OR Apache-2.0"
@@ -48,6 +48,9 @@ rustyline = "14"
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 sha2 = "0.10"
+# x402 test payments (dev-plan/74): EIP-712 hashing + secp256k1 signing.
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.10"
 tar = "0.4"
 # Gzip codec for the thClaws.cloud agent package format (dev-plan/34).
 # `tar` alone produces uncompressed archives; pairing with flate2 gives
@@ -98,8 +101,9 @@ rustybuzz = "0.14"
 icu_segmenter = { version = "1.5", features = ["auto"] }
 # Post-process PdfCreate output: printpdf writes outline /Title as
 # Literal UTF-8 (viewers read PDFDocEncoding → Thai mojibake); we
-# re-encode titles as UTF-16BE+BOM. Same version printpdf uses.
-lopdf = "0.31"
+# re-encode titles as UTF-16BE+BOM. Newer than the copy printpdf pulls
+# in (0.31); the two only meet through the PDF bytes.
+lopdf = "0.42"
 # DOCX generation backing DocxCreate. Markdown → Word XML via docx-rs's
 # document builder; renders runs/paragraphs/tables/headings/lists with
 # explicit fontTable references (Calibri for Latin, Noto Sans Thai for
@@ -113,7 +117,7 @@ rust_xlsxwriter = "0.94"
 # OOXML XML emit/parse — used by PptxCreate to assemble slide XML
 # inside the bundled minimal pptx template, and by Tier 2's XlsxRead /
 # DocxRead / PptxRead to walk extracted document.xml / sheet1.xml.
-quick-xml = "0.39"
+quick-xml = "0.41"
 # RFC 4180 CSV parser used by XlsxCreate to ingest CSV/TSV string input.
 # JSON 2D-array input is also accepted (typed cells); CSV is the more
 # common form so reusing a vetted parser beats hand-rolling quote/escape.
@@ -123,7 +127,7 @@ csv = "1"
 # (no formula evaluation) — values are pulled per-cell as their raw
 # Excel-typed form (Number / String / Bool / DateTime) and serialized
 # to CSV or JSON depending on the tool's `format` argument.
-calamine = "0.34"
+calamine = "0.38"
 # XLSX read+modify+write used by XlsxEdit. Purpose-built for round-trip
 # format preservation: load a file, mutate specific cells / sheets, save
 # without touching unrelated formatting (the XLSX skill's headline
@@ -153,7 +157,7 @@ native-dialog = { version = "0.9.6", optional = true }
 # `thclaws-policy-tool` keypair generator. Verifier-only callers (the main
 # binary) compile without `rand_core` — the dependency lands when the
 # policy-tool bin pulls it in.
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "pkcs8", "pem"] }
 # Cron-expression parser used by the scheduling subsystem to validate
 # expressions at `thclaws schedule add` time and to compute next-fire
 # times in the in-process scheduler (Step 2). chrono is already a
@@ -205,7 +209,7 @@ jsonschema = { version = "0.46", default-features = false }
 # for the Thai segmenter (Burntsushi, battle-tested via ripgrep).
 # Both gated behind the `kms_search_index` feature so users who
 # don't want the ~4-5 MB binary cost can build without them.
-tantivy = { version = "0.26", optional = true }
+tantivy = { version = "0.27", optional = true }
 fst = { version = "0.4", optional = true }
 
 [features]
@@ -258,6 +262,12 @@ wiremock = "0.6"
 # `server::run` in a background task, connects via tokio-tungstenite,
 # round-trips shell_input → chat_* / terminal_* envelopes.
 tokio-tungstenite = "0.29"
+# Drive `api_v1::router()` through tower's `oneshot` instead of binding
+# a port, so the /v1 surface's status codes, auth headers and error
+# envelopes are covered by unit tests. Both already resolve as
+# transitive deps of axum — no new crates enter the tree.
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 # Embed the .ico resource into the Windows PE so Explorer / taskbar /
 # alt-tab pick up the icon. Only pulled in for Windows targets; macOS
@@ -272,7 +282,7 @@ winresource = "0.1"
 # File Explorer double-click) otherwise detaches stdout entirely.
 # Issue #48.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 # kill(pid, 0) probe used by the scheduler daemon's PID-file
 # liveness check. Already a transitive dep via tokio + reqwest;

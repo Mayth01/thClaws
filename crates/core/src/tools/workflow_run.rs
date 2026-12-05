@@ -138,6 +138,10 @@ impl Tool for WorkflowRunTool {
         "WorkflowRun"
     }
 
+    fn audit_kind(&self) -> crate::audit::AuditToolKind {
+        crate::audit::AuditToolKind::Workflow
+    }
+
     fn description(&self) -> &'static str {
         "Author and run a JavaScript orchestration workflow in a sandboxed Boa \
          runtime to handle deterministic fan-out, multistep pipelines, or \
@@ -290,7 +294,7 @@ impl Tool for WorkflowRunTool {
                 Vec<crate::providers::Usage>,
             ),
             tokio::task::JoinError,
-        > = tokio::task::spawn_blocking(move || {
+        > = crate::workdir::spawn_blocking_scoped(move || {
             crate::workflow::set_task_tool(task_tool);
             crate::workflow::set_usage_sink(true);
             #[cfg(feature = "gui")]

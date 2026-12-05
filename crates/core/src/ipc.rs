@@ -46,6 +46,12 @@ pub type PendingAsks = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Strin
 /// the transport.
 pub type DispatchFn = Arc<dyn Fn(String) + Send + Sync>;
 
+/// One id per connection. Monotonic, never reused within a process.
+pub fn next_viewer_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Transport-specific bridge fired when the frontend requests a quit
 /// (`{"type": "app_close"}`). Wry sets `ControlFlow::Exit`; the WS
 /// layer drops the connection / shuts down the server.
@@ -118,6 +124,12 @@ fn ipc_memory_store(ctx: &IpcContext) -> Option<crate::memory::MemoryStore> {
 /// [`handle_ipc`] for each inbound message.
 #[derive(Clone)]
 pub struct IpcContext {
+    /// Identity of the client on the other end of this context, minted once
+    /// per connection (one WebSocket, or the one desktop window). The live
+    /// browser view is ref-counted per viewer, and the desktop rebuilds its
+    /// `dispatch` `Arc` on every message — so the closure's address is NOT a
+    /// client identity, and keying viewers on it would leak one per start.
+    pub viewer_id: u64,
     /// `true` for cloud `--serve` mode (no desktop wry window). Used
     /// by `get_cwd` to skip the workspace-folder modal — the cloud
     /// engine's cwd is fixed at `/workspace` by the runner template;
@@ -156,18 +168,18 @@ fn strip_wrapping_quotes(s: &str) -> &str {
     }
 }
 
-/// Whether the installed shell `shell_id` declares `perm` in its
-/// manifest. Used to enforce the `model.read` / `model.write` flags on
-/// the `gui_shell_model_*` arms (a shell can't switch the app model
-/// without explicitly asking for it).
+/// Whether the installed shell `shell_id` holds `perm`: declared in its
+/// manifest, and not a project shell from an untrusted folder. Used to
+/// enforce the `model.read` / `model.write` flags on the
+/// `gui_shell_model_*` arms (a shell can't switch the app model without
+/// explicitly asking for it).
 fn shell_has_permission(shell_id: &str, perm: &str) -> bool {
     if shell_id.is_empty() {
         return false;
     }
     crate::gui_shell::ShellRegistry::new()
-        .resolve(shell_id)
-        .map(|s| s.manifest().permissions.iter().any(|p| p == perm))
-        .unwrap_or(false)
+        .granted_permissions(shell_id)
+        .is_some_and(|perms| perms.iter().any(|p| p == perm))
 }
 
 /// Serialize a session's messages into the flat `{role, text}` shape a
@@ -272,13 +284,20 @@ fn mcp_server_names_in_scope(user: bool) -> std::collections::HashSet<String> {
 /// (`gui_shell_key_set`) stores keys through the exact same rules
 /// instead of a parallel implementation that could drift.
 fn store_provider_key(provider: &str, key: &str) -> (bool, String, &'static str) {
+    // The model picker lists only providers the user can reach and caches that
+    // answer for a minute. Saving a key changes the answer, so the cache has
+    // to go now — otherwise the provider you just configured stays missing
+    // from the picker for up to a minute, which looks exactly like the key
+    // not having been accepted. Cleared here because this function is the one
+    // place keys are stored, by design.
+    crate::providers::invalidate_picker_cache();
     if provider.is_empty() || key.is_empty() {
         (false, "provider and key are required".to_string(), "")
     } else {
         let env_var = crate::providers::ProviderKind::from_name(provider)
             .and_then(|k| k.api_key_env())
             .or_else(|| crate::secrets::service_env_var(provider));
-        let backend = crate::secrets::get_backend().unwrap_or(crate::secrets::Backend::Keychain);
+        let backend = crate::secrets::resolved_backend();
         match backend {
             crate::secrets::Backend::Keychain => match crate::secrets::set(provider, key) {
                 Ok(()) => {
@@ -344,55 +363,21 @@ fn announce_key_stored(provider: &str, ok: bool, error: &str, storage: &str, ctx
                 "type": "provider_update",
                 "provider": provider_name,
                 "model": new_cfg.model,
+                "thinking": crate::providers::ThinkingLevel::json(new_cfg.thinking_budget),
                 "provider_ready": ready,
             });
             (ctx.dispatch)(broadcast.to_string());
-            let cat = crate::model_catalogue::EffectiveCatalogue::load();
-            let mut models = cat.list_models_for_provider(provider);
-            models.retain(|(_, e)| e.chat != Some(false));
-            if provider == "openrouter" && new_cfg.openrouter_free_only {
-                models.retain(|(_, e)| e.free == Some(true));
-            }
-            // Gateway routing is strictly metered: unpriced
-            // models 400 upstream, so don't offer them.
-            if crate::providers::thclaws_gateway::hides_unpriced_models(&new_cfg, provider) {
-                models.retain(|(_, e)| e.input_per_mtok.is_some() && e.output_per_mtok.is_some());
-            }
-            let runtime_loaded = matches!(
-                provider,
-                "ollama" | "ollama-anthropic" | "lmstudio" | "vllm" | "llamacpp"
-            );
-            if models.len() >= 3 && !runtime_loaded {
-                let _ = crate::providers::ProviderKind::detect(&new_cfg.model);
-                let model_rows: Vec<serde_json::Value> = models
-                    .iter()
-                    .map(|(id, e)| {
-                        let canonical = crate::model_catalogue::canonical_model_id(provider, id);
-                        serde_json::json!({
-                            "id": canonical,
-                            "context": e.context,
-                            // dev-plan/57: the window may be the provider's
-                            // blanket default rather than a published figure.
-                            // The picker renders those as `200k?` — printing
-                            // a floor as a specification is what #190 was.
-                            "context_unverified": e.context_unverified(),
-                            "max_output": e.max_output,
-                            // Plan-10: surfaced for the
-                            // OpenRouter "Free only" toggle
-                            // in the Settings modal. Other
-                            // providers leave this None.
-                            "free": e.free,
-                        })
-                    })
-                    .collect();
-                let picker = serde_json::json!({
-                    "type": "model_picker_open",
-                    "provider": provider,
-                    "current": new_cfg.model,
-                    "models": model_rows,
-                });
-                (ctx.dispatch)(picker.to_string());
-            }
+            // Off-thread: the builder lists an endpoint-owned provider
+            // (LiteLLM / Ollama / …) over the network, and `handle_ipc` is
+            // sync. Same shape as the `request_all_models` arm.
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                if let Some(picker) =
+                    crate::providers::build_model_picker_payload(&new_cfg, 3).await
+                {
+                    dispatch(picker);
+                }
+            });
         } else {
             let provider_name = cfg.detect_provider().unwrap_or("unknown");
             let ready = crate::providers::provider_has_credentials(&cfg);
@@ -400,6 +385,7 @@ fn announce_key_stored(provider: &str, ok: bool, error: &str, storage: &str, ctx
                 "type": "provider_update",
                 "provider": provider_name,
                 "model": cfg.model,
+                "thinking": crate::providers::ThinkingLevel::json(cfg.thinking_budget),
                 "provider_ready": ready,
             });
             (ctx.dispatch)(broadcast.to_string());
@@ -430,15 +416,58 @@ fn shell_reply(request_id: u64, body: serde_json::Value) -> String {
 /// `tools.invoke:<tool>` permission — then only the declared tools (or
 /// the `tools.invoke:*` wildcard) are allowed. A shell that declares NO
 /// `tools.invoke:*` permission runs in legacy/unfettered mode (built-in
-/// + hand-installed dev shells that predate the scheme), and an
-/// unresolvable shell id is left unchanged too — so this is additive and
-/// never breaks existing shells. Marketplace shells are pushed to declare
-/// at publish time, not here.
-fn shell_tool_invoke_allowed(shell_id: &str, tool_name: &str) -> bool {
-    let Some(shell) = crate::gui_shell::ShellRegistry::new().resolve(shell_id) else {
-        return true; // unknown shell → legacy behaviour, unchanged
+/// + hand-installed dev shells that predate the scheme). An unresolvable
+/// shell id is refused, and the org's `deny_tools` applies to every shell.
+fn shell_tool_invoke_allowed(shell_id: &str, tool_name: &str) -> std::result::Result<(), String> {
+    let perms = if shell_id.is_empty() {
+        None
+    } else {
+        let registry = crate::gui_shell::ShellRegistry::new();
+        match registry.resolve(shell_id) {
+            // Holding nothing would read as legacy/unfettered below.
+            Some(s) if !registry.holds_manifest_grants(&s) => {
+                return Err(untrusted_shell_message(shell_id));
+            }
+            s => s.map(|s| s.manifest().permissions.clone()),
+        }
     };
-    tool_allowed_by_perms(&shell.manifest().permissions, tool_name)
+    shell_tool_invoke_check(
+        shell_id,
+        perms.as_deref(),
+        &crate::policy::denied_tools(),
+        tool_name,
+    )
+}
+
+fn untrusted_shell_message(shell_id: &str) -> String {
+    format!(
+        "GUI shell '{shell_id}' comes with this project folder, which isn't trusted; \
+         trust the folder to let it act"
+    )
+}
+
+/// Pure gate for `gui_shell_tool_invoke`: the org's `deny_tools` first
+/// (same rule as the agent loop), then an installed shell's manifest. An
+/// unknown or missing shell id is refused — it is client-supplied.
+fn shell_tool_invoke_check(
+    shell_id: &str,
+    shell_perms: Option<&[String]>,
+    denied: &[String],
+    tool_name: &str,
+) -> std::result::Result<(), String> {
+    if !crate::policy::tool_allowed_in(denied, tool_name) {
+        return Err(crate::policy::tool_denied_message(tool_name));
+    }
+    let Some(perms) = shell_perms else {
+        return Err(format!("unknown GUI shell '{shell_id}'"));
+    };
+    if !tool_allowed_by_perms(perms, tool_name) {
+        return Err(format!(
+            "tool '{tool_name}' not in this shell's manifest permissions \
+             (declare \"tools.invoke:{tool_name}\" to allow it)"
+        ));
+    }
+    Ok(())
 }
 
 /// Decode a base64 blob, write it into `<base>/_uploads/<unique>`, and
@@ -462,8 +491,8 @@ fn shell_upload_into(
     }
     let dir = crate::uploads::ensure_uploads_dir(base)
         .map_err(|e| format!("cannot use uploads dir: {e}"))?;
-    let dest = crate::uploads::unique_path(&dir, name);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
+    let dest = crate::uploads::write_unique(&dir, name, &bytes)
+        .map_err(|e| format!("write {}: {e}", dir.join(name).display()))?;
     let rel = dest
         .strip_prefix(base)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -507,6 +536,22 @@ fn job_view_json(v: &crate::research::JobView) -> serde_json::Value {
     })
 }
 
+/// The text a Files-tab preview falls back to when an office file can't be
+/// rendered.
+fn office_text(path: &std::path::Path) -> crate::error::Result<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "docx" => crate::tools::docx_read::extract_docx(path),
+        "pptx" => crate::tools::pptx_read::extract_pptx(path),
+        _ => crate::tools::xlsx_read::extract_xlsx(path, None, "csv")
+            .map(|csv| crate::file_preview::csv_to_markdown_table(&csv)),
+    }
+}
+
 /// Dispatch a single inbound IPC message. Routes by `msg.type` to one
 /// of ~70 message-type arms (see the body for the full inventory).
 ///
@@ -521,40 +566,577 @@ fn job_view_json(v: &crate::research::JobView) -> serde_json::Value {
 /// handled here is silently dropped (the WS-side dispatch surface IS
 /// `handle_ipc` — there's no fallback closure to delegate to).
 #[must_use = "callers must consult the returned bool to decide whether to fall through to a transport-specific dispatch"]
+/// Workspace-relative paths of the per-slide PNGs beside a rendered
+/// `deck.pdf`, for the Files tab's one-slide-at-a-time deck viewer.
+fn rel_slide_pngs(workspace: &std::path::Path, pdf: &std::path::Path) -> Vec<String> {
+    crate::tools::slide_render::slide_pngs(pdf)
+        .iter()
+        .map(|p| {
+            p.strip_prefix(workspace)
+                .unwrap_or(p.as_path())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect()
+}
+
+/// What one ingest produced, whichever route produced it (dev-plan/64
+/// P5.3). A file and a directory finish synchronously, a URL and a PDF
+/// on a spawned task — and all four owe the tab the same answer.
+struct IngestOutcome {
+    ok: bool,
+    alias: String,
+    images_copied: usize,
+    overwrote: bool,
+    error: String,
+    /// A directory ingest's own summary; there is no single alias.
+    bulk: Option<String>,
+}
+
+impl IngestOutcome {
+    fn failed(error: String) -> Self {
+        IngestOutcome {
+            ok: false,
+            alias: String::new(),
+            images_copied: 0,
+            overwrote: false,
+            error,
+            bulk: None,
+        }
+    }
+}
+
+impl From<crate::kms::IngestResult> for IngestOutcome {
+    fn from(r: crate::kms::IngestResult) -> Self {
+        IngestOutcome {
+            ok: true,
+            alias: r.alias,
+            images_copied: r.images_copied,
+            overwrote: r.overwrote,
+            error: String::new(),
+            bulk: None,
+        }
+    }
+}
+
+/// Everything an ingest owes the tab once it knows how it went: the
+/// result envelope, the follow-up the chosen mode implies, and a KMS
+/// list refresh. Held so the async routes can do exactly what the sync
+/// ones do instead of a second copy that drifts.
+struct IngestJob {
+    dispatch: DispatchFn,
+    id: Value,
+    raw_path: String,
+    kms_name: String,
+    mode: crate::kms::IngestMode,
+    force: bool,
+}
+
+impl IngestJob {
+    fn finish(self, out: IngestOutcome) {
+        // An alias collision is recoverable: the frontend surfaces a
+        // "Replace" action that re-sends with `force: true`. Flag it so
+        // the tab can tell a collision apart from a hard failure. Only
+        // meaningful when the caller didn't already force.
+        let collision = !out.ok && !self.force && out.error.contains("already exists");
+
+        // A directory has no single page to write up or research, so
+        // neither follow-up applies to one.
+        let single = out.ok && out.bulk.is_none();
+        let mut research_id = String::new();
+        let mut research_err = String::new();
+        if single && self.mode.is_research() {
+            let cfg = crate::config::AppConfig::load().unwrap_or_default();
+            match crate::repl::build_provider(&cfg) {
+                Ok(provider) => {
+                    let model = cfg.model.clone();
+                    let kms = self.kms_name.clone();
+                    let alias_c = out.alias.clone();
+                    let dispatch = self.dispatch.clone();
+                    let cap = self.mode.research_max_notes();
+                    tokio::spawn(async move {
+                        let mut jc = crate::research::JobConfig::default();
+                        // An ingest must never rewrite a page the user
+                        // already has. When the planner lands on an
+                        // existing note it adds a dated section instead,
+                        // and the old text is carried in code rather than
+                        // re-emitted by the model. Found live: an English
+                        // source rewrote a curated Thai page in English
+                        // and dropped the citations it had.
+                        jc.append = true;
+                        if let Some(cap) = cap {
+                            jc.max_notes = cap;
+                        }
+                        match crate::research::start_ingest(
+                            kms.clone(),
+                            alias_c.clone(),
+                            jc,
+                            provider,
+                            model,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(id) => {
+                                dispatch(
+                                    serde_json::json!({
+                                        "type": "research_focus", "id": id,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("[kms_ingest] atomic notes failed to start: {e}")
+                            }
+                        }
+                    });
+                    research_id = "pending".to_string();
+                }
+                Err(e) => research_err = format!("provider unavailable: {e}"),
+            }
+        }
+        // On success, hand the tab an agent prompt that upgrades the bare
+        // stub into a real curated page (summary + takeaways + wikilinks).
+        // The tab relays it as a normal chat turn so the main agent authors
+        // it with KmsRead/KmsSearch/KmsWrite. Empty when the ingest failed.
+        let summarize_prompt = if single && self.mode == crate::kms::IngestMode::Summary {
+            crate::kms::resolve(&self.kms_name)
+                .map(|k| {
+                    let src = k.root.join("sources").join(format!("{}.md", out.alias));
+                    crate::repl::build_kms_summarize_prompt(
+                        &self.kms_name,
+                        &out.alias,
+                        &src.to_string_lossy(),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        (self.dispatch)(
+            serde_json::json!({
+                "type": "kms_ingest_result",
+                "id": self.id,
+                "path": self.raw_path,
+                "kms": self.kms_name,
+                "ok": out.ok,
+                "alias": out.alias,
+                "images_copied": out.images_copied,
+                "overwrote": out.overwrote,
+                "collision": collision,
+                "summarize_prompt": summarize_prompt,
+                "mode": self.mode.as_str(),
+                "atomic": self.mode == crate::kms::IngestMode::Atomic,
+                "research": research_id,
+                "research_error": research_err,
+                "bulk": out.bulk,
+                "error": out.error,
+            })
+            .to_string(),
+        );
+        if out.ok {
+            (self.dispatch)(crate::kms::build_update_payload().to_string());
+        }
+    }
+}
+
+/// Send the `desktop_update_status` frame, and the first time a level's
+/// banner shows this launch, mirror it as one line into the Terminal tab.
+fn push_desktop_update(dispatch: &DispatchFn, st: &crate::desktop_update::Status) {
+    let payload = crate::desktop_update::payload(st);
+    let dismissed = payload["dismissed"].as_bool().unwrap_or(false);
+    dispatch(payload.to_string());
+    if !dismissed && crate::desktop_update::first_notice_for_level(st) {
+        if let Some(line) = st.notice_line() {
+            dispatch(crate::event_render::terminal_data_envelope(&format!(
+                "\r\n\x1b[33m{line}\x1b[0m\r\n"
+            )));
+        }
+    }
+}
+
+/// The org version-policy self-check, off the UI thread. `force` = sign-in
+/// just happened; otherwise at most once a minute (BotShell fires
+/// `frontend_ready` per agent). The first call also starts the periodic
+/// re-check.
+fn spawn_desktop_update_check(force: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static TICKER: AtomicBool = AtomicBool::new(false);
+    if crate::desktop_update::policy_cloud_url().is_none() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if !force && now.saturating_sub(last) < 60 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let timeout = std::time::Duration::from_secs(10);
+    tokio::spawn(async move {
+        crate::desktop_update::check_policy(timeout).await;
+    });
+    if !TICKER.swap(true, Ordering::Relaxed) {
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(crate::desktop_update::RECHECK_EVERY);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                crate::desktop_update::check_policy(timeout).await;
+            }
+        });
+    }
+}
+
+fn effective_cloud_url() -> String {
+    let cfg = crate::config::ProjectConfig::load().unwrap_or_default();
+    crate::cloud::resolve_cloud_url(None, cfg.cloud.as_ref())
+}
+
+/// Image attachments on a chat `shell_input`: `[{mediaType, data}]`, data =
+/// raw base64. Capped as defense-in-depth against a frontend that skips
+/// ChatView's per-image limit: at most 10 per message and ~67 MB of base64
+/// (50 MB raw) in total, past which all are dropped.
+fn parse_attachments(msg: &Value) -> Vec<(String, String)> {
+    const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+    const MAX_ATTACHMENTS_TOTAL_B64_BYTES: usize = 67 * 1024 * 1024;
+    let mut attachments: Vec<(String, String)> = msg
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let media_type = a.get("mediaType").and_then(|v| v.as_str())?;
+                    let data = a.get("data").and_then(|v| v.as_str())?;
+                    (!data.is_empty()).then(|| (media_type.to_string(), data.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        eprintln!(
+            "[ipc shell_input] dropping {} attachments over the {MAX_ATTACHMENTS_PER_MESSAGE}-per-message cap",
+            attachments.len() - MAX_ATTACHMENTS_PER_MESSAGE,
+        );
+        attachments.truncate(MAX_ATTACHMENTS_PER_MESSAGE);
+    }
+    let total_b64: usize = attachments.iter().map(|(_, d)| d.len()).sum();
+    if total_b64 > MAX_ATTACHMENTS_TOTAL_B64_BYTES {
+        eprintln!(
+            "[ipc shell_input] attachments total {total_b64} bytes (b64) exceed {MAX_ATTACHMENTS_TOTAL_B64_BYTES} cap; dropping all"
+        );
+        attachments.clear();
+    }
+    attachments
+}
+
+/// Sandbox check for an IPC arm that mutates a file. Multiuser uses
+/// `check_write` so a member can't rewrite `.thclaws/` (settings, hooks)
+/// through the Files tab any more than through the Write tool; single-user
+/// keeps `check`, as before.
+fn ipc_check_mut(path: &str) -> crate::error::Result<std::path::PathBuf> {
+    if crate::workdir::is_multiuser() {
+        crate::sandbox::Sandbox::check_write_approved(path)
+    } else {
+        crate::sandbox::Sandbox::check(path)
+    }
+}
+
+/// Multiuser: Folder instructions are the member's own `AGENTS.md`; the
+/// pod-global (`~/.config`) scope has no owner among members.
+fn ipc_instructions_path(scope: &str) -> Option<std::path::PathBuf> {
+    if !crate::workdir::is_multiuser() {
+        return crate::instructions::instructions_path(scope);
+    }
+    match scope {
+        "global" => None,
+        _ => Some(crate::workdir::current_workdir().join("AGENTS.md")),
+    }
+}
+
+const SHARED_SHELL_REFUSAL: &str =
+    "The shell tab isn't available in shared workspaces — a pod shell can read every member's folder.";
+const SHARED_SETTING_REFUSAL: &str =
+    "This setting is shared by every member of this workspace and can't be changed from here.";
+const SHARED_BROWSER_REFUSAL: &str =
+    "The managed browser is off in a shared workspace — each member would see and drive the same one.";
+const SHARED_INSTALL_REFUSAL: &str =
+    "Installing plugins or skills isn't available in shared workspaces — an install can start programs outside your folder.";
+
+/// C2: IPC arms that act on pod-global state (a shell, secrets, settings,
+/// the owner's connectors) and so must not run for one member of a
+/// multiuser pod.
+/// The Browser tab's address bar navigates the agent's browser, which holds
+/// the user's logged-in sessions; `file://`, `chrome://` and `javascript:`
+/// are not pages a person types there, and in that browser they read local
+/// files or run script. A bare host (`example.com`) is fine: playwright-mcp
+/// adds the scheme.
+pub(crate) fn takeover_url_ok(url: &str) -> bool {
+    let u = url.trim();
+    match u.split_once(':') {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme == "http" || scheme == "https" {
+                return true;
+            }
+            // `localhost:3000` / `example.com:8080` — a port, not a scheme.
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                && scheme.contains(['.'])
+                || (scheme == "localhost"
+                    && rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        }
+        None => !u.is_empty(),
+    }
+}
+
+fn multiuser_refusal(ty: &str) -> Option<&'static str> {
+    match ty {
+        "pty_open" | "pty_input" | "pty_resize" | "pty_close" | "shell_tab_enabled_set" => {
+            Some(SHARED_SHELL_REFUSAL)
+        }
+        "api_key_set"
+        | "api_key_clear"
+        | "secrets_backend_set"
+        | "endpoint_set"
+        | "endpoint_clear"
+        | "gateway_settings_set"
+        | "cloud_config_set"
+        | "cloud_sign_out"
+        | "cloud_browser_login"
+        | "remote_agent_set"
+        | "agent_config_set"
+        | "agent_unbind"
+        | "agent_save"
+        | "team_enabled_set"
+        | "media_tools_enabled_set"
+        | "hal_enabled_set"
+        | "sensitive_enabled_set"
+        | "browser_enabled_set"
+        | "openrouter_free_only_set"
+        | "fusion_config_set"
+        | "line_pair"
+        | "line_disconnect"
+        | "telegram_connect"
+        | "telegram_disconnect"
+        | "telegram_pairing_approve"
+        | "telegram_pairing_reject"
+        | "messenger_pair"
+        | "messenger_disconnect"
+        | "phone_home_connect"
+        | "phone_home_disconnect"
+        | "phone_home_pair"
+        | "gui_shell_key_set"
+        | "gui_shell_mode_set"
+        | "gui_shell_set_default"
+        | "workspace_trust"
+        | "workspace_trust_apply" => Some(SHARED_SETTING_REFUSAL),
+        "gui_shell_plugin_install" | "gui_shell_skill_install" => Some(SHARED_INSTALL_REFUSAL),
+        // The browser is off in a shared workspace (config.rs); these would
+        // only fail later, but one browser's frames and input must never be
+        // reachable from another member's socket.
+        "browser_screencast_start"
+        | "browser_screencast_stop"
+        | "browser_tab_select"
+        | "browser_cdp_input"
+        | "browser_input_call" => Some(SHARED_BROWSER_REFUSAL),
+        _ => None,
+    }
+}
+
+const NON_BROWSER_SHELL_REFUSAL: &str =
+    "The shell tab opens only from a browser tab or the desktop window.";
+
+/// #3: what a WebSocket client that is not a browser may not do — open a
+/// shell outside the Bash sandbox, or turn the shell tab on.
+pub(crate) fn browser_only_refusal(ty: &str) -> Option<&'static str> {
+    match ty {
+        "pty_open" | "pty_input" | "pty_resize" | "pty_close" | "shell_tab_enabled_set" => {
+            Some(NON_BROWSER_SHELL_REFUSAL)
+        }
+        "workspace_trust" => Some(NON_BROWSER_TRUST_REFUSAL),
+        _ => None,
+    }
+}
+
+const NON_BROWSER_TRUST_REFUSAL: &str =
+    "A folder is trusted only from a browser tab or the desktop window.";
+
+/// Whether a desktop IPC message came from the window's own page rather than
+/// an iframe in it. wry passes the sending frame's URL: the app is served at
+/// the root, a gui-shell under `/gui-shell/`, a srcdoc frame as `about:`.
+pub(crate) fn is_top_frame_uri(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    let path = rest
+        .find('/')
+        .map(|i| &rest[i..])
+        .unwrap_or("/")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    matches!(scheme, "thclaws" | "http" | "https") && matches!(path, "/" | "" | "/index.html")
+}
+
+/// Read once per process (Bash confinement) or per window open (the
+/// default tab), so trusting doesn't change them live.
+const TRUST_RESTART_KEYS: &[&str] = &[
+    "bash.sandbox",
+    "bash.sandbox_write_paths",
+    "guiShell.tabDefault",
+];
+
+/// `{"type":"workspace_trust_status",…}`: what trusting `dir` would enable.
+pub(crate) fn trust_status_frame(dir: &std::path::Path) -> Value {
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    serde_json::json!({
+        "type": "workspace_trust_status",
+        "path": dir.to_string_lossy(),
+        "withheld": crate::config::trust::withheld(dir, shells),
+    })
+}
+
+/// Trust `dir`, have the worker apply it, and tell the page.
+pub(crate) fn trust_and_apply(ctx: &IpcContext, dir: &std::path::Path) {
+    let (ok, frame) = trust_workspace(dir);
+    if ok {
+        let _ = ctx.shared.input_tx.send(ShellInput::FolderTrusted);
+    }
+    (ctx.dispatch)(frame.to_string());
+    (ctx.dispatch)(trust_status_frame(dir).to_string());
+}
+
+/// Text for the desktop's native trust dialog.
+pub(crate) fn trust_prompt_text(dir: &std::path::Path) -> String {
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    let items: Vec<String> = crate::config::trust::withheld(dir, shells)
+        .map(|w| w.items)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| match i.detail {
+            Some(d) => format!("{} ({d})", i.key),
+            None => i.key,
+        })
+        .collect();
+    let mut text = format!("ไว้ใจโฟลเดอร์ {}?", dir.display());
+    if !items.is_empty() {
+        text.push_str(&format!("\n\nจะเปิดใช้: {}", items.join(", ")));
+    }
+    text
+}
+
+/// `workspace_trust_result` for a trust the user declined.
+pub(crate) fn trust_declined_frame() -> String {
+    serde_json::json!({ "type": "workspace_trust_result", "ok": false, "declined": true })
+        .to_string()
+}
+
+/// Trust `dir` for the `workspace_trust` frame. The caller has already
+/// checked the frame came from the user; the bool is whether it took.
+pub(crate) fn trust_workspace(dir: &std::path::Path) -> (bool, Value) {
+    let fail = |e: String| {
+        let frame =
+            serde_json::json!({ "type": "workspace_trust_result", "ok": false, "error": e });
+        (false, frame)
+    };
+    if crate::workdir::is_multiuser() {
+        return fail(SHARED_SETTING_REFUSAL.into());
+    }
+    if crate::config::trust::hosted() {
+        return fail("This runtime already trusts its workspace.".into());
+    }
+    let shells = crate::gui_shell::registry::project_shells_with_permissions(dir);
+    let restart: Vec<String> = crate::config::trust::withheld(dir, shells)
+        .map(|w| w.items)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.key)
+        .filter(|k| TRUST_RESTART_KEYS.contains(&k.as_str()))
+        .collect();
+    match crate::config::trust::trust_folder(dir) {
+        Ok(()) => (
+            true,
+            serde_json::json!({
+                "type": "workspace_trust_result",
+                "ok": true,
+                "path": dir.to_string_lossy(),
+                "restart_needed": restart,
+            }),
+        ),
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+pub(crate) fn refusal_frame(ty: &str, msg: &Value, reason: &str) -> String {
+    multiuser_refusal_frame(ty, msg, reason)
+}
+
+fn multiuser_refusal_frame(ty: &str, msg: &Value, reason: &str) -> String {
+    match ty {
+        "pty_open" => {
+            serde_json::json!({ "type": "pty_open_result", "ok": false, "error": reason })
+        }
+        "shell_tab_enabled_set" => serde_json::json!({
+            "type": "shell_tab_enabled_result", "enabled": false, "ok": false, "error": reason,
+        }),
+        t if t.starts_with("gui_shell_") => {
+            let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            return shell_reply(id, serde_json::json!({ "error": reason }));
+        }
+        _ => serde_json::json!({ "type": "ipc_refused", "request": ty, "error": reason }),
+    }
+    .to_string()
+}
+
 pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
     let ty = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    if crate::workdir::is_multiuser() {
+        if let Some(reason) = multiuser_refusal(ty) {
+            (ctx.dispatch)(multiuser_refusal_frame(ty, &msg, reason));
+            return true;
+        }
+        if ty == "shell_tab_enabled_get" {
+            (ctx.dispatch)(
+                serde_json::json!({ "type": "shell_tab_enabled", "enabled": false }).to_string(),
+            );
+            return true;
+        }
+    }
     match ty {
         "app_close" => {
             (ctx.on_quit)();
         }
 
-        // M6.36 SERVE3: minimum-viable WS dispatch surface — just
-        // enough that a browser can send a message and observe events
-        // come back. Wry continues handling the rich path
-        // (image attachments via `LineWithImages`) — when this arm
-        // detects attachments, it returns false so wry falls through
-        // to its own richer handler. Web doesn't paste images today.
+        // Unified line input from either tab, desktop and `--serve` alike.
+        // Image attachments (chat paste / drop) ride as LineWithImages; the
+        // serve path used to return false here, which the WS reader
+        // ignores, so a pasted image left the chat "working" forever.
         "shell_input" | "chat_prompt" | "pty_write" => {
-            let has_attachments = msg
-                .get("attachments")
-                .and_then(|v| v.as_array())
-                .map(|arr| !arr.is_empty())
-                .unwrap_or(false);
-            if has_attachments {
-                // Defer to wry's rich handler so attachments aren't
-                // silently dropped. Web users hit only the plain-text
-                // path (no image-paste in browser yet).
-                let _ = (&ctx.pending_asks, &ctx.dispatch, &ctx.on_zoom);
-                return false;
-            }
+            let attachments = parse_attachments(&msg);
             let line = msg
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && attachments.is_empty() {
                 return true;
+            }
+            if msg.get("voice").and_then(|v| v.as_bool()) == Some(true) && !trimmed.starts_with('/')
+            {
+                crate::agent::mark_voice_turn(
+                    &trimmed,
+                    crate::agent::VoiceGender::parse(
+                        msg.get("voiceGender").and_then(|v| v.as_str()),
+                    ),
+                );
             }
             // dev-plan/32 Tier 3 Terminal-tab approval intercept. The
             // worker loop is blocked inside `dispatch_workflow_run`'s
@@ -582,11 +1164,23 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                     .to_string(),
                             ),
                         );
+                        // The chat composer flipped to "working" on submit.
+                        let _ = ctx
+                            .shared
+                            .events_tx
+                            .send(crate::shared_session::ViewEvent::TurnDone);
                         return true;
                     }
                 }
             }
-            let _ = ctx.shared.input_tx.send(ShellInput::Line(trimmed));
+            let _ = ctx.shared.input_tx.send(if attachments.is_empty() {
+                ShellInput::Line(trimmed)
+            } else {
+                ShellInput::LineWithImages {
+                    text: trimmed,
+                    images: attachments,
+                }
+            });
         }
 
         "frontend_ready" => {
@@ -596,20 +1190,85 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             // synthesises the same JSON via gui.rs's event-loop.
             ctx.shared.ready_gate.signal();
             (ctx.on_send_initial_state)();
+            // Every ready, not once: BotShell remounts App per bot and a
+            // frame sent before the new App subscribes is lost.
+            (ctx.dispatch)(crate::branding::payload().to_string());
+            (ctx.dispatch)(crate::confine::status_frame().to_string());
+            // Same for a pending approval: the WS connect replays it once,
+            // before the remounted App's modal subscribes, and the turn then
+            // waits forever. The modal drops ids it already holds.
+            for req in ctx.approver.unresolved_requests() {
+                (ctx.dispatch)(req.frame(false).to_string());
+            }
+            let dispatch = ctx.dispatch.clone();
+            crate::desktop_update::listen(
+                ctx.viewer_id,
+                Arc::new(move |st| push_desktop_update(&dispatch, st)),
+            );
+            push_desktop_update(&ctx.dispatch, &crate::desktop_update::current());
+            spawn_desktop_update_check(false);
+        }
+
+        "desktop_update_status" => {
+            push_desktop_update(&ctx.dispatch, &crate::desktop_update::current());
+        }
+
+        "desktop_update_dismiss" => {
+            if let Some(key) = msg.get("key").and_then(|v| v.as_str()) {
+                crate::desktop_update::dismiss_available(key);
+            }
+        }
+
+        "branding_get" => {
+            (ctx.dispatch)(crate::branding::payload().to_string());
+        }
+
+        "workspace_trust_status" => {
+            let dir = std::env::current_dir().unwrap_or_default();
+            (ctx.dispatch)(trust_status_frame(&dir).to_string());
+        }
+
+        // The desktop window trusts only behind a native dialog (gui.rs),
+        // which script in the webview can't press; it never reaches here.
+        "workspace_trust" if !ctx.is_serve_mode => {
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "workspace_trust_result", "ok": false,
+                    "error": "The desktop window trusts a folder through its own dialog.",
+                })
+                .to_string(),
+            );
+        }
+        "workspace_trust" => {
+            trust_and_apply(ctx, &std::env::current_dir().unwrap_or_default());
+        }
+
+        // The desktop window trusted this agent's folder itself (host mode);
+        // apply it here. Applies only what the trust store now allows.
+        "workspace_trust_apply" => {
+            let _ = ctx.shared.input_tx.send(ShellInput::FolderTrusted);
+            let dir = std::env::current_dir().unwrap_or_default();
+            (ctx.dispatch)(trust_status_frame(&dir).to_string());
+        }
+
+        "confinement_status" => {
+            (ctx.dispatch)(crate::confine::status_frame().to_string());
         }
 
         "approval_response" => {
-            let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let decision_str = msg
-                .get("decision")
-                .and_then(|v| v.as_str())
-                .unwrap_or("deny");
-            let decision = match decision_str {
-                "allow" => crate::permissions::ApprovalDecision::Allow,
-                "allow_for_session" => crate::permissions::ApprovalDecision::AllowForSession,
-                _ => crate::permissions::ApprovalDecision::Deny,
-            };
-            ctx.approver.resolve(id, decision);
+            ctx.approver.resolve_frame(&msg);
+        }
+
+        // dev-plan/74 Payments panel: mandates with what is left, and the
+        // latest paid / refused attempts from this workspace's ledger.
+        "payments_status" => {
+            let budgets = crate::permissions::ApprovalSink::payment_budgets(&*ctx.approver)
+                .map(|b| b.list())
+                .unwrap_or_default();
+            (ctx.dispatch)(
+                crate::payments::status_frame(&crate::payments::default_ledger_path(), &budgets)
+                    .to_string(),
+            );
         }
 
         // dev-plan/32 Tier 3 workflow approval response. Frontend posts
@@ -645,6 +1304,15 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "shell_cancel" => {
             // Worker observes ctrl-C / cancel via the cancel token.
             ctx.shared.request_cancel();
+            // Nothing running means no turn will answer the cancel with a
+            // TurnDone, and a UI that wrongly thinks one is running (a
+            // dropped chat_done, a stale reconnect) would stay stuck.
+            if !ctx.shared.is_worker_busy() {
+                let _ = ctx
+                    .shared
+                    .events_tx
+                    .send(crate::shared_session::ViewEvent::TurnDone);
+            }
             // If this session is the team lead, also kill all teammate
             // subprocesses. Without this, clicking Stop only halts the
             // lead's current turn — teammates keep running and their next
@@ -673,6 +1341,19 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            if !shell_has_permission(shell_id, "agent.run") {
+                (ctx.dispatch)(
+                    serde_json::json!({
+                        "type": "gui_shell_event",
+                        "sessionId": session_id,
+                        "replyTo": request_id,
+                        "error": "permission 'agent.run' not declared",
+                    })
+                    .to_string(),
+                );
+                return true;
+            }
             if !prompt.is_empty() {
                 // `isolated: true` (from `streamTurn(prompt, {isolated:true})`)
                 // runs the turn on a throwaway child agent with empty history
@@ -1302,6 +1983,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     _ => None,
                 };
                 match parsed {
+                    Some(m) if crate::policy::permission_mode_refusal(m).is_some() => {
+                        serde_json::json!({ "error": crate::policy::permission_mode_refusal(m) })
+                    }
                     Some(m) => {
                         crate::permissions::set_current_mode_and_broadcast(m);
                         serde_json::json!({ "result": { "mode": mode } })
@@ -1678,6 +2362,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                 .await
                                 {
                                     Ok(turn) if !turn.text.trim().is_empty() => {
+                                        if let Some(u) = &turn.usage {
+                                            crate::usage::note_side_usage(&cfg.model, u);
+                                        }
                                         serde_json::json!({ "result": {
                                             "text": turn.text.trim(),
                                             "model": cfg.model,
@@ -1935,6 +2622,207 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     request_id,
                     serde_json::json!({ "error": e.to_string() }),
                 )),
+            }
+        }
+
+        // AIServer Suite API v1 for the built-in aiserver-suite shell (the
+        // nine capabilities). The engine makes the call, so the box key or
+        // the user's gateway key never reaches the page. Gated on
+        // `aiserver.use`.
+        "gui_shell_aiserver_request" => {
+            let request_id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
+            if !shell_has_permission(shell_id, "aiserver.use") {
+                (ctx.dispatch)(shell_reply(
+                    request_id,
+                    serde_json::json!({ "error": "permission 'aiserver.use' not declared" }),
+                ));
+                return true;
+            }
+            let spec = msg.get("spec").cloned().unwrap_or_default();
+            let root = crate::workdir::current_workdir();
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let body = match crate::aiserver::suite_request(&spec, &root).await {
+                    Ok(mut r) => {
+                        // Media Studio lists cloud models only where they can run.
+                        r["cloudMedia"] = (!crate::media::registry::local_only()).into();
+                        serde_json::json!({ "result": r })
+                    }
+                    Err(e) => serde_json::json!({ "error": e }),
+                };
+                dispatch(shell_reply(request_id, body));
+            });
+        }
+
+        // Voice mode in the chat composer, on an AIServer Suite (local AI
+        // box or EE Pack): mic clip → ASR, reply sentences → TTS. The engine
+        // makes the calls so no box or gateway key reaches the page.
+        "voice_status" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let suite = crate::aiserver::suite_api().is_some();
+                let (asr, tts, mut error) = if suite {
+                    match crate::aiserver::voice_capabilities().await {
+                        Ok((a, t)) => (a, t, None),
+                        Err(e) => {
+                            eprintln!("[voice] status failed: {e}");
+                            (false, false, Some(e))
+                        }
+                    }
+                } else {
+                    (false, false, None)
+                };
+                let voices = if tts {
+                    match crate::aiserver::voice_list().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error = Some(e);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                dispatch(
+                    serde_json::json!({
+                        "type": "voice_status_result",
+                        "id": id,
+                        "available": asr || tts,
+                        "asr": asr,
+                        "tts": tts && !voices.is_empty(),
+                        "voices": voices,
+                        "defaultVoice": crate::aiserver::VOICE_DEFAULT,
+                        "error": error,
+                    })
+                    .to_string(),
+                );
+            });
+        }
+
+        "voice_transcribe" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let data = msg
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mime = msg
+                .get("mime")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let r = if data.is_empty() {
+                    Err("empty recording".to_string())
+                } else {
+                    crate::aiserver::voice_transcribe(&data, &mime).await
+                };
+                let body = match r {
+                    Ok(text) => {
+                        serde_json::json!({ "type": "voice_transcribe_result", "id": id, "text": text })
+                    }
+                    Err(e) => {
+                        eprintln!("[voice] transcribe failed: {e}");
+                        serde_json::json!({ "type": "voice_transcribe_result", "id": id, "error": e })
+                    }
+                };
+                dispatch(body.to_string());
+            });
+        }
+
+        "voice_speak" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let text = msg
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(4000)
+                .collect::<String>();
+            let voice = msg
+                .get("voice")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let body = if text.trim().is_empty() {
+                    serde_json::json!({ "type": "voice_speak_result", "id": id, "error": "nothing to say" })
+                } else {
+                    match crate::aiserver::voice_speak(&text, &voice).await {
+                        Ok((data, mime)) => {
+                            serde_json::json!({ "type": "voice_speak_result", "id": id, "data": data, "mime": mime })
+                        }
+                        Err(e) => {
+                            eprintln!("[voice] speak failed: {e}");
+                            serde_json::json!({ "type": "voice_speak_result", "id": id, "error": e })
+                        }
+                    }
+                };
+                dispatch(body.to_string());
+            });
+        }
+
+        // The whole answer as one stream: `voice_audio` frames (base64 PCM
+        // s16le mono at `rate`) while the box generates, then the result.
+        "voice_speak_stream" => {
+            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let key = id.as_str().unwrap_or("").to_string();
+            let text = msg
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(4000)
+                .collect::<String>();
+            let voice = msg
+                .get("voice")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dispatch = ctx.dispatch.clone();
+            let task = tokio::spawn(async move {
+                use base64::Engine as _;
+                let audio = dispatch.clone();
+                let frame_id = id.clone();
+                let mut chunks = 0u64;
+                let r = if text.trim().is_empty() {
+                    Err("nothing to say".to_string())
+                } else {
+                    crate::aiserver::voice_speak_stream(&text, &voice, |rate, pcm| {
+                        chunks += 1;
+                        audio(
+                            serde_json::json!({
+                                "type": "voice_audio", "id": frame_id, "rate": rate,
+                                "data": base64::engine::general_purpose::STANDARD.encode(pcm),
+                            })
+                            .to_string(),
+                        );
+                    })
+                    .await
+                };
+                let body = match r {
+                    Ok(rate) => {
+                        serde_json::json!({ "type": "voice_speak_stream_result", "id": id, "rate": rate, "chunks": chunks })
+                    }
+                    Err(e) => {
+                        eprintln!("[voice] speak (stream) failed: {e}");
+                        serde_json::json!({ "type": "voice_speak_stream_result", "id": id, "chunks": chunks, "error": e })
+                    }
+                };
+                dispatch(body.to_string());
+            });
+            if !key.is_empty() {
+                crate::aiserver::voice_stream_register(&key, task.abort_handle());
+            }
+        }
+
+        "voice_speak_cancel" => {
+            if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
+                crate::aiserver::voice_stream_cancel(id);
             }
         }
 
@@ -2199,6 +3087,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let dispatch = ctx.dispatch.clone();
             let approver = ctx.approver.clone();
             let inline_session = session_id.clone();
+            let scope = crate::workdir::Scope::capture();
             std::thread::spawn(move || {
                 let outcome: std::result::Result<String, String> = (|| {
                     if tool_name.is_empty() {
@@ -2206,12 +3095,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     }
                     // dev-plan/39 Tier 3: enforce the manifest tool allowlist
                     // (no-op for shells that don't declare tools.invoke:*).
-                    if !shell_tool_invoke_allowed(&shell_id, &tool_name) {
-                        return Err(format!(
-                            "tool '{tool_name}' not in this shell's manifest permissions \
-                             (declare \"tools.invoke:{tool_name}\" to allow it)"
-                        ));
-                    }
+                    shell_tool_invoke_allowed(&shell_id, &tool_name)?;
                     let mut registry = crate::tools::ToolRegistry::with_builtins();
                     if media_enabled {
                         registry.register(Arc::new(crate::tools::TextToImageTool));
@@ -2234,8 +3118,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         .enable_all()
                         .build()
                         .map_err(|e| format!("tokio runtime build: {e}"))?;
-                    rt.block_on(async {
-                        if tool.requires_approval(&args) {
+                    // Media made by the box's own models costs nothing per
+                    // call, so Media Studio does not ask before each one.
+                    let free_local = shell_id == "media-studio"
+                        && crate::media::registry::runs_on_suite(&tool_name, &args);
+                    rt.block_on(scope.run(async {
+                        if tool.requires_approval(&args) && !free_local {
                             let decision = if prefer_inline {
                                 // Inline path: dispatch an approval_request
                                 // event to the shell + await its widget's
@@ -2278,7 +3166,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             }
                         }
                         tool.call(args).await.map_err(|e| e.to_string())
-                    })
+                    }))
                 })();
                 let reply = match outcome {
                     Ok(output) => serde_json::json!({
@@ -2531,8 +3419,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
             let shell_id = msg.get("shellId").and_then(|v| v.as_str()).unwrap_or("");
             let perms = crate::gui_shell::ShellRegistry::new()
-                .resolve(shell_id)
-                .map(|s| s.manifest().permissions.clone())
+                .granted_permissions(shell_id)
                 .unwrap_or_default();
             (ctx.dispatch)(
                 serde_json::json!({
@@ -2704,6 +3591,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         "type": "provider_update",
                         "provider": provider_name,
                         "model": new_cfg.model,
+                        "thinking": crate::providers::ThinkingLevel::json(new_cfg.thinking_budget),
                         "provider_ready": ready,
                     })
                     .to_string(),
@@ -3140,12 +4028,31 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // dev-plan/64 P5.5: before listing, clear what dead runs
+            // left behind. A placeholder outliving its run sits in the
+            // index saying "being written" and is read by every later
+            // planner as a subject already covered. Cheap and silent on
+            // a settled vault; a run still beating keeps its page.
+            let cleared = crate::kms::resolve(&name)
+                .map(|k| crate::research::jobs::reconcile(&k))
+                .unwrap_or_default();
+            if !cleared.is_empty() {
+                (ctx.dispatch)(
+                    serde_json::json!({
+                        "type": "kms_reconciled",
+                        "kms": name,
+                        "cleared": cleared,
+                    })
+                    .to_string(),
+                );
+            }
             let payload = match crate::kms::browse(&name) {
                 Some(listing) => serde_json::json!({
                     "type": "kms_browse_result",
                     "kms": listing.kms,
                     "pages": listing.pages,
                     "sources": listing.sources,
+                    "entry": listing.entry,
                     "ok": true,
                 }),
                 None => serde_json::json!({
@@ -3155,6 +4062,221 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     "sources": [],
                     "ok": false,
                     "error": format!("KMS '{name}' not found"),
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // dev-plan/64 P5.6: the provenance ledger. Every research and
+        // verify run already wrote a log with what it read, wrote and
+        // cost; nothing in the GUI could reach one.
+        "kms_runs" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload = match crate::kms::resolve(&name) {
+                Some(kref) => serde_json::json!({
+                    "type": "kms_runs_result",
+                    "kms": name,
+                    "runs": crate::kms::list_runs(&kref),
+                    "ok": true,
+                }),
+                None => serde_json::json!({
+                    "type": "kms_runs_result",
+                    "kms": name,
+                    "runs": [],
+                    "ok": false,
+                    "error": format!("KMS '{name}' not found"),
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // dev-plan/64 P5.4: what a run of each kind has cost here, so a
+        // control that spends money can say so before it is clicked.
+        "kms_cost" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let modes = crate::kms::resolve(&name)
+                .map(|k| crate::kms::cost_by_mode(&k))
+                .unwrap_or_default();
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "kms_cost_result",
+                    "kms": name,
+                    "modes": modes,
+                    "ok": true,
+                })
+                .to_string(),
+            );
+        }
+
+        // dev-plan/64 P5.1: what each `[n]` in a page stands on, so the
+        // viewer can say it on hover instead of sending the reader to
+        // the archive to search it by hand.
+        "kms_citations" => {
+            let name = msg
+                .get("kms")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let page = msg
+                .get("page")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let cites = crate::kms::resolve(&name)
+                .map(|k| crate::kms_verify::citation_evidence(&k, &page))
+                .unwrap_or_default();
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "kms_citations_result",
+                    "kms": name,
+                    "page": page,
+                    "citations": cites,
+                    "ok": true,
+                })
+                .to_string(),
+            );
+        }
+
+        // dev-plan/64 P5.6: the structural audit, in the sidebar. Free
+        // and instant — it reads the vault and nothing else — where
+        // `/kms verify --llm` costs a model call per page and belongs
+        // in the chat, which already shows progress and can cancel.
+        "kms_lint" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload = match crate::kms::resolve(&name)
+                .ok_or_else(|| format!("KMS '{name}' not found"))
+                .and_then(|k| crate::kms::lint(&k).map_err(|e| e.to_string()))
+            {
+                Ok(report) => serde_json::json!({
+                    "type": "kms_lint_result",
+                    "kms": name,
+                    "findings": crate::kms::lint_findings(&report),
+                    "ok": true,
+                }),
+                Err(e) => serde_json::json!({
+                    "type": "kms_lint_result",
+                    "kms": name, "findings": [], "ok": false, "error": e,
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // dev-plan/64 P5.6: the trash, which has kept every overwritten
+        // and deleted page since P3.1 with no way to see it from the GUI.
+        "kms_trash" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let payload = match crate::kms::resolve(&name) {
+                Some(kref) => serde_json::json!({
+                    "type": "kms_trash_result",
+                    "kms": name,
+                    "items": crate::kms_trash::list_rows(&kref),
+                    "keep_days": crate::kms_trash::KEEP_DAYS,
+                    "ok": true,
+                }),
+                None => serde_json::json!({
+                    "type": "kms_trash_result",
+                    "kms": name,
+                    "items": [],
+                    "ok": false,
+                    "error": format!("KMS '{name}' not found"),
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // A restore is itself undoable — it goes through `write_page`,
+        // which keeps what it replaces — so this needs no confirmation.
+        "kms_restore_page" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let page = msg
+                .get("page")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let result = crate::kms_trash::apply_restore(&name, Some(&page));
+            let payload = match &result {
+                Ok(note) => serde_json::json!({
+                    "type": "kms_restore_result",
+                    "kms": name, "page": page, "note": note, "ok": true,
+                }),
+                Err(e) => serde_json::json!({
+                    "type": "kms_restore_result",
+                    "kms": name, "page": page, "ok": false,
+                    "error": e.to_string(),
+                }),
+            };
+            (ctx.dispatch)(payload.to_string());
+            if result.is_ok() {
+                // The page changed and so did the trash: refresh both.
+                if let Some(listing) = crate::kms::browse(&name) {
+                    (ctx.dispatch)(
+                        serde_json::json!({
+                            "type": "kms_browse_result",
+                            "kms": listing.kms,
+                            "pages": listing.pages,
+                            "sources": listing.sources,
+                            "entry": listing.entry,
+                            "ok": true,
+                        })
+                        .to_string(),
+                    );
+                }
+                if let Some(kref) = crate::kms::resolve(&name) {
+                    (ctx.dispatch)(
+                        serde_json::json!({
+                            "type": "kms_trash_result",
+                            "kms": name,
+                            "items": crate::kms_trash::list_rows(&kref),
+                            "keep_days": crate::kms_trash::KEEP_DAYS,
+                            "ok": true,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        }
+
+        // dev-plan/64 P1.7: the sidebar's search box. Until this verb the
+        // only search in the GUI was a filename filter, while ranked
+        // full-text search sat behind a slash command.
+        "kms_search" => {
+            let name = msg.get("kms").and_then(|v| v.as_str()).unwrap_or("");
+            let query = msg.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            // Echoed so the box can drop a reply to a query it has moved on from.
+            let id = msg.get("id").cloned().unwrap_or(Value::Null);
+            let payload = match crate::kms::resolve(name) {
+                Some(kref) => {
+                    let (hits, note) = crate::tools::kms::ui_search(&kref, query, 30);
+                    serde_json::json!({
+                        "type": "kms_search_result",
+                        "kms": name, "query": query, "id": id,
+                        "ok": true, "hits": hits, "note": note,
+                    })
+                }
+                None => serde_json::json!({
+                    "type": "kms_search_result",
+                    "kms": name, "query": query, "id": id,
+                    "ok": false, "hits": [], "error": format!("KMS '{name}' not found"),
                 }),
             };
             (ctx.dispatch)(payload.to_string());
@@ -3225,10 +4347,27 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     // them (images stay unresolved there — links are harmless).
                     let asset_base = crate::kms::resolve(&kms_name)
                         .map(|k| {
-                            let sub = if kind == "source" { "sources" } else { "pages" };
+                            let sub = match kind.as_str() {
+                                "source" => "sources",
+                                "run" => "runs",
+                                _ => "pages",
+                            };
                             k.root.join(sub).to_string_lossy().to_string()
                         })
                         .unwrap_or_default();
+                    // Who points here. Computed on read, never stored:
+                    // a backlink is a property of the graph, and a page
+                    // that carried its own list would go stale the
+                    // moment another note linked or unlinked it.
+                    let backlinks: Vec<serde_json::Value> = if kind != "page" {
+                        Vec::new()
+                    } else {
+                        let stem = file.trim_end_matches(".md");
+                        crate::kms::backlinks(&kms_name, stem)
+                            .into_iter()
+                            .map(|(slug, title)| serde_json::json!({"slug": slug, "title": title}))
+                            .collect()
+                    };
                     serde_json::json!({
                         "type": "kms_file_content",
                         "kms": kms_name,
@@ -3238,6 +4377,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         "total_bytes": read.total_bytes,
                         "truncated": read.truncated,
                         "asset_base": asset_base,
+                        "backlinks": backlinks,
                         "ok": true,
                     })
                 }
@@ -3254,29 +4394,16 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             (ctx.dispatch)(payload.to_string());
         }
 
-        // Delete `.thclaws/todos.md` from disk and broadcast an empty
-        // TodoUpdate so the sidebar (and any future renders) reflect
-        // the cleared state. Triggered by TodoSidebar when the user
-        // closes a fully-completed list — the prior session's "all
-        // done" checkboxes shouldn't bleed into the next session as
-        // a stale checked list.
+        // Delete `.thclaws/state/todos.md` and broadcast the empty list.
+        // Sent by TodoSidebar's Clear button (any list) and by its close
+        // button on a fully-completed list.
         "clear_todos" => {
-            let path = std::env::current_dir()
-                .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                .join(".thclaws")
-                .join("state")
-                .join("todos.md");
-            let removed = std::fs::remove_file(&path).is_ok();
-            // Broadcast through the proper channel so every subscriber
-            // (chat tab, terminal-translator, etc.) gets the update.
-            let _ = ctx
-                .shared
-                .events_tx
-                .send(crate::shared_session::ViewEvent::TodoUpdate(Vec::new()));
+            // Process cwd, same as TodoWrite and the per-turn reminder.
+            let root = std::env::current_dir().unwrap_or_default();
+            let removed = crate::tools::todo::clear_todos(&root);
             let payload = serde_json::json!({
                 "type": "todos_cleared",
                 "removed": removed,
-                "path": path.to_string_lossy(),
             });
             (ctx.dispatch)(payload.to_string());
         }
@@ -3719,9 +4846,11 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 
         // ── Working directory (M6.36 SERVE9d — migrated from gui.rs) ─
         "get_cwd" => {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| ".".into());
+            // dev-plan/61: the folder the user's files are in, which for an
+            // agent under a workspace host is the workspace, not its own folder.
+            let cwd = crate::workdir::current_workdir()
+                .to_string_lossy()
+                .to_string();
             // Serve mode: cwd is fixed (cloud runner template mounts
             // `/workspace`), so skip the picker modal. Also resolve
             // `guiShell.tabDefault` and pass it through as `initial_tab`
@@ -3739,10 +4868,58 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let payload = serde_json::json!({
                 "type": "current_cwd",
                 "path": cwd,
-                "needs_modal": !ctx.is_serve_mode,
+                // #211: and not again after a pick re-execed the app.
+                "needs_modal": !ctx.is_serve_mode && !crate::util::picker_answered(),
                 "recent_dirs": crate::recent_dirs::load_recent_dirs(),
                 "initial_tab": initial_tab,
             });
+            (ctx.dispatch)(payload.to_string());
+        }
+
+        // --serve has no native folder dialog (the browser may not even be
+        // on this machine), so its picker browses the host's folders here.
+        // Multiuser pods refuse: one tenant must not list another's tree.
+        "list_dirs" => {
+            if crate::workdir::is_multiuser() {
+                return true;
+            }
+            let home = crate::util::home_dir();
+            let start = msg
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .or_else(|| home.clone())
+                .unwrap_or_else(|| std::path::PathBuf::from("/"));
+            let payload = match std::fs::canonicalize(&start).and_then(|p| {
+                let rd = std::fs::read_dir(&p)?;
+                Ok((p, rd))
+            }) {
+                Ok((path, rd)) => {
+                    let mut dirs: Vec<String> = rd
+                        .filter_map(|e| e.ok())
+                        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|n| !n.starts_with('.'))
+                        .collect();
+                    dirs.sort_by_key(|n| n.to_lowercase());
+                    dirs.truncate(1000);
+                    serde_json::json!({
+                        "type": "dir_listing",
+                        "path": path.display().to_string(),
+                        "parent": path.parent().map(|p| p.display().to_string()),
+                        "home": home.map(|h| h.display().to_string()),
+                        "sep": std::path::MAIN_SEPARATOR.to_string(),
+                        "dirs": dirs,
+                    })
+                }
+                Err(e) => serde_json::json!({
+                    "type": "dir_listing",
+                    "path": start.display().to_string(),
+                    "error": e.to_string(),
+                }),
+            };
             (ctx.dispatch)(payload.to_string());
         }
 
@@ -3759,6 +4936,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 let p = std::path::Path::new(path);
                 if p.is_dir() {
                     let _ = std::env::set_current_dir(p);
+                    // A folder is chosen now, so the writes start-up held back
+                    // belong here — in this folder, not whichever one the OS
+                    // started the app in. The marker outlives a re-exec, so a
+                    // pick that restarts instead bootstraps at start-up.
+                    crate::util::mark_picker_answered();
+                    crate::config::ProjectConfig::migrate_workspace_if_needed();
+                    crate::config::ProjectConfig::ensure_default_exists();
                     let _ = crate::sandbox::Sandbox::init();
                     crate::recent_dirs::save_recent_dir(path);
                     // Tell the worker to reload project settings + swap
@@ -3791,7 +4975,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("folder");
-            let path = crate::instructions::instructions_path(scope);
+            let path = ipc_instructions_path(scope);
             let content = path
                 .as_ref()
                 .and_then(|p| std::fs::read_to_string(p).ok())
@@ -3811,7 +4995,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("folder");
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error, path) = match crate::instructions::instructions_path(scope) {
+            let (ok, error, path) = match ipc_instructions_path(scope) {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
                         let _ = std::fs::create_dir_all(parent);
@@ -3976,8 +5160,103 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "token_length": token_length,
                 "env_var_set": env_var_set,
                 "token_writable": crate::cloud::token_writable(),
+                // Where "Sign in with browser" goes: an org policy's cloud
+                // wins over the persisted URL, as for every cloud call.
+                "effective_url": effective_cloud_url(),
+                "policy_cloud": crate::policy::thclaws_cloud_url().is_some(),
             });
             (ctx.dispatch)(payload.to_string());
+        }
+        "cloud_browser_login" => {
+            let url = effective_cloud_url();
+            let dispatch = ctx.dispatch.clone();
+            let shared = ctx.shared.clone();
+            tokio::spawn(async move {
+                let result = crate::cloud::browser_login::login(&url).await;
+                // The provider was built without this token (a gateway-locked
+                // desktop has no other credential); rebuild so the next turn
+                // uses it instead of asking for an API key.
+                if result.is_ok() {
+                    let sent = shared
+                        .input_tx
+                        .send(crate::shared_session::ShellInput::ReloadConfig);
+                    let cfg = crate::config::AppConfig::load().unwrap_or_default();
+                    crate::cloud::browser_login::trace(&format!(
+                        "reload {}; model {} ready: {}; telling the window",
+                        if sent.is_ok() {
+                            "requested"
+                        } else {
+                            "NOT requested (worker gone)"
+                        },
+                        cfg.model,
+                        crate::providers::provider_has_credentials(&cfg),
+                    ));
+                    spawn_desktop_update_check(true);
+                }
+                let payload = serde_json::json!({
+                    "type": "cloud_browser_login_result",
+                    "ok": result.is_ok(),
+                    "error": result.err().map(|e| e.to_string()),
+                    "url": url,
+                });
+                dispatch(payload.to_string());
+            });
+        }
+
+        "cloud_sign_out" => {
+            let url = effective_cloud_url();
+            let dispatch = ctx.dispatch.clone();
+            let shared = ctx.shared.clone();
+            tokio::spawn(async move {
+                use crate::cloud::browser_login::SignOut;
+                let result = crate::cloud::browser_login::sign_out(&url).await;
+                // Rebuild so the provider drops the token and the sidebar
+                // offers sign-in again.
+                let _ = shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::ReloadConfig);
+                let (ok, warning, error) = match result {
+                    Ok(SignOut::Revoked | SignOut::NotSignedIn) => (true, None, None),
+                    Ok(SignOut::LocalOnly(why)) => (
+                        true,
+                        Some(format!(
+                            "Signed out on this machine, but the sign-in could not be revoked on the server ({why}). It stays valid until it expires or an admin revokes it."
+                        )),
+                        None,
+                    ),
+                    Err(e) => (false, None, Some(e.to_string())),
+                };
+                let payload = serde_json::json!({
+                    "type": "cloud_sign_out_result",
+                    "ok": ok,
+                    "warning": warning,
+                    "error": error,
+                });
+                dispatch(payload.to_string());
+            });
+        }
+
+        "cloud_whoami" => {
+            let url = effective_cloud_url();
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let email = crate::cloud::browser_login::whoami(&url).await;
+                let payload = serde_json::json!({
+                    "type": "cloud_whoami_result",
+                    "email": email,
+                    "url": url,
+                });
+                dispatch(payload.to_string());
+            });
+        }
+
+        "cloud_quota" => {
+            let url = effective_cloud_url();
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let body = crate::cloud::browser_login::quota(&url).await;
+                dispatch(crate::cloud::browser_login::quota_payload(body).to_string());
+            });
         }
 
         "cloud_config_set" => {
@@ -4006,12 +5285,27 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 let trimmed = token.trim();
                 let result = if trimmed.is_empty() {
                     crate::cloud::clear_token()
+                } else if !crate::cloud::looks_like_cli_token(trimmed) {
+                    Err(crate::error::Error::Config(
+                        "that is not a thClaws.cloud CLI token — they start with thc_. Copy it again from thclaws.cloud → Settings → CLI tokens.".into(),
+                    ))
                 } else {
                     crate::cloud::set_token(trimmed)
                 };
-                if let Err(e) = result {
-                    token_ok = false;
-                    token_err = format!("{e}");
+                match result {
+                    Err(e) => {
+                        token_ok = false;
+                        token_err = format!("{e}");
+                    }
+                    // A gateway-locked desktop's provider was built with
+                    // whatever token it had; rebuild so a pasted (or cleared)
+                    // one takes effect now, not after a restart.
+                    Ok(()) => {
+                        let _ = ctx
+                            .shared
+                            .input_tx
+                            .send(crate::shared_session::ShellInput::ReloadConfig);
+                    }
                 }
             }
 
@@ -4214,6 +5508,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 std::env::remove_var(var);
                 let _ = crate::dotenv::remove_from_user_env(var);
             }
+            if provider == crate::endpoints::AISERVER {
+                crate::aiserver::apply_remote();
+            }
             let (ok, error) = match keychain {
                 Ok(()) => (true, String::new()),
                 Err(e) => (true, format!("keychain remove warning: {e}")),
@@ -4230,6 +5527,15 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .shared
                 .input_tx
                 .send(crate::shared_session::ShellInput::ReloadConfig);
+        }
+
+        "aiserver_check" => {
+            let dispatch = ctx.dispatch.clone();
+            tokio::spawn(async move {
+                let mut r = crate::aiserver::check_suite().await;
+                r["type"] = serde_json::json!("aiserver_check_result");
+                dispatch(r.to_string());
+            });
         }
 
         "endpoint_status" => {
@@ -4253,16 +5559,28 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 
         "endpoint_set" => {
             let provider = msg.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-            let url = msg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let (ok, error) = if provider.is_empty() || url.is_empty() {
-                (false, "provider and url are required".to_string())
+            let typed = msg.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let suite = provider == crate::endpoints::AISERVER;
+            let url = if suite {
+                crate::aiserver::normalize_suite_url(typed).unwrap_or_default()
             } else {
-                match crate::endpoints::set(provider, url) {
+                typed.to_string()
+            };
+            let (ok, error) = if provider.is_empty() || typed.is_empty() {
+                (false, "provider and url are required".to_string())
+            } else if url.is_empty() {
+                (
+                    false,
+                    "not an address (e.g. 192.168.0.114 or https://box:8101)".to_string(),
+                )
+            } else {
+                match crate::endpoints::set(provider, &url) {
                     Ok(()) => {
-                        if let Some(kind) = crate::providers::ProviderKind::from_name(provider) {
-                            if let Some(var) = kind.endpoint_env() {
-                                std::env::set_var(var, url.trim_end_matches('/'));
-                            }
+                        if let Some(var) = crate::endpoints::env_var_for(provider) {
+                            std::env::set_var(var, url.trim_end_matches('/'));
+                        }
+                        if suite {
+                            crate::aiserver::apply_remote();
                         }
                         (true, String::new())
                     }
@@ -4277,16 +5595,24 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "error": error,
             });
             (ctx.dispatch)(payload.to_string());
+            if ok && suite {
+                crate::providers::invalidate_picker_cache();
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::ReloadConfig);
+            }
         }
 
         "endpoint_clear" => {
             let provider = msg.get("provider").and_then(|v| v.as_str()).unwrap_or("");
             let (ok, error) = match crate::endpoints::clear(provider) {
                 Ok(()) => {
-                    if let Some(kind) = crate::providers::ProviderKind::from_name(provider) {
-                        if let Some(var) = kind.endpoint_env() {
-                            std::env::remove_var(var);
-                        }
+                    if let Some(var) = crate::endpoints::env_var_for(provider) {
+                        std::env::remove_var(var);
+                    }
+                    if provider == crate::endpoints::AISERVER {
+                        crate::aiserver::apply_remote();
                     }
                     (true, String::new())
                 }
@@ -4300,6 +5626,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "error": error,
             });
             (ctx.dispatch)(payload.to_string());
+            if provider == crate::endpoints::AISERVER {
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::ReloadConfig);
+            }
         }
 
         "model_set" => {
@@ -4320,6 +5652,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     "type": "provider_update",
                     "provider": provider_name,
                     "model": new_cfg.model,
+                    "thinking": crate::providers::ThinkingLevel::json(new_cfg.thinking_budget),
                     "provider_ready": ready,
                 });
                 (ctx.dispatch)(broadcast.to_string());
@@ -4327,6 +5660,32 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     .shared
                     .input_tx
                     .send(crate::shared_session::ShellInput::ReloadConfig);
+            }
+        }
+
+        // Sidebar thinking selector. Persist first, then let the
+        // worker's ReloadConfig rebuild the agent from the saved value
+        // (rebuild_agent reads `config.thinking_budget`).
+        "thinking_set" => {
+            let raw = msg
+                .get("level")
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Null => "auto".to_string(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "auto".to_string());
+            match crate::providers::ThinkingLevel::parse(&raw) {
+                Some(b) => {
+                    let _ = crate::config::ProjectConfig::persist_thinking_budget(b);
+                    (ctx.dispatch)(crate::providers::ThinkingLevel::update_payload(b).to_string());
+                    let _ = ctx
+                        .shared
+                        .input_tx
+                        .send(crate::shared_session::ShellInput::ReloadConfig);
+                }
+                None => eprintln!("[thinking_set] unknown level {raw:?}"),
             }
         }
 
@@ -4338,6 +5697,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "type": "provider_update",
                 "provider": provider,
                 "model": cfg.model,
+                "thinking": crate::providers::ThinkingLevel::json(cfg.thinking_budget),
                 "provider_ready": has_key,
             });
             (ctx.dispatch)(payload.to_string());
@@ -4415,9 +5775,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .or_else(|| {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|p| p.to_string_lossy().to_string())
+                    Some(crate::workdir::workspace_root()).map(|p| p.to_string_lossy().to_string())
                 });
             let cols = msg.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
             let rows = msg.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
@@ -4551,6 +5909,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             // when THCLAWS_BROWSER_MCP_CMD is set (cloud runners). Same
             // resolution the injection guard uses.
             let command_found = crate::config::command_on_path(&server.command);
+            // Why the live view is off, not just that it is: with no
+            // Playwright Chromium installed `arm()` returns None and the tab
+            // fell back to ~1 fps screenshots with nothing on screen to say
+            // so (dev-plan/65 #8).
+            let chromium = crate::browser_cdp::find_chromium();
+            let (vw, vh) = crate::config::AppConfig::browser_viewport();
             let payload = serde_json::json!({
                 "type": "browser_status",
                 "enabled": enabled,
@@ -4560,6 +5924,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 // slice 3: engine owns the chromium → live screencast
                 // + native CDP input are available.
                 "cdp": crate::browser_cdp::cdp_active(),
+                "chromium": chromium
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                "chromium_found": chromium.is_some(),
+                "viewport": format!("{vw}×{vh}"),
             });
             (ctx.dispatch)(payload.to_string());
         }
@@ -4571,8 +5941,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // takeover recovers from closed tabs.
         "browser_screencast_start" => {
             let dispatch = ctx.dispatch.clone();
+            let viewer = ctx.viewer_id;
             std::thread::spawn(move || {
-                let result = crate::browser_cdp::screencast_start(dispatch.clone());
+                let result = crate::browser_cdp::screencast_start(viewer, dispatch.clone());
                 let reply = match result {
                     Ok(()) => serde_json::json!({
                         "type": "browser_screencast", "ok": true, "active": true,
@@ -4587,8 +5958,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 
         "browser_screencast_stop" => {
             let dispatch = ctx.dispatch.clone();
+            let viewer = ctx.viewer_id;
             std::thread::spawn(move || {
-                crate::browser_cdp::screencast_stop();
+                crate::browser_cdp::screencast_stop(viewer);
                 dispatch(
                     serde_json::json!({
                         "type": "browser_screencast", "ok": true, "active": false,
@@ -4596,6 +5968,17 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                     .to_string(),
                 );
             });
+        }
+
+        // dev-plan/65 P3 — the tab strip. `target` names a page target from
+        // the `browser_tabs` envelope; absent (or null) puts the view back on
+        // "follow whatever tab the agent just opened".
+        "browser_tab_select" => {
+            let target = msg
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            crate::browser_cdp::select_tab(target);
         }
 
         // Native input on the live page (mouse/keyboard via the CDP
@@ -4610,9 +5993,17 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .to_string();
             let args = msg.get("args").cloned().unwrap_or(serde_json::json!({}));
             let dispatch = ctx.dispatch.clone();
-            std::thread::spawn(move || {
-                let result = crate::browser_cdp::input(&kind, &args);
+            // One ordered queue, not a thread per event: a drag is a press,
+            // a stream of moves and a release, and they must land in that
+            // order. A move's success is not worth a frame back to the
+            // page — dozens arrive a second — its failure is.
+            // A move's success is not worth a frame back to the page, and
+            // neither is a keystroke's: a held key autorepeats and typing a
+            // sentence is a burst. Their FAILURES still come back.
+            let quiet_ok = matches!(kind.as_str(), "move" | "keydown" | "keyup");
+            crate::browser_cdp::input_queued(kind.clone(), args, move |result| {
                 let reply = match result {
+                    Ok(()) if quiet_ok => return,
                     Ok(()) => serde_json::json!({
                         "type": "browser_input_result", "ok": true,
                         "tool": format!("cdp_{kind}"),
@@ -4698,6 +6089,15 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // filesystem-shaped (no file_upload). The synthetic
         // `type_text` expands to per-character press_key calls so the
         // frontend can send a whole field's text in one round trip.
+        //
+        // dev-plan/65 P4 proposed deleting `type_text` "once CDP input is the
+        // only supported takeover". It is not: with no Playwright Chromium
+        // the engine cannot own the browser, and this MCP path is the whole
+        // of takeover for that user (the Browser tab says so, P0). playwright
+        // -mcp has no "type into whatever is focused" tool — `browser_type`
+        // needs an element ref — so per-character is the only shape available
+        // here. Kept, capped at 500. The CDP path (`Input.insertText`) is one
+        // round trip for any length and is what a user with Chromium gets.
         "browser_input_call" => {
             const ALLOWED: &[&str] = &[
                 "browser_mouse_click_xy",
@@ -4757,6 +6157,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                 .map_err(|e| e.to_string())?;
                             }
                             return Ok(());
+                        }
+                        if tool == "browser_navigate" {
+                            let url = args.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                            if !takeover_url_ok(url) {
+                                return Err("the address bar opens http(s) pages only".into());
+                            }
                         }
                         rt.block_on(client.call_tool(&tool, args))
                             .map_err(|e| e.to_string())?;
@@ -4836,15 +6242,18 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         }
 
         // Mirror of team_enabled_get/set for the opt-in media-generation
-        // tools (`imageToolsEnabled` / `mediaToolsEnabled`). Off by
-        // default; the tools also self-hide without a GEMINI/GOOGLE key.
+        // tools (`imageToolsEnabled` / `mediaToolsEnabled`). Off by default,
+        // forced on where the organisation pays (config.rs).
         "media_tools_enabled_get" => {
-            let enabled = crate::config::ProjectConfig::load()
-                .and_then(|c| c.image_tools_enabled)
-                .unwrap_or(false);
+            let forced = crate::shared::org_billed() || crate::aiserver::on_box();
+            let enabled = forced
+                || crate::config::ProjectConfig::load()
+                    .and_then(|c| c.image_tools_enabled)
+                    .unwrap_or(false);
             let payload = serde_json::json!({
                 "type": "media_tools_enabled",
                 "enabled": enabled,
+                "forced": forced,
             });
             (ctx.dispatch)(payload.to_string());
         }
@@ -4870,12 +6279,19 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         }
 
         "hal_enabled_get" => {
-            let enabled = crate::config::ProjectConfig::load()
-                .and_then(|c| c.hal_enabled)
-                .unwrap_or(false);
+            // Through a gateway (EE policy, cloud pod, gateway proxy) the
+            // HAL tools are on regardless of the saved flag (config.rs forces
+            // them), so the row reports that instead of an "off" that does
+            // nothing when flipped.
+            let forced = crate::tools::gateway_active();
+            let enabled = forced
+                || crate::config::ProjectConfig::load()
+                    .and_then(|c| c.hal_enabled)
+                    .unwrap_or(false);
             let payload = serde_json::json!({
                 "type": "hal_enabled",
                 "enabled": enabled,
+                "forced": forced,
             });
             (ctx.dispatch)(payload.to_string());
         }
@@ -4942,8 +6358,14 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // the Settings menu can flip it; the Playwright MCP is injected at
         // startup, so a change needs a restart to add/remove its tools.
         "browser_enabled_get" => {
-            let enabled = crate::config::ProjectConfig::load()
-                .and_then(|c| c.browser_enabled)
+            // The RESOLVED value, not the project file's. Reading only
+            // `.thclaws/settings.json` and defaulting to true put the
+            // Settings toggle and the engine on different answers wherever
+            // the default is flipped by env — a cloud runner sets
+            // THCLAWS_BROWSER_ENABLED=0, so a workspace with no key had the
+            // browser off while the switch read ON (dev-plan/65 §2.6).
+            let enabled = crate::config::AppConfig::load()
+                .map(|c| c.browser_enabled)
                 .unwrap_or(true);
             let payload = serde_json::json!({
                 "type": "browser_enabled",
@@ -5028,14 +6450,17 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 (ctx.dispatch)(payload.to_string());
                 return true;
             }
-            let pending = {
-                let mut q = ctx
-                    .shared
-                    .injection_queue
-                    .lock()
-                    .expect("injection_queue lock");
-                q.push_back(text);
-                q.len()
+            let route = crate::shared_session::queue_or_submit_injection(
+                &ctx.shared.injection_queue,
+                &ctx.shared.worker_busy,
+                text,
+            );
+            let pending = match route {
+                crate::shared_session::InjectRoute::Queued(n) => n,
+                crate::shared_session::InjectRoute::Submit(text) => {
+                    let _ = ctx.shared.input_tx.send(ShellInput::Line(text));
+                    0
+                }
             };
             let payload = serde_json::json!({
                 "type": "user_input_inject_result",
@@ -5218,6 +6643,47 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         }
 
         // ── KMS sidebar mutators (M6.36 SERVE9f) ───────────────────
+        // Sidebar context menu. Both go through the shell so the
+        // config/agent bookkeeping and the chat feedback are the same
+        // as typing the command.
+        "kms_rename" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let new_name = msg
+                .get("new_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() && !new_name.is_empty() {
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::Line(format!(
+                        "/kms rename {} {}",
+                        crate::repl::quote_slash_arg(name),
+                        crate::repl::quote_slash_arg(new_name)
+                    )));
+            }
+        }
+        "kms_drop" => {
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                let _ = ctx
+                    .shared
+                    .input_tx
+                    .send(crate::shared_session::ShellInput::Line(format!(
+                        "/kms drop {} --force",
+                        crate::repl::quote_slash_arg(name)
+                    )));
+            }
+        }
         "kms_toggle" => {
             let name = msg
                 .get("name")
@@ -5225,31 +6691,25 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .unwrap_or("")
                 .trim();
             let active = msg.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            // The checkbox IS `/kms use` / `/kms off`: route through the
+            // worker's slash handler so the live session (system prompt,
+            // KMS tools, in-memory `kms_active`) changes together with the
+            // persisted settings — a direct settings.json write left the
+            // running chat and the next `/research` unaware of the tick.
+            // The handler broadcasts `kms_update` itself when done.
             let (ok, error) = if name.is_empty() {
                 (false, "name required".to_string())
+            } else if active && crate::kms::resolve(name).is_none() {
+                (false, format!("no KMS named '{name}'"))
             } else {
-                let mut current: Vec<String> = crate::config::ProjectConfig::load()
-                    .and_then(|c| c.kms.map(|k| k.active))
-                    .unwrap_or_default();
-                let already = current.iter().any(|n| n == name);
-                if active && !already {
-                    if crate::kms::resolve(name).is_none() {
-                        (false, format!("no KMS named '{name}'"))
-                    } else {
-                        current.push(name.to_string());
-                        match crate::config::ProjectConfig::set_active_kms(current) {
-                            Ok(()) => (true, String::new()),
-                            Err(e) => (false, e.to_string()),
-                        }
-                    }
-                } else if !active && already {
-                    current.retain(|n| n != name);
-                    match crate::config::ProjectConfig::set_active_kms(current) {
-                        Ok(()) => (true, String::new()),
-                        Err(e) => (false, e.to_string()),
-                    }
+                let line = if active {
+                    format!("/kms use {name}")
                 } else {
-                    (true, String::new())
+                    format!("/kms off {name}")
+                };
+                match ctx.shared.input_tx.send(ShellInput::Line(line)) {
+                    Ok(_) => (true, String::new()),
+                    Err(_) => (false, "session input closed".to_string()),
                 }
             };
             let payload = serde_json::json!({
@@ -5260,8 +6720,6 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "error": error,
             });
             (ctx.dispatch)(payload.to_string());
-            // Follow up with a fresh list so the UI reflects persisted state.
-            (ctx.dispatch)(crate::kms::build_update_payload().to_string());
         }
 
         "kms_new" => {
@@ -5308,9 +6766,20 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // `INGEST_EXTENSIONS`). Path is sandbox-checked. Echoes an
         // `kms_ingest_result` with the minted alias + local-image count so
         // the tab can toast the outcome; refreshes the KMS sidebar on success.
+        // dev-plan/64 P5.3: ingest whatever the owner has. This used to
+        // refuse everything but `.md` — a second, narrower rule beside
+        // the engine's own, so the GUI could not take the PDFs and web
+        // pages a researcher actually starts from, and the slash command
+        // could. Now it routes the same way `/kms ingest` does and lets
+        // the engine decide what it accepts.
         "kms_ingest" => {
             let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-            let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_path = msg
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             let kms_name = msg
                 .get("kms")
                 .and_then(|v| v.as_str())
@@ -5318,103 +6787,93 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .trim()
                 .to_string();
             let force = msg.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-
-            let (ok, alias, images_copied, overwrote, error): (bool, String, usize, bool, String) =
-                (|| {
-                    if kms_name.is_empty() {
-                        return (
-                            false,
-                            String::new(),
-                            0,
-                            false,
-                            "no KMS selected".to_string(),
-                        );
-                    }
-                    let path = match crate::sandbox::Sandbox::check(raw_path) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            return (
-                                false,
-                                String::new(),
-                                0,
-                                false,
-                                format!("access denied: {e}"),
-                            )
-                        }
-                    };
-                    let ext_ok = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"))
-                        .unwrap_or(false);
-                    if !ext_ok {
-                        return (
-                            false,
-                            String::new(),
-                            0,
-                            false,
-                            "only .md files can be added to a KMS".to_string(),
-                        );
-                    }
-                    let Some(k) = crate::kms::resolve(&kms_name) else {
-                        return (
-                            false,
-                            String::new(),
-                            0,
-                            false,
-                            format!("KMS '{kms_name}' not found"),
-                        );
-                    };
-                    match crate::kms::ingest(&k, &path, None, force) {
-                        Ok(r) => (true, r.alias, r.images_copied, r.overwrote, String::new()),
-                        Err(e) => (false, String::new(), 0, false, e.to_string()),
-                    }
-                })();
-
-            // An alias collision is recoverable: the frontend surfaces a
-            // "Replace" action that re-sends with `force: true`. Flag it so
-            // the tab can tell a collision apart from a hard failure. Only
-            // meaningful when the caller didn't already force.
-            let collision = !ok && !force && error.contains("already exists");
-
-            // On success, hand the tab an agent prompt that upgrades the bare
-            // stub into a real curated page (summary + takeaways + wikilinks).
-            // The tab relays it as a normal chat turn so the main agent authors
-            // it with KmsRead/KmsSearch/KmsWrite. Empty when the ingest failed.
-            let summarize_prompt = if ok {
-                crate::kms::resolve(&kms_name)
-                    .map(|k| {
-                        let src = k.root.join("sources").join(format!("{alias}.md"));
-                        crate::repl::build_kms_summarize_prompt(
-                            &kms_name,
-                            &alias,
-                            &src.to_string_lossy(),
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
+            // dev-plan/64 P4.9: what to do once it is archived — see
+            // `IngestMode`. Absent means `summary`, which is what every
+            // caller that predates the choice meant.
+            let mode = crate::kms::IngestMode::parse(
+                msg.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            let job = IngestJob {
+                dispatch: ctx.dispatch.clone(),
+                id,
+                raw_path: raw_path.clone(),
+                kms_name: kms_name.clone(),
+                mode,
+                force,
             };
 
-            (ctx.dispatch)(
-                serde_json::json!({
-                    "type": "kms_ingest_result",
-                    "id": id,
-                    "path": raw_path,
-                    "kms": kms_name,
-                    "ok": ok,
-                    "alias": alias,
-                    "images_copied": images_copied,
-                    "overwrote": overwrote,
-                    "collision": collision,
-                    "summarize_prompt": summarize_prompt,
-                    "error": error,
-                })
-                .to_string(),
-            );
-            if ok {
-                (ctx.dispatch)(crate::kms::build_update_payload().to_string());
+            let Some(kref) = crate::kms::resolve(&kms_name) else {
+                job.finish(IngestOutcome::failed(if kms_name.is_empty() {
+                    "no KMS selected".into()
+                } else {
+                    format!("KMS '{kms_name}' not found")
+                }));
+                return true;
+            };
+
+            let is_url = raw_path.starts_with("http://") || raw_path.starts_with("https://");
+            if is_url {
+                // No sandbox check: a URL is not a path, and the fetch
+                // is the engine's own, the same one `/kms ingest` uses.
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
+                    let out = match crate::kms::ingest_url(&kref, &raw_path, None, force).await {
+                        Ok(r) => IngestOutcome::from(r),
+                        Err(e) => IngestOutcome::failed(e.to_string()),
+                    };
+                    job.finish(out);
+                }));
+                return true;
             }
+
+            let path = match crate::sandbox::Sandbox::check(&raw_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    job.finish(IngestOutcome::failed(format!("access denied: {e}")));
+                    return true;
+                }
+            };
+
+            if path.is_dir() {
+                // A folder of notes seeds a whole knowledge base; doing
+                // it one file at a time from a GUI is not a workflow.
+                let out = match crate::kms::ingest_dir(&kref, &path, force) {
+                    Ok(r) => IngestOutcome {
+                        ok: true,
+                        alias: String::new(),
+                        images_copied: 0,
+                        overwrote: false,
+                        error: String::new(),
+                        bulk: Some(r.summary()),
+                    },
+                    Err(e) => IngestOutcome::failed(e.to_string()),
+                };
+                job.finish(out);
+                return true;
+            }
+
+            let is_pdf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if is_pdf {
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
+                    let out = match crate::kms::ingest_pdf(&kref, &path, None, force, None).await {
+                        Ok(r) => IngestOutcome::from(r),
+                        Err(e) => IngestOutcome::failed(e.to_string()),
+                    };
+                    job.finish(out);
+                }));
+                return true;
+            }
+
+            // Everything else: the engine's own extension list decides,
+            // and its error names what is allowed.
+            let out = match crate::kms::ingest(&kref, &path, None, force) {
+                Ok(r) => IngestOutcome::from(r),
+                Err(e) => IngestOutcome::failed(e.to_string()),
+            };
+            job.finish(out);
         }
 
         // Create a new blank KMS page from the per-KMS browser's `+`.
@@ -5502,6 +6961,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             "kms": listing.kms,
                             "pages": listing.pages,
                             "sources": listing.sources,
+                            "entry": listing.entry,
                             "ok": true,
                         })
                         .to_string(),
@@ -5550,6 +7010,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             "kms": listing.kms,
                             "pages": listing.pages,
                             "sources": listing.sources,
+                            "entry": listing.entry,
                             "ok": true,
                         })
                         .to_string(),
@@ -5564,6 +7025,125 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // write_page re-stamps `updated:`, preserves `created:`, and is
         // idempotent on the canonical header. Edit never renames — the
         // filename stays `name` even if the frontmatter title changed.
+        // Viewer selection → "Create page": link the phrase in the source
+        // page, create a stub at the slug so the link resolves at once,
+        // and research the phrase into that page (topic slug fixed).
+        "kms_create_page_from_selection" => {
+            let kms = msg
+                .get("kms")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let page = msg
+                .get("page")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let text: String = msg
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let slug = crate::research::digest::sanitize_slug(&text);
+            // `summary` = one page only (no child notes, fewer rounds);
+            // `atomic` = the full topic-first run with one note per idea.
+            let atomic = msg.get("mode").and_then(|v| v.as_str()) == Some("atomic");
+            let mut linked = false;
+            let mut existed = false;
+            let mut started = false;
+            let result: Result<(), String> = (|| {
+                if text.chars().count() < 2 || text.chars().count() > 120 || slug.is_empty() {
+                    return Err("select a short phrase (2–120 characters)".into());
+                }
+                let kref =
+                    crate::kms::resolve(&kms).ok_or_else(|| format!("KMS '{kms}' not found"))?;
+                existed = kref.pages_dir().join(format!("{slug}.md")).is_file();
+                linked = crate::kms::link_phrase(&kref, &page, &text, &slug)
+                    .map_err(|e| e.to_string())?;
+                if existed {
+                    return Ok(());
+                }
+                let page_title =
+                    std::fs::read_to_string(kref.page_path(&page).map_err(|e| e.to_string())?)
+                        .ok()
+                        .map(|raw| crate::research::pipeline_v2::local_source_title(&raw, &page))
+                        .unwrap_or_else(|| page.clone());
+                let stub = format!(
+                    "---\ntitle: \"{}\"\ntype: note\nkind: concept\nstatus: researching\nrelated: [\"{page}\"]\n---\n\n\
+                     Researching \"{text}\" — this page is being written by `/research`, linked from [[{page}|{page_title}]].\n",
+                    text.replace('"', "'")
+                );
+                crate::kms::write_page(&kref, &slug, &stub).map_err(|e| e.to_string())?;
+                let cfg = crate::config::AppConfig::load().unwrap_or_default();
+                let provider = crate::repl::build_provider(&cfg)
+                    .map_err(|e| format!("provider unavailable: {e}"))?;
+                let model = cfg.model.clone();
+                let mut rcfg = crate::research::JobConfig::default();
+                rcfg.kms_target = Some(kms.clone());
+                rcfg.topic_slug = Some(slug.clone());
+                if !atomic {
+                    rcfg.max_notes = 1;
+                    rcfg.max_iter = rcfg.max_iter.min(2);
+                }
+                let query = if page_title.to_lowercase().contains(&text.to_lowercase()) {
+                    text.clone()
+                } else {
+                    format!("{text} ({page_title})")
+                };
+                let dispatch = ctx.dispatch.clone();
+                tokio::spawn(crate::workdir::Scope::capture().run(async move {
+                    match crate::research::start(query, rcfg, provider, model, None).await {
+                        Ok(id) => dispatch(
+                            serde_json::json!({"type": "research_focus", "id": id}).to_string(),
+                        ),
+                        Err(e) => eprintln!("[kms_create_page] research failed to start: {e}"),
+                    }
+                }));
+                started = true;
+                Ok(())
+            })();
+            let (ok, error) = match result {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e),
+            };
+            (ctx.dispatch)(
+                serde_json::json!({
+                    "type": "kms_create_page_result",
+                    "kms": kms,
+                    "page": page,
+                    "slug": slug,
+                    "text": text,
+                    "linked": linked,
+                    "existed": existed,
+                    "research_started": started,
+                    "atomic": atomic,
+                    "ok": ok,
+                    "error": error,
+                })
+                .to_string(),
+            );
+            if ok {
+                (ctx.dispatch)(crate::kms::build_update_payload().to_string());
+                if let Some(listing) = crate::kms::browse(&kms) {
+                    (ctx.dispatch)(
+                        serde_json::json!({
+                            "type": "kms_browse_result",
+                            "kms": listing.kms,
+                            "pages": listing.pages,
+                            "sources": listing.sources,
+                            "entry": listing.entry,
+                            "ok": true,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+        }
+
         "kms_write_page" => {
             let kms = msg.get("kms").and_then(|v| v.as_str()).unwrap_or("");
             let name = msg.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -5597,6 +7177,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             "kms": listing.kms,
                             "pages": listing.pages,
                             "sources": listing.sources,
+                            "entry": listing.entry,
                             "ok": true,
                         })
                         .to_string(),
@@ -5638,6 +7219,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             "kms": listing.kms,
                             "pages": listing.pages,
                             "sources": listing.sources,
+                            "entry": listing.entry,
                             "ok": true,
                         })
                         .to_string(),
@@ -5661,6 +7243,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let raw = msg.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             let key = strip_wrapping_quotes(raw);
             let (ok, error, storage) = store_provider_key(provider, key);
+            if ok && provider == crate::endpoints::AISERVER {
+                crate::aiserver::apply_remote();
+            }
             announce_key_stored(provider, ok, &error, storage, ctx);
         }
 
@@ -5824,9 +7409,24 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 
         // ── Cross-provider model picker (M6.36 SERVE9g) ────────────
         "request_all_models" => {
+            // The page may send an `id`; we echo it back so a reply to an
+            // earlier, abandoned open cannot overwrite the list of a later
+            // one. Optional, so an older frontend keeps working — it just
+            // gets a reply with no id, which it ignores the id of anyway.
+            let request_id = msg.get("id").and_then(|v| v.as_str()).map(str::to_string);
             let dispatch = ctx.dispatch.clone();
             tokio::spawn(async move {
-                let payload = crate::providers::build_all_models_payload().await;
+                let payload = crate::providers::all_models_payload_cached().await;
+                let payload = match request_id {
+                    None => payload,
+                    Some(id) => match serde_json::from_str::<serde_json::Value>(&payload) {
+                        Ok(mut v) => {
+                            v["id"] = serde_json::Value::String(id);
+                            v.to_string()
+                        }
+                        Err(_) => payload,
+                    },
+                };
                 dispatch(payload);
             });
         }
@@ -5983,8 +7583,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 .get("show_hidden")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let resolved = crate::sandbox::Sandbox::check(&raw_path)
-                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
+            let resolved = crate::sandbox::Sandbox::check(&raw_path).unwrap_or_else(|_| {
+                if crate::workdir::is_multiuser() {
+                    crate::workdir::current_workdir()
+                } else {
+                    std::env::current_dir().unwrap_or_default()
+                }
+            });
             if let Ok(entries) = std::fs::read_dir(&resolved) {
                 let mut items: Vec<serde_json::Value> = entries
                     .flatten()
@@ -6129,7 +7734,9 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             "mode": mode,
                         });
                         (ctx.dispatch)(payload.to_string());
-                    } else if is_pptx && crate::tools::slide_render::pptx_preview_available() {
+                    } else if (is_pptx || is_docx || is_xlsx)
+                        && crate::tools::slide_render::pptx_preview_available()
+                    {
                         // Render the real slides instead of dumping the
                         // text we can scrape out of the XML. Needs the
                         // slide-render service (self-hosted URL or a
@@ -6147,7 +7754,11 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         // so the Files tab stays responsive. The
                         // frontend shows a pending state until one of
                         // the two payloads below lands.
-                        let workspace = std::env::current_dir().unwrap_or_default();
+                        // workspace_root, not current_dir: under a workspace
+                        // host the agent runs in its own folder, but
+                        // /file-asset serves from the root, so slides cached
+                        // under the agent folder 404'd.
+                        let workspace = crate::workdir::current_workdir();
                         let deck = path.clone();
                         let raw = raw_path.to_string();
                         let mode_s = mode.to_string();
@@ -6165,11 +7776,17 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                     .unwrap_or(pdf.as_path())
                                     .to_string_lossy()
                                     .replace('\\', "/");
+                                // Per-slide PNGs go along so the pane
+                                // can page through the deck one slide
+                                // at a time; the PDF stays the
+                                // fallback when there are none.
+                                let slides = rel_slide_pngs(&workspace, &pdf);
                                 (ctx.dispatch)(
                                     serde_json::json!({
                                         "type": "file_content",
                                         "path": raw,
                                         "render_path": rel,
+                                        "slides": slides,
                                         "content": "",
                                         "mime": "application/pdf",
                                         "mode": mode_s,
@@ -6179,10 +7796,11 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                 return true;
                             }
                             crate::tools::slide_render::PptxPreview::Skip(reason) => {
-                                let md = match crate::tools::pptx_read::extract_pptx(&deck) {
+                                let md = match office_text(&deck) {
                                     Ok(text) => format!(
-                                        "_Extracted preview · PPTX_\n\n\
-                                         > Slides not rendered: {reason}\n\n{text}"
+                                        "_Extracted preview · {}_\n\n\
+                                         > Not rendered: {reason}\n\n{text}",
+                                        ext.to_uppercase()
                                     ),
                                     Err(inner) => {
                                         format!("**Can't render or extract:** {reason}\n\n{inner}")
@@ -6215,9 +7833,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                         );
                         let dispatch2 = ctx.dispatch.clone();
                         let raw2 = raw_path.to_string();
+                        let ext_s = ext.clone();
                         tokio::spawn(async move {
-                            match crate::tools::slide_render::render_pptx_preview(&workspace, &deck)
-                                .await
+                            match crate::tools::slide_render::render_office_preview(
+                                &workspace, &deck,
+                            )
+                            .await
                             {
                                 Ok(pdf) => {
                                     let rel = pdf
@@ -6225,6 +7846,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                         .unwrap_or(pdf.as_path())
                                         .to_string_lossy()
                                         .replace('\\', "/");
+                                    let slides = rel_slide_pngs(&workspace, &pdf);
                                     (dispatch2)(
                                         serde_json::json!({
                                             "type": "file_content",
@@ -6233,6 +7855,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                             // like any other PDF — the
                                             // viewer is already there.
                                             "render_path": rel,
+                                            "slides": slides,
                                             "content": "",
                                             "mime": "application/pdf",
                                             "mode": mode_s,
@@ -6244,11 +7867,12 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                                     // Never strand the user on an error
                                     // screen when a usable text preview
                                     // is one call away.
-                                    eprintln!("[pptx] render failed, using extracted text: {e}");
-                                    let md = match crate::tools::pptx_read::extract_pptx(&deck) {
+                                    eprintln!("[preview] render failed, using extracted text: {e}");
+                                    let md = match office_text(&deck) {
                                         Ok(text) => format!(
-                                            "_Extracted preview · PPTX_\n\n\
-                                             > Slide rendering unavailable: {e}\n\n{text}"
+                                            "_Extracted preview · {}_\n\n\
+                                             > Rendering unavailable: {e}\n\n{text}",
+                                            ext_s.to_uppercase()
                                         ),
                                         Err(inner) => {
                                             format!(
@@ -6272,14 +7896,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                             }
                         });
                     } else if is_office {
-                        let extracted = if is_docx {
-                            crate::tools::docx_read::extract_docx(&path)
-                        } else if is_xlsx {
-                            crate::tools::xlsx_read::extract_xlsx(&path, None, "csv")
-                                .map(|csv| crate::file_preview::csv_to_markdown_table(&csv))
-                        } else {
-                            crate::tools::pptx_read::extract_pptx(&path)
-                        };
+                        let extracted = office_text(&path);
                         let (md, ok) = match extracted {
                             Ok(text) => (
                                 format!("_Extracted preview · {}_\n\n{}", ext.to_uppercase(), text),
@@ -6433,8 +8050,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "file_write" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if let Some(parent) = path.parent() {
                         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -6461,6 +8077,123 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
                 "error": error,
             });
             (ctx.dispatch)(payload.to_string());
+        }
+
+        // A PDF as a markdown sibling, from the Files tab's context
+        // menu. Deliberately NOT an agent prompt the way Translate and
+        // Summarize are: this conversion is a pure function of the file
+        // — poppler's layout extraction plus the Thai mark repair — so
+        // routing it through a model would cost money, take seconds,
+        // and give a different answer each time for no gain.
+        //
+        // Refuses to clobber: the reader who converts twice wants the
+        // second one named, not the first one gone.
+        "pdf_to_markdown" => {
+            let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let out_raw = match raw_path.rsplit_once('.') {
+                Some((stem, _)) => format!("{stem}.md"),
+                None => format!("{raw_path}.md"),
+            };
+            let dispatch = ctx.dispatch.clone();
+            let (src, dst) = (raw_path.to_string(), out_raw.clone());
+            let scope = crate::workdir::scoped_root();
+            tokio::spawn(crate::workdir::rescope(scope, async move {
+                let mut ocr = false;
+                let (ok, error): (bool, Option<String>) =
+                    match (crate::sandbox::Sandbox::check(&src), ipc_check_mut(&dst)) {
+                        (Ok(src_path), Ok(dst_path)) => {
+                            if dst_path.exists() {
+                                (false, Some(format!("{dst} already exists")))
+                            } else {
+                                // Never the consent-gated uploads: the consent for
+                                // those lives in `Tool::requires_approval`, which an
+                                // IPC arm never passes through (dev-plan/66). Only an
+                                // EE install's own document service may OCR a scan
+                                // from here (dev-plan/69).
+                                match crate::tools::pdf_read::markdown_text(&src_path).await {
+                                Err(e) => (false, Some(e.to_string())),
+                                Ok(text) if text.trim().is_empty() => (
+                                    false,
+                                    Some(
+                                        "no text layer in this PDF — it is probably scanned images"
+                                            .to_string(),
+                                    ),
+                                ),
+                                Ok(text) => {
+                                    // A scan came back as tesseract text; the
+                                    // tab hands it to the agent to proofread
+                                    // against the page images.
+                                    ocr = text.starts_with("<!-- page ");
+                                    match std::fs::write(&dst_path, text.as_bytes()) {
+                                        Ok(()) => (true, None),
+                                        Err(e) => (false, Some(format!("write: {e}"))),
+                                    }
+                                }
+                            }
+                            }
+                        }
+                        (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
+                    };
+                dispatch(
+                    serde_json::json!({
+                        "type": "pdf_to_markdown_result",
+                        "path": src, "out": dst, "ok": ok, "error": error, "ocr": ocr,
+                    })
+                    .to_string(),
+                );
+            }));
+        }
+
+        // "Convert to…" from the Files tab: the same conversion as the
+        // DocConvert tool. It uploads the file, which an EE install's own
+        // gateway may take without asking (dev-plan/69); anywhere else the
+        // first reply asks the frontend to confirm, naming the destination,
+        // and only a resend with `confirmed: true` uploads.
+        "doc_convert" => {
+            let raw_path = msg
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let to = msg
+                .get("to")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let confirmed = msg
+                .get("confirmed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dispatch = ctx.dispatch.clone();
+            if !confirmed && !crate::tools::doc_render::uploads_preapproved() {
+                let destination = crate::tools::doc_render::endpoint("convert")
+                    .map(|ep| crate::tools::doc_render::describe(&ep))
+                    .unwrap_or_else(|_| "the document service".into());
+                dispatch(
+                    serde_json::json!({
+                        "type": "doc_convert_result",
+                        "path": raw_path, "to": to, "ok": false,
+                        "needs_confirm": true, "destination": destination,
+                    })
+                    .to_string(),
+                );
+            } else {
+                let scope = crate::workdir::scoped_root();
+                tokio::spawn(crate::workdir::rescope(scope, async move {
+                    let (ok, out, error) =
+                        match crate::tools::doc_convert::convert_file(&raw_path, &to, None).await {
+                            Ok(done) => (true, Some(done.out.display().to_string()), None),
+                            Err(e) => (false, None, Some(e.to_string())),
+                        };
+                    dispatch(
+                        serde_json::json!({
+                            "type": "doc_convert_result",
+                            "path": raw_path, "to": to, "ok": ok, "out": out, "error": error,
+                        })
+                        .to_string(),
+                    );
+                }));
+            }
         }
 
         // Upload a dropped file (Files-tab drag-and-drop). Content arrives
@@ -6543,8 +8276,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         "file_delete" => {
             let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if !path.exists() {
                         (false, Some("path no longer exists".into()))
@@ -6581,27 +8313,25 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
             let from_raw = msg.get("from").and_then(|v| v.as_str()).unwrap_or("");
             let to_raw = msg.get("to").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match (
-                crate::sandbox::Sandbox::check(from_raw),
-                crate::sandbox::Sandbox::check(to_raw),
-            ) {
-                (Ok(from), Ok(to)) => {
-                    if !from.exists() {
-                        (false, Some("source no longer exists".into()))
-                    } else if to.exists() {
-                        (
-                            false,
-                            Some("a file or folder with that name already exists".into()),
-                        )
-                    } else {
-                        match std::fs::rename(&from, &to) {
-                            Ok(()) => (true, None),
-                            Err(e) => (false, Some(format!("rename: {e}"))),
+            let (ok, error): (bool, Option<String>) =
+                match (ipc_check_mut(from_raw), ipc_check_mut(to_raw)) {
+                    (Ok(from), Ok(to)) => {
+                        if !from.exists() {
+                            (false, Some("source no longer exists".into()))
+                        } else if to.exists() {
+                            (
+                                false,
+                                Some("a file or folder with that name already exists".into()),
+                            )
+                        } else {
+                            match std::fs::rename(&from, &to) {
+                                Ok(()) => (true, None),
+                                Err(e) => (false, Some(format!("rename: {e}"))),
+                            }
                         }
                     }
-                }
-                (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
-            };
+                    (Err(e), _) | (_, Err(e)) => (false, Some(format!("access denied: {e}"))),
+                };
             (ctx.dispatch)(
                 serde_json::json!({
                     "type": "file_rename_result",
@@ -6618,8 +8348,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // Sandbox-checked; refuses to clobber an existing path.
         "file_mkdir" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     if path.exists() {
                         (
@@ -6651,8 +8380,7 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         // `create_new` (atomic exists-check).
         "file_create" => {
             let raw_path = msg.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (ok, error): (bool, Option<String>) = match crate::sandbox::Sandbox::check(raw_path)
-            {
+            let (ok, error): (bool, Option<String>) = match ipc_check_mut(raw_path) {
                 Ok(path) => {
                     let parent_made = match path.parent() {
                         Some(parent) => std::fs::create_dir_all(parent)
@@ -6797,6 +8525,30 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_address_bar_is_web_only() {
+        for ok in [
+            "https://example.com",
+            "HTTP://x.test/a",
+            "example.com",
+            "example.com:8080/x",
+            "localhost:3000",
+        ] {
+            assert!(takeover_url_ok(ok), "{ok}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "chrome://settings",
+            "javascript:alert(1)",
+            "view-source:https://x",
+            "data:text/html,<b>x</b>",
+            "about:blank",
+            "",
+        ] {
+            assert!(!takeover_url_ok(bad), "{bad}");
+        }
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// IpcContext can be constructed with stub closures for tests.
@@ -6817,6 +8569,7 @@ mod tests {
         let on_zoom: ZoomFn = Arc::new(|_scale: f64| {});
 
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -6835,6 +8588,214 @@ mod tests {
             quit_fired.load(Ordering::SeqCst),
             "app_close should fire on_quit"
         );
+    }
+
+    /// A handle with no worker behind it: what IPC sends to the worker
+    /// lands in the returned receiver, what it broadcasts in the other.
+    fn stub_shared() -> (
+        Arc<crate::shared_session::SharedSessionHandle>,
+        std::sync::mpsc::Receiver<ShellInput>,
+        tokio::sync::broadcast::Receiver<crate::shared_session::ViewEvent>,
+    ) {
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        let (events_tx, events_rx) = tokio::sync::broadcast::channel(64);
+        let shared = crate::shared_session::SharedSessionHandle {
+            input_tx,
+            events_tx,
+            cancel: crate::cancel::CancelToken::new(),
+            ready_gate: Arc::new(crate::shared_session::ReadyGate::new()),
+            injection_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            worker_busy: Arc::new(AtomicBool::new(false)),
+            workflow_approver: crate::workflow::WorkflowApprover::new(),
+            session_roots: None,
+            browser_mcp: Arc::new(std::sync::RwLock::new(None)),
+        };
+        (Arc::new(shared), input_rx, events_rx)
+    }
+
+    fn stub_ctx(
+        shared: Arc<crate::shared_session::SharedSessionHandle>,
+        dispatched: Arc<Mutex<Vec<String>>>,
+    ) -> IpcContext {
+        let (approver, _rx) = crate::permissions::GuiApprover::new();
+        IpcContext {
+            viewer_id: next_viewer_id(),
+            is_serve_mode: true,
+            shared,
+            approver,
+            pending_asks: Arc::new(Mutex::new(HashMap::new())),
+            dispatch: Arc::new(move |p| dispatched.lock().unwrap().push(p)),
+            on_quit: Arc::new(|| {}),
+            on_send_initial_state: Arc::new(|| {}),
+            on_zoom: Arc::new(|_| {}),
+            workflow_approver: crate::workflow::WorkflowApprover::new(),
+        }
+    }
+
+    fn turn_dones(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::shared_session::ViewEvent>,
+    ) -> usize {
+        let mut n = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, crate::shared_session::ViewEvent::TurnDone) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// `--serve` paste: the WS reader ignores handle_ipc's return value, so
+    /// an attachment arm that returned false left the chat "working" forever.
+    #[test]
+    fn shell_input_with_image_reaches_the_worker() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let ctx = stub_ctx(shared, Arc::new(Mutex::new(Vec::new())));
+        let handled = handle_ipc(
+            serde_json::json!({
+                "type": "shell_input",
+                "text": "what is this\n",
+                "attachments": [{"mediaType": "image/png", "data": "iVBORw0KGgo="}],
+            }),
+            &ctx,
+        );
+        assert!(handled);
+        match input_rx.try_recv().expect("worker got the line") {
+            ShellInput::LineWithImages { text, images } => {
+                assert_eq!(text, "what is this");
+                assert_eq!(
+                    images,
+                    vec![("image/png".to_string(), "iVBORw0KGgo=".to_string())]
+                );
+            }
+            other => panic!("expected LineWithImages, got {other:?}"),
+        }
+
+        // Image alone, no text, still goes.
+        handle_ipc(
+            serde_json::json!({
+                "type": "shell_input",
+                "text": "",
+                "attachments": [{"mediaType": "image/jpeg", "data": "/9j/"}],
+            }),
+            &ctx,
+        );
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(ShellInput::LineWithImages { ref text, .. }) if text.is_empty()
+        ));
+
+        // Empty attachment entries are dropped; text-only stays a Line.
+        handle_ipc(
+            serde_json::json!({
+                "type": "shell_input",
+                "text": "hi",
+                "attachments": [{"mediaType": "image/png", "data": ""}],
+            }),
+            &ctx,
+        );
+        assert!(matches!(input_rx.try_recv(), Ok(ShellInput::Line(ref t)) if t == "hi"));
+    }
+
+    #[test]
+    fn attachment_caps_hold() {
+        let many: Vec<_> = (0..12)
+            .map(|_| serde_json::json!({"mediaType": "image/png", "data": "AAAA"}))
+            .collect();
+        let got = parse_attachments(&serde_json::json!({ "attachments": many }));
+        assert_eq!(got.len(), 10);
+        let huge = "A".repeat(68 * 1024 * 1024);
+        let got = parse_attachments(&serde_json::json!({
+            "attachments": [{"mediaType": "image/png", "data": huge}]
+        }));
+        assert!(got.is_empty());
+        assert!(parse_attachments(&serde_json::json!({"text": "x"})).is_empty());
+    }
+
+    /// The UI marks a turn as running on submit; an idle Stop must answer
+    /// with a TurnDone or nothing ever clears it.
+    #[test]
+    fn cancel_on_an_idle_worker_ends_the_turn_in_the_ui() {
+        let (shared, _in, mut ev) = stub_shared();
+        let ctx = stub_ctx(shared.clone(), Arc::new(Mutex::new(Vec::new())));
+        handle_ipc(serde_json::json!({"type": "shell_cancel"}), &ctx);
+        assert_eq!(turn_dones(&mut ev), 1);
+
+        // A running turn answers the cancel itself — don't double up.
+        shared.worker_busy.store(true, Ordering::SeqCst);
+        handle_ipc(serde_json::json!({"type": "shell_cancel"}), &ctx);
+        assert_eq!(turn_dones(&mut ev), 0);
+        assert!(shared.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn typed_line_during_workflow_review_ends_the_turn_in_the_ui() {
+        let (shared, input_rx, mut ev) = stub_shared();
+        let ctx = stub_ctx(shared, Arc::new(Mutex::new(Vec::new())));
+        let approver = ctx.workflow_approver.clone();
+        let review = tokio::spawn(async move { approver.request("wf-1".into()).await });
+        while ctx.workflow_approver.pending_ids().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        handle_ipc(
+            serde_json::json!({"type": "shell_input", "text": "what now?"}),
+            &ctx,
+        );
+        assert_eq!(turn_dones(&mut ev), 1);
+        assert!(
+            input_rx.try_recv().is_err(),
+            "nothing forwarded to the blocked worker"
+        );
+
+        handle_ipc(
+            serde_json::json!({"type": "shell_input", "text": "approve"}),
+            &ctx,
+        );
+        assert!(matches!(
+            review.await.unwrap(),
+            crate::workflow::WorkflowDecision::Approve
+        ));
+    }
+
+    /// Mid-turn messages queue while the worker is busy; on an idle worker
+    /// (the UI only believed a turn was running) they go straight in.
+    #[test]
+    fn inject_queues_while_busy_and_submits_when_idle() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let ctx = stub_ctx(shared.clone(), dispatched.clone());
+
+        shared.worker_busy.store(true, Ordering::SeqCst);
+        handle_ipc(
+            serde_json::json!({"type": "user_input_inject", "text": " also this ", "id": "a"}),
+            &ctx,
+        );
+        assert_eq!(
+            shared
+                .injection_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["also this".to_string()]
+        );
+        assert!(input_rx.try_recv().is_err());
+
+        shared.worker_busy.store(false, Ordering::SeqCst);
+        handle_ipc(
+            serde_json::json!({"type": "user_input_inject", "text": "and that", "id": "b"}),
+            &ctx,
+        );
+        assert!(matches!(input_rx.try_recv(), Ok(ShellInput::Line(ref t)) if t == "and that"));
+        assert_eq!(shared.injection_queue.lock().unwrap().len(), 1);
+
+        let replies = dispatched.lock().unwrap();
+        assert_eq!(replies.len(), 2);
+        for r in replies.iter() {
+            let v: Value = serde_json::from_str(r).unwrap();
+            assert_eq!(v["type"], "user_input_inject_result");
+            assert_eq!(v["ok"], true);
+        }
     }
 
     /// dev-plan/39 Tier 3: uploadFile decodes the blob into `_uploads/`
@@ -6881,6 +8842,147 @@ mod tests {
         assert!(tool_allowed_by_perms(&wild, "AnythingElse"));
     }
 
+    /// H3: a shell id the registry can't resolve is client-supplied and
+    /// refused, not treated as a legacy shell.
+    #[test]
+    fn gui_shell_invoke_unknown_shell_id_denied() {
+        assert!(shell_tool_invoke_check("no-such-shell", None, &[], "Read").is_err());
+        assert!(shell_tool_invoke_check("", None, &[], "Read").is_err());
+        assert!(shell_tool_invoke_allowed("definitely-not-a-shell-7f3a", "Read").is_err());
+        assert!(shell_tool_invoke_allowed("", "Read").is_err());
+        let legacy: Vec<String> = vec![];
+        assert!(shell_tool_invoke_check("media-studio", Some(&legacy), &[], "Read").is_ok());
+    }
+
+    /// H3: the org's deny_tools applies on the gui-shell path like in the
+    /// agent loop — even for a shell whose manifest grants every tool.
+    #[test]
+    fn gui_shell_invoke_policy_denied_tool_denied() {
+        let denied = vec!["Bash".to_string()];
+        let wild = vec!["tools.invoke:*".to_string()];
+        let legacy: Vec<String> = vec![];
+        for perms in [&wild, &legacy] {
+            let err = shell_tool_invoke_check("s", Some(perms), &denied, "Bash").unwrap_err();
+            assert!(err.contains("organisation"), "{err}");
+            assert!(shell_tool_invoke_check("s", Some(perms), &denied, "bash").is_err());
+            assert!(shell_tool_invoke_check("s", Some(perms), &denied, "Read").is_ok());
+        }
+    }
+
+    #[test]
+    fn only_the_window_page_counts_as_the_top_frame() {
+        for uri in [
+            "thclaws://localhost/",
+            "thclaws://localhost",
+            "http://thclaws.localhost/",
+            "thclaws://localhost/index.html?x=1",
+        ] {
+            assert!(is_top_frame_uri(uri), "{uri}");
+        }
+        for uri in [
+            "thclaws://localhost/gui-shell/studio/index.html",
+            "thclaws://localhost/file-asset/x.html",
+            "about:srcdoc",
+            "about:blank",
+            "",
+        ] {
+            assert!(!is_top_frame_uri(uri), "{uri}");
+        }
+        assert!(browser_only_refusal("workspace_trust").is_some());
+    }
+
+    /// A gui-shell's frames reach the backend as `gui_shell_<type>`, so the
+    /// nearest it gets is an arm that doesn't exist.
+    #[test]
+    fn a_shell_frame_cannot_trust_the_folder() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let ctx = stub_ctx(shared, dispatched.clone());
+        handle_ipc(
+            serde_json::json!({"type": "gui_shell_workspace_trust", "shellId": "x", "id": 1}),
+            &ctx,
+        );
+        assert!(input_rx.try_recv().is_err());
+        assert!(!dispatched
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.contains("workspace_trust_result")));
+    }
+
+    /// The desktop's trust goes through gui.rs's native dialog; the shared
+    /// dispatch must not offer a way around it.
+    #[test]
+    fn desktop_ipc_never_trusts_without_the_native_dialog() {
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = stub_ctx(shared, dispatched.clone());
+        ctx.is_serve_mode = false;
+        assert!(handle_ipc(
+            serde_json::json!({"type": "workspace_trust"}),
+            &ctx
+        ));
+        assert!(input_rx.try_recv().is_err());
+        let frames = dispatched.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains(r#""ok":false"#), "{frames:?}");
+    }
+
+    #[test]
+    fn multiuser_refuses_to_trust_a_folder() {
+        crate::workdir::set_multiuser(true);
+        let (shared, input_rx, _ev) = stub_shared();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let ctx = stub_ctx(shared, dispatched.clone());
+        for ty in ["workspace_trust", "workspace_trust_apply"] {
+            handle_ipc(serde_json::json!({ "type": ty }), &ctx);
+        }
+        let (ok, _) = trust_workspace(std::path::Path::new("/nonexistent"));
+        crate::workdir::set_multiuser(false);
+        assert!(!ok);
+        assert!(input_rx.try_recv().is_err(), "nothing reached the worker");
+        let frames = dispatched.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames.iter().all(|f| f.contains("ipc_refused")),
+            "{frames:?}"
+        );
+    }
+
+    /// C2: pod-global arms are refused for a multiuser member; file arms
+    /// are not (they run under the member's scoped root instead).
+    #[test]
+    fn multiuser_refuses_shell_and_global_setters() {
+        for ty in [
+            "pty_open",
+            "pty_input",
+            "shell_tab_enabled_set",
+            "api_key_set",
+            "gui_shell_mode_set",
+            "gui_shell_plugin_install",
+            "gui_shell_skill_install",
+        ] {
+            assert!(multiuser_refusal(ty).is_some(), "{ty}");
+        }
+        for ty in [
+            "file_read",
+            "file_write",
+            "file_list",
+            "shell_input",
+            "model_set",
+        ] {
+            assert!(multiuser_refusal(ty).is_none(), "{ty}");
+        }
+        let frame: Value = serde_json::from_str(&multiuser_refusal_frame(
+            "pty_open",
+            &serde_json::json!({}),
+            SHARED_SHELL_REFUSAL,
+        ))
+        .unwrap();
+        assert_eq!(frame["type"], "pty_open_result");
+        assert_eq!(frame["ok"], false);
+    }
+
     /// dev-plan/39 Tier 3: the `gui_shell_approval_respond` IPC arm
     /// resolves a pending inline approval so the awaiting tool-invoke
     /// gets the shell's verdict (not the system modal).
@@ -6893,6 +8995,7 @@ mod tests {
         let (approver, _rx) = crate::permissions::GuiApprover::new();
         let pending_asks: PendingAsks = Arc::new(Mutex::new(HashMap::new()));
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: true,
             shared,
             approver,
@@ -6923,6 +9026,7 @@ mod tests {
         let shared = Arc::new(crate::shared_session::spawn());
         let (approver, _rx) = crate::permissions::GuiApprover::new();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: true,
             shared,
             approver,
@@ -6933,7 +9037,7 @@ mod tests {
             on_zoom: Arc::new(|_| {}),
             workflow_approver: crate::workflow::WorkflowApprover::new(),
         };
-        handle_ipc(
+        let _ = handle_ipc(
             serde_json::json!({
                 "type": "gui_shell_approval_respond",
                 "approvalId": id,
@@ -6959,6 +9063,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -6990,6 +9095,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gui_shell_aiserver_request_requires_permission() {
+        let shared = Arc::new(crate::shared_session::spawn());
+        let (approver, _rx) = crate::permissions::GuiApprover::new();
+        let pending_asks: PendingAsks = Arc::new(Mutex::new(HashMap::new()));
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+        let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
+            is_serve_mode: false,
+            shared,
+            approver,
+            pending_asks,
+            dispatch: Arc::new(move |payload| {
+                captured_clone.lock().unwrap().push(payload);
+            }),
+            on_quit: Arc::new(|| {}),
+            on_send_initial_state: Arc::new(|| {}),
+            on_zoom: Arc::new(|_| {}),
+            workflow_approver: crate::workflow::WorkflowApprover::new(),
+        };
+        let handled = handle_ipc(
+            serde_json::json!({
+                "type": "gui_shell_aiserver_request",
+                "id": 6,
+                "shellId": "no-such-shell",
+                "spec": { "method": "GET", "path": "/v1/capabilities" },
+            }),
+            &ctx,
+        );
+        assert!(handled);
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert!(
+            parsed["error"].as_str().unwrap().contains("aiserver.use"),
+            "should name the missing permission: {parsed}"
+        );
+    }
+
     /// Plugin management is permission-gated, and a denial must not
     /// touch the registry or the files on disk.
     #[test]
@@ -7006,6 +9151,7 @@ mod tests {
             let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let captured_clone = captured.clone();
             let ctx = IpcContext {
+                viewer_id: next_viewer_id(),
                 is_serve_mode: false,
                 shared,
                 approver,
@@ -7055,6 +9201,7 @@ mod tests {
             let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let captured_clone = captured.clone();
             let ctx = IpcContext {
+                viewer_id: next_viewer_id(),
                 is_serve_mode: false,
                 shared,
                 approver,
@@ -7100,6 +9247,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7158,6 +9306,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7195,6 +9344,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7207,7 +9357,7 @@ mod tests {
             on_zoom: Arc::new(|_| {}),
             workflow_approver: crate::workflow::WorkflowApprover::new(),
         };
-        handle_ipc(
+        let _ = handle_ipc(
             serde_json::json!({
                 "type": "schedule_cron_preview",
                 "cron": "definitely not cron",
@@ -7229,6 +9379,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7241,7 +9392,7 @@ mod tests {
             on_zoom: Arc::new(|_| {}),
             workflow_approver: crate::workflow::WorkflowApprover::new(),
         };
-        handle_ipc(
+        let _ = handle_ipc(
             serde_json::json!({
                 "type": "schedule_cron_preview",
                 "cron": "  ",
@@ -7271,6 +9422,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7325,6 +9477,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7337,7 +9490,7 @@ mod tests {
             on_zoom: Arc::new(|_| {}),
             workflow_approver: crate::workflow::WorkflowApprover::new(),
         };
-        handle_ipc(
+        let _ = handle_ipc(
             serde_json::json!({
                 "type": "ask_user_response",
                 "id": 1,
@@ -7359,6 +9512,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7395,6 +9549,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7436,6 +9591,7 @@ mod tests {
         let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_clone = captured.clone();
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,
@@ -7473,6 +9629,7 @@ mod tests {
         let (approver, _rx) = crate::permissions::GuiApprover::new();
         let pending_asks: PendingAsks = Arc::new(Mutex::new(HashMap::new()));
         let ctx = IpcContext {
+            viewer_id: next_viewer_id(),
             is_serve_mode: false,
             shared,
             approver,

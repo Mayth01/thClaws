@@ -22,7 +22,6 @@ use crate::event_render::{
 };
 use crate::session::SessionStore;
 use crate::shared_session::{SharedSessionHandle, ShellInput, ViewEvent};
-use base64::Engine;
 use std::borrow::Cow;
 use std::sync::Arc;
 use tao::dpi::LogicalSize;
@@ -200,6 +199,18 @@ fn spawn_event_translator(handle: &SharedSessionHandle, proxy: EventLoopProxy<Us
 /// Windows MessageBox enforces "Yes"/"No" labels; `yes_label`/`no_label`
 /// are only honoured on macOS and Linux, with the message text carrying
 /// the intent on Windows.
+/// Trusting a folder lets its settings run code, so on the desktop it takes
+/// a native dialog: a gui-shell sharing the page's origin can press the
+/// banner's button, not this.
+fn confirm_trust(dir: &std::path::Path) -> bool {
+    native_confirm(
+        "ไว้ใจโฟลเดอร์นี้",
+        &crate::ipc::trust_prompt_text(dir),
+        "ไว้ใจ",
+        "ไม่ตอนนี้",
+    )
+}
+
 pub(crate) fn native_confirm(title: &str, message: &str, yes_label: &str, no_label: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -460,6 +471,9 @@ fn research_job_to_json(j: &crate::research::JobView) -> serde_json::Value {
         "kms_target": j.kms_target,
         "result_page": j.result_page,
         "error": j.error,
+        "retry_command": j.retry_command,
+        "cost_usd": j.cost_usd,
+        "pages_written": j.pages_written,
         "started_at": j.started_at
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -525,8 +539,14 @@ fn serve_gui_shell_asset(
         // scheme doesn't resolve, so an external bridge script fails to load and
         // `window.thclaws` is undefined — breaking every shell (empty model
         // dropdowns, dead tabs; #184). Inlining works on macOS + Windows alike.
+        //
+        // The shell runs in an opaque-origin iframe (UIView's sandbox has no
+        // allow-same-origin), so its own CSS and JS are inlined here exactly
+        // as the `--serve` mount does: a module script or font loaded from
+        // `thclaws://` by a "null" origin is a CORS request.
+        let inlined = crate::gui_shell::serve::inline_shell_assets(&bytes, &shell);
         Cow::Owned(crate::gui_shell::serve::inject_inline_bridge_with_id(
-            &bytes, shell_id,
+            &inlined, shell_id,
         ))
     } else {
         Cow::Owned(bytes)
@@ -535,6 +555,10 @@ fn serve_gui_shell_asset(
     Response::builder()
         .header("Content-Type", mime)
         .header("X-Content-Type-Options", "nosniff")
+        // What the inlining misses (an image read with fetch, a font, a
+        // dynamic import) is requested from the shell's opaque origin. These
+        // are the shell's own files, already served to the window.
+        .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .expect("build gui-shell asset response")
 }
@@ -628,6 +652,13 @@ fn is_macos_close_shortcut(event: &tao::event::KeyEvent, modifiers: ModifiersSta
 // no-op rewrite that would touch the file's mtime. Shared by the normal
 // close path and `/reload` (which re-execs and must save first).
 fn persist_window_size(latest_window_size: Option<(f64, f64)>) {
+    // No folder has been chosen yet — an icon launch whose picker is still
+    // unanswered. `save()` creates `.thclaws/` before it writes, so saving a
+    // window size here would leave a workspace in whatever folder the OS
+    // started us in. A size is not worth that; drop it.
+    if !crate::util::picker_answered() {
+        return;
+    }
     if let Some((w, h)) = latest_window_size {
         let mut project = crate::config::ProjectConfig::load().unwrap_or_default();
         if project.window_width != Some(w) || project.window_height != Some(h) {
@@ -651,16 +682,64 @@ fn request_gui_shutdown(
     // panes, so they are NOT reclaimed when the GUI process exits — the
     // explicit scoped kill is required.
     crate::team::kill_my_teammates();
+    crate::audit::shutdown();
     // Snapshot browser cookies and kill the engine-managed Chromium so
     // it doesn't orphan — a surviving orphan breaks the next launch's
     // playwright-mcp CDP attach ("Browser context management is not
     // supported").
     crate::browser_cdp::shutdown();
+    // #209/#210: agents are child processes logging into this process's pipes.
+    // Leaving first kills those pipes under them, and their next log line takes
+    // them down with an abort. Stop them and wait; a host that is not running
+    // any is a no-op.
+    if !crate::server::stop_host_agents(std::time::Duration::from_secs(5)) {
+        crate::util::log_line(
+            "\x1b[33m[host] agents did not stop within 5s — leaving anyway\x1b[0m",
+        );
+    }
     *control_flow = ControlFlow::Exit;
 }
-
+/// Window size and zoom: the user's stored values, else a default picked from
+/// the primary monitor's logical resolution — roomy on workstation-class
+/// displays (>=1920x1080), conservative on laptop screens.
+fn window_geometry(monitor: Option<tao::monitor::MonitorHandle>) -> (f64, f64, f64) {
+    let big = monitor
+        .map(|m| {
+            let size = m.size();
+            let scale = m.scale_factor().max(0.0001);
+            let logical_w = size.width as f64 / scale;
+            let logical_h = size.height as f64 / scale;
+            logical_w >= 1920.0 && logical_h >= 1080.0
+        })
+        .unwrap_or(false);
+    let (default_w, default_h) = if big {
+        (1760.0, 962.0)
+    } else {
+        (1200.0, 800.0)
+    };
+    crate::config::ProjectConfig::load()
+        .map(|c| {
+            (
+                c.window_width.unwrap_or(default_w),
+                c.window_height.unwrap_or(default_h),
+                c.gui_scale.unwrap_or(1.0),
+            )
+        })
+        .unwrap_or((default_w, default_h, 1.0))
+}
 pub fn run_gui() {
-    run_gui_inner(None);
+    run_gui_inner(None, None);
+}
+
+/// dev-plan/59 §7.6 step 3: the desktop window over a workspace host.
+///
+/// Everything about the window is what shipped — the `thclaws://` scheme, the
+/// IPC bridge, `FRONTEND_HTML` untouched. Only the far end of the bridge
+/// moves: the page's frames go to a bot's `--serve`, and the bot's frames
+/// come back the way the in-process engine's did. Two attempts at replacing
+/// the window's page delivery instead produced a black screen (§7.6).
+pub fn run_gui_host(addr: std::net::SocketAddr, token: &str, slug: &str) {
+    run_gui_inner(None, Some((addr, token.to_string(), slug.to_string())));
 }
 
 /// Combo entry point for `--serve --gui`: builds the desktop window and
@@ -675,26 +754,24 @@ pub fn run_gui() {
 /// the combo, this means: approve on the desktop window, the action
 /// applies to whichever surface triggered it.
 pub fn run_gui_with_serve(config: crate::server::ServeConfig) {
-    run_gui_inner(Some(config));
+    run_gui_inner(Some(config), None);
 }
 
-fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
-    // M6.42: Pin WebView2's user data folder to %LOCALAPPDATA% before
-    // any wry init. The WebView2 Runtime checks this env var when
-    // creating its environment; without it, wry falls back to a
-    // `<exe>.WebView2/` sibling dir next to thclaws.exe. That sibling
-    // path is read-only when the MSI installs into C:\Program Files\,
-    // making the GUI silently SIGTERM on first launch (the binary
-    // itself runs fine — `thclaws --cli` works — but wry's webview
-    // creation fails when it can't write the user data folder). The
-    // folder is created lazily by WebView2; we just point at a
-    // writable location and let it populate.
+/// M6.42: Pin WebView2's user data folder to %LOCALAPPDATA% before any wry
+/// init. The WebView2 Runtime checks this env var when creating its
+/// environment; without it, wry falls back to a `<exe>.WebView2/` sibling dir
+/// next to thclaws.exe. That sibling path is read-only when the MSI installs
+/// into C:\Program Files\, making the GUI silently SIGTERM on first launch
+/// (the binary itself runs fine — `thclaws --cli` works — but wry's webview
+/// creation fails when it can't write the user data folder). The folder is
+/// created lazily by WebView2; we just point at a writable location.
+fn pin_webview2_data_folder() {
     #[cfg(windows)]
     {
         let local = std::env::var("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
-        let data_dir = local.join("thclaws").join("WebView2");
+        let data_dir = local.join(crate::profile::app_dir_name()).join("WebView2");
         let _ = std::fs::create_dir_all(&data_dir);
         // SAFETY: `set_var` is only unsafe in multi-threaded contexts;
         // we're single-threaded here at process start before any tokio
@@ -703,41 +780,89 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
             std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &data_dir);
         }
     }
+}
+
+/// The frame that tells the page a newer release exists.
+fn update_frame(up: &crate::update_check::Update) -> String {
+    serde_json::json!({
+        "type": "update_available",
+        "version": up.version,
+        "url": up.url,
+    })
+    .to_string()
+}
+
+/// Tell the page about a newer release.
+///
+/// Called from BOTH modes' "the page is listening now" signal, because they
+/// are not the same signal. In the classic window that is
+/// `UserEvent::SendInitialState`; in host mode it never fires at all, since
+/// the frame that would trigger it is forwarded straight to the bot — so the
+/// host watches for the page's own `frontend_ready` instead.
+///
+/// **Sent on every ready, not once per launch.** `BotShell` renders one
+/// `<App/>` while the bot list is still loading and then a different set —
+/// one per bot — when it arrives, so React unmounts the first App and mounts
+/// others in its place. A notice delivered once goes to the App that is about
+/// to be thrown away, and the replacements never learn about it. Firing per
+/// ready is also what `ipc.rs` already does with the initial-state snapshot,
+/// for exactly this reason.
+///
+/// The cached read is a file read, so the window is never waiting on the
+/// network to appear; the refresh behind it has its own once-a-day gate.
+fn dispatch_update_notice(proxy: &EventLoopProxy<UserEvent>) {
+    // Whether this fired, and what it decided, is otherwise invisible: a
+    // notice that never reaches the page looks exactly like no new release.
+    // Three launches were spent guessing between those two.
+    let debug = std::env::var("THCLAWS_UPDATE_DEBUG").ok().as_deref() == Some("1");
+    match crate::update_check::cached() {
+        Some(up) => {
+            if debug {
+                eprintln!("[update] dispatching notice for {}", up.version);
+            }
+            let _ = proxy.send_event(UserEvent::Dispatch(update_frame(&up)));
+        }
+        None if debug => eprintln!(
+            "[update] nothing cached to announce (enabled={})",
+            crate::update_check::enabled()
+        ),
+        None => {}
+    }
+    let proxy_update = proxy.clone();
+    tokio::spawn(async move {
+        if let Some(up) = crate::update_check::refresh().await {
+            let _ = proxy_update.send_event(UserEvent::Dispatch(update_frame(&up)));
+        }
+    });
+}
+
+/// Whether a bridge frame's top-level `type` is exactly `want`.
+///
+/// Structural on purpose. The frames arriving from a bot have been through
+/// `desktop::tag`, which stamps `_bot` in front of every key, so their text is
+/// `{"_bot":"main","type":…}` and no fixed string compares equal to them. A
+/// `contains` test would compare equal to a chat envelope quoting the type in
+/// the user's own text, which on this path means "anyone who types the right
+/// words restarts the host".
+fn frame_type_is(frame: &str, want: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(frame)
+        .ok()
+        .and_then(|v| v.get("type")?.as_str().map(|t| t == want))
+        .unwrap_or(false)
+}
+
+fn run_gui_inner(
+    serve: Option<crate::server::ServeConfig>,
+    // dev-plan/59: `Some((host addr, token, bot slug))` points the IPC bridge
+    // at a bot instead of at this process's own engine.
+    host: Option<(std::net::SocketAddr, String, String)>,
+) {
+    pin_webview2_data_folder();
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Pick a sensible default window size based on the primary
-    // monitor's logical resolution: roomy on workstation-class
-    // displays (>=1920x1080), conservative on laptop screens. Only
-    // applies when no explicit size lives in `.thclaws/settings.json`.
-    let (default_w, default_h) = {
-        let big = event_loop
-            .primary_monitor()
-            .map(|m| {
-                let size = m.size();
-                let scale = m.scale_factor().max(0.0001);
-                let logical_w = size.width as f64 / scale;
-                let logical_h = size.height as f64 / scale;
-                logical_w >= 1920.0 && logical_h >= 1080.0
-            })
-            .unwrap_or(false);
-        if big {
-            (1760.0, 962.0)
-        } else {
-            (1200.0, 800.0)
-        }
-    };
-
-    let (win_w, win_h, initial_zoom) = crate::config::ProjectConfig::load()
-        .map(|c| {
-            (
-                c.window_width.unwrap_or(default_w),
-                c.window_height.unwrap_or(default_h),
-                c.gui_scale.unwrap_or(1.0),
-            )
-        })
-        .unwrap_or((default_w, default_h, 1.0));
+    let (win_w, win_h, initial_zoom) = window_geometry(event_loop.primary_monitor());
     let window = WindowBuilder::new()
         .with_title(&crate::branding::current().name)
         .with_inner_size(LogicalSize::new(win_w, win_h))
@@ -745,6 +870,10 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
         .expect("window build");
 
     let proxy_for_ipc = proxy.clone();
+    // The desktop window is one client for the life of the process — the
+    // `dispatch` closure below is rebuilt per message, so it cannot stand in
+    // for one. The live browser view is ref-counted per viewer.
+    let gui_viewer_id = crate::ipc::next_viewer_id();
 
     // Single shared session backing both Terminal + Chat tabs. The
     // worker owns one Agent + Session + AppConfig and broadcasts every
@@ -759,7 +888,98 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
     let (approver, mut approval_rx) = crate::permissions::GuiApprover::new();
     let approver_for_ipc = approver.clone();
     let shared = Arc::new(crate::shared_session::spawn_with_approver(approver.clone()));
-    spawn_event_translator(&shared, proxy.clone());
+    // In host mode the frames come from a bot's socket, not from an engine
+    // in this process, so the translator that fans out this process's own
+    // ViewEvents must not also be running.
+    // Swappable: switching bots drops this link and opens another, which is
+    // what makes the window follow the rail without the page changing
+    // transport.
+    let bot_link: Arc<std::sync::Mutex<Option<crate::bots::desktop::BotBridge>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let host_conn = host.map(|(addr, token, slug)| {
+        let proxy_for_bot = proxy.clone();
+        *bot_link.lock().expect("bot link") = Some(crate::bots::desktop::connect(
+            addr,
+            token.clone(),
+            slug,
+            move |frame| {
+                // A bot cannot restart the host. `/reload` typed in chat is
+                // dispatched in the bot process, which has no event loop, so
+                // its ReloadRequested went nowhere. The bot marks it on the
+                // bridge and the host — the only process that can re-exec —
+                // does the work.
+                //
+                // Decided on the parsed `type`, never on a substring: every
+                // other frame is a chat envelope carrying user text, and a
+                // `contains` test would let anyone restart the host by typing
+                // the magic word. The substring is only a cheap gate so the
+                // parse stays off the hot path — `desktop::tag` has already
+                // stamped `_bot` into every frame by the time it gets here, so
+                // an exact string compare can never match.
+                if frame.contains(crate::event_render::HOST_RELOAD_FRAME_TYPE)
+                    && frame_type_is(&frame, crate::event_render::HOST_RELOAD_FRAME_TYPE)
+                {
+                    let _ = proxy_for_bot.send_event(UserEvent::ReloadRequested);
+                    return;
+                }
+                let _ = proxy_for_bot.send_event(UserEvent::Dispatch(frame));
+            },
+        ));
+        (addr, token)
+    });
+    if host_conn.is_none() {
+        spawn_event_translator(&shared, proxy.clone());
+    }
+    let bridge_for_ipc = bot_link.clone();
+    // The protocol handler serves shells and files for the bot the window
+    // is attached to. The host's cwd is the shelf — a bot's default shell
+    // (`guiShell.tabDefault`) lives under the bot, and resolving it against
+    // the shelf gave a 404 and a blank iframe the moment such a bot was
+    // opened.
+    let bridge_for_proto = bot_link.clone();
+    let host_root_for_proto = host_conn
+        .as_ref()
+        .map(|_| std::env::current_dir().unwrap_or_default());
+    let bridge_for_files = bot_link.clone();
+    let host_root_for_files = host_conn
+        .as_ref()
+        .map(|_| std::env::current_dir().unwrap_or_default());
+    let active_bot_dir = move || -> Option<std::path::PathBuf> {
+        let root = host_root_for_proto.as_ref()?;
+        let slug = bridge_for_proto
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|b| b.slug.clone())?;
+        Some(crate::bots::resolve_agent_dir(root, &slug))
+    };
+    // Where the USER's files are, which is the workspace the agent runs in —
+    // not the agent's own folder. A chapter's `../images/…` lives here, and
+    // serving it from the agent folder is how the previews came up broken.
+    let active_workspace = move || -> Option<std::path::PathBuf> {
+        let root = host_root_for_files.as_ref()?;
+        let slug = bridge_for_files
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|b| b.slug.clone())?;
+        Some(crate::bots::resolve_agent(root, &slug).0)
+    };
+    // The workspace the host serves — what the folder picker offers to
+    // change, and what a pick inside it leaves alone.
+    let host_root_for_ipc = host_conn
+        .as_ref()
+        .map(|_| std::env::current_dir().unwrap_or_default());
+    // The picker is offered once per window, not once per bot: every bot's
+    // tree asks `get_cwd` when it is first shown.
+    // #211: seeded from the answer this process chain already has, so a pick
+    // that re-execs the app does not ask again on the other side.
+    let picker_offered = Arc::new(std::sync::atomic::AtomicBool::new(
+        crate::util::picker_answered(),
+    ));
+    let picker_offered_for_ipc = picker_offered.clone();
+    let host_for_ipc = host_conn;
+    let proxy_for_bots = proxy.clone();
     let shared_for_ipc = shared.clone();
     let shared_for_events = shared.clone();
     let (ask_tx, mut ask_rx) =
@@ -881,27 +1101,13 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                         continue;
                     }
                     for req in pending {
-                        let payload = serde_json::json!({
-                            "type": "approval_request",
-                            "id": req.id,
-                            "tool_name": req.tool_name,
-                            "input": crate::tool_display::redact_json_value(&req.input),
-                            "summary": req.summary,
-                            "originator": req.originator,
-                        });
+                        let payload = req.frame(true);
                         let _ = proxy_inner.send_event(UserEvent::Dispatch(payload.to_string()));
                     }
                 }
             });
             while let Some(req) = approval_rx.recv().await {
-                let payload = serde_json::json!({
-                    "type": "approval_request",
-                    "id": req.id,
-                    "tool_name": req.tool_name,
-                    "input": crate::tool_display::redact_json_value(&req.input),
-                    "summary": req.summary,
-                    "originator": req.originator,
-                });
+                let payload = req.frame(true);
                 let _ = proxy_for_approval.send_event(UserEvent::Dispatch(payload.to_string()));
             }
         });
@@ -957,7 +1163,10 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
             // triggers a handful of asset requests, so the per-request
             // FS scan stays well under the human-perceptible threshold.
             if let Some(rest) = req_path.strip_prefix("/gui-shell/") {
-                let registry = crate::gui_shell::ShellRegistry::new();
+                let registry = match active_bot_dir() {
+                    Some(dir) => crate::gui_shell::ShellRegistry::new_in(&dir),
+                    None => crate::gui_shell::ShellRegistry::new(),
+                };
                 return serve_gui_shell_asset(&registry, rest);
             }
 
@@ -965,6 +1174,16 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 let decoded = urlencoding::decode(rest)
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| rest.to_string());
+                // Before the `is_file` probe below: on Windows that probe
+                // alone sends the user's NTLM hash to a `\\host\share`.
+                if crate::sandbox::is_remote_or_device_path(&decoded)
+                    || crate::sandbox::is_remote_or_device_path(&format!("/{decoded}"))
+                {
+                    return Response::builder()
+                        .status(403)
+                        .body(Cow::Borrowed(&b"forbidden"[..]))
+                        .expect("build 403");
+                }
                 // Two URL shapes both reach this route — match the
                 // dual-path lookup in server.rs::serve_project_asset:
                 //   - FilesView builds absolute paths (`/Users/.../foo.png`);
@@ -983,7 +1202,27 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 // hosted workspaces but rendered broken thumbnails in the
                 // desktop GUI.
                 let abs_first = format!("/{decoded}");
+                // Under a host a relative path is relative to the bot's
+                // folder, not the shelf; the shelf never holds a bot's
+                // `images/…`, so it is tried last rather than first.
+                // Two candidates under a host, and they are different
+                // folders: the user's files live in the workspace the agent
+                // runs in, while an asset the agent ships is in its own. The
+                // workspace comes first — a chapter's images are the common
+                // case — and the shelf the window holds is tried last, since
+                // it holds neither.
+                let candidates: Vec<String> = [active_workspace(), active_bot_dir()]
+                    .into_iter()
+                    .flatten()
+                    .map(|dir| dir.join(&decoded).to_string_lossy().into_owned())
+                    .collect();
                 let resolved = crate::sandbox::Sandbox::check(&abs_first)
+                    .or_else(|e| {
+                        candidates
+                            .iter()
+                            .find(|p| std::path::Path::new(p).is_file())
+                            .map_or(Err(e), |p| crate::sandbox::Sandbox::check(p))
+                    })
                     .or_else(|_| crate::sandbox::Sandbox::check(&decoded));
                 // HTTP Range support — <video>/<audio> in shells stream large
                 // media (a chapter mp4 is tens of MB); without 206 responses
@@ -1074,6 +1313,348 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
         .with_devtools(devtools_on)
         .with_ipc_handler(move |req| {
             let body = req.body();
+            // Only the window's own page talks to the engine. wry delivers
+            // messages from subframes too (a gui-shell, an MCP-App widget,
+            // an HTML file previewed in Files), and every one of those is
+            // page content: none of our own iframes sends IPC directly (the
+            // gui-shell bridge goes through the parent's postMessage
+            // allowlist). Letting them through gave any such page
+            // `approval_response`, `shell_input` and browser takeover.
+            if !crate::ipc::is_top_frame_uri(&req.uri().to_string()) {
+                eprintln!("[ipc] refused a message from a subframe: {}", req.uri());
+                return;
+            }
+            // dev-plan/59 §7.6 step 3: in host mode every frame belongs to a
+            // bot. Forwarded verbatim — the host does not parse the protocol,
+            // and a frame it does not recognise is an agent frame, which is
+            // the safe direction to guess.
+            if let Some((host_addr, host_token)) = &host_for_ipc {
+                // Two frames belong to the window, not to any bot: which bots
+                // exist, and which one to talk to. Everything else is an agent
+                // frame and goes through verbatim.
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let kind = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                // The folder picker is the window's, as it always was: a bot's
+                // `--serve` has no dialog to open, and a bot changing ITS cwd
+                // is not what "open another workspace" means. A pick inside
+                // this workspace dismisses the picker; any other folder is
+                // handed to a fresh process, which opens it the way a launch
+                // there would — as a host if it is (or upgrades to) v3, as
+                // the classic window otherwise.
+                // `get_cwd` is the page's first frame, and its "no reply in
+                // 3s" check reads silence as a broken bridge. Forwarded, it
+                // waited inside the host until the bot finished starting,
+                // which on a release build with a GUI shell took longer than
+                // that, so the window opened on "couldn't reach its backend".
+                // The window knows the answer, so it gives it at once.
+                // Host mode's stand-in for `SendInitialState`, which never
+                // fires here. Observed on its way past, not consumed — the
+                // bot wants this frame too.
+                //
+                // `frontend_ready` and NOT `get_cwd`, even though get_cwd is
+                // the earlier frame and the host answers it directly: the
+                // page sends get_cwd from its bootstrap, before the component
+                // holding the update subscriber exists, and
+                // `dispatchToSubscribers` has no buffer — a frame that early
+                // is dropped and never seen again. The ready beacon is
+                // mounted only once the startup modals are gone, by which
+                // point someone is listening.
+                if kind == "frontend_ready" {
+                    dispatch_update_notice(&proxy_for_ipc);
+                    if let Some(root) = host_root_for_ipc.as_ref() {
+                        for frame in crate::bots::migrate::workspace_notice_frames(root) {
+                            let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame));
+                        }
+                    } else if let Some(frame) = std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| crate::bots::migrate::stuck_migration_notice(&cwd))
+                    {
+                        let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame));
+                    }
+                }
+                if kind == "get_cwd" {
+                    let slug = bridge_for_ipc
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|b| b.slug.clone()))
+                        .unwrap_or_default();
+                    let root = host_root_for_ipc.clone().unwrap_or_default();
+                    // The agent that actually runs, which a doubly-migrated
+                    // workspace puts a level further down — its settings are
+                    // what carry `guiShell.tabDefault`.
+                    let dir = crate::bots::resolve_agent_dir(&root, &slug);
+                    // The picker picks a WORKSPACE — a folder that may hold
+                    // several agents — so that is what the box shows. Answering
+                    // with the bot's folder rewrote what the user had typed,
+                    // and the page asks again for every bot it mounts, so the
+                    // box kept jumping back to `…/.thclaws/bots/<slug>` while
+                    // they were still choosing.
+                    let shown = if root.as_os_str().is_empty() {
+                        dir.clone()
+                    } else {
+                        root.clone()
+                    };
+                    let initial_tab = std::fs::read_to_string(dir.join(".thclaws/settings.json"))
+                        .ok()
+                        .filter(|_| crate::config::trust::is_folder_trusted(&dir))
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("guiShell").cloned())
+                        .and_then(|g| {
+                            serde_json::from_value::<crate::config::GuiShellSetting>(g).ok()
+                        })
+                        .and_then(|g| g.tab_default().map(|_| "ui"));
+                    // Offered until the user ANSWERS it, not just once: the
+                    // page renders a lone app first and swaps in one tree
+                    // per bot when the list arrives. Marking "offered" on the
+                    // first ask gave the picker to the tree that was about to
+                    // be replaced, and the tree that stayed opened without it.
+                    let first = !picker_offered_for_ipc.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(
+                        serde_json::json!({
+                            "type": "current_cwd",
+                            "path": shown.to_string_lossy(),
+                            "needs_modal": first,
+                            "recent_dirs": crate::recent_dirs::load_recent_dirs(),
+                            "initial_tab": initial_tab,
+                        })
+                        .to_string(),
+                    ));
+                    return;
+                }
+                // A confirmation dialog belongs to the window, like the folder
+                // picker above it: it opens a native OS panel, which a bot's
+                // `--serve` has none of. Forwarded, it reached a process with
+                // no `confirm` arm at all, so nothing replied, the page's
+                // promise never settled, and the action it guarded — deleting
+                // a KMS, among others — did nothing at all with no error to
+                // show for it. `--serve` in a browser was unaffected: no
+                // `window.ipc` there, so it uses the browser's own dialog.
+                if kind == "confirm" {
+                    let id = parsed
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = parsed
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Confirm");
+                    let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    let yes_label = parsed
+                        .get("yes_label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("OK");
+                    let no_label = parsed
+                        .get("no_label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Cancel");
+                    let ok = native_confirm(title, message, yes_label, no_label);
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(
+                        serde_json::json!({ "type": "confirm_result", "id": id, "ok": ok })
+                            .to_string(),
+                    ));
+                    return;
+                }
+                // Trust belongs to the window too: the bot's `--serve` takes
+                // it only from a browser, and this bridge isn't one. The
+                // agent's folder is what its process loads settings from.
+                if kind == "workspace_trust" {
+                    let slug = bridge_for_ipc
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|b| b.slug.clone()))
+                        .unwrap_or_default();
+                    let Some(root) = host_root_for_ipc.as_ref().filter(|_| !slug.is_empty())
+                    else {
+                        return;
+                    };
+                    let dir = crate::bots::resolve_agent_dir(root, &slug);
+                    if !confirm_trust(&dir) {
+                        let _ = proxy_for_bots
+                            .send_event(UserEvent::Dispatch(crate::ipc::trust_declined_frame()));
+                        return;
+                    }
+                    let (ok, frame) = crate::ipc::trust_workspace(&dir);
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(frame.to_string()));
+                    if ok {
+                        if let Ok(link) = bridge_for_ipc.lock() {
+                            if let Some(bridge) = link.as_ref() {
+                                bridge.send(r#"{"type":"workspace_trust_apply"}"#.to_string());
+                            }
+                        }
+                    }
+                    return;
+                }
+                if kind == "pick_directory" {
+                    let start_dir = parsed
+                        .get("start")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            std::env::current_dir()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| ".".into())
+                        });
+                    let picked = pick_directory_native(&start_dir, "Select working directory");
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(
+                        serde_json::json!({ "type": "directory_picked", "path": picked })
+                            .to_string(),
+                    ));
+                    return;
+                }
+                if kind == "set_cwd" {
+                    let path = parsed
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let target = std::path::Path::new(&path);
+                    let inside = host_root_for_ipc
+                        .as_ref()
+                        .is_some_and(|root| crate::util::is_inside(root, target));
+                    let reply = if inside {
+                        // Answered: other bots' trees open without it now.
+                        picker_offered_for_ipc.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // This pick keeps the cwd, so it never re-execs and
+                        // the marker would otherwise stay unset for the life
+                        // of the process — which is what lets the window size
+                        // be saved and the bootstrap run.
+                        crate::util::mark_picker_answered();
+                        serde_json::json!({ "type": "cwd_changed", "path": path, "ok": true })
+                    } else if target.is_dir() {
+                        crate::recent_dirs::save_recent_dir(&path);
+                        match std::env::set_current_dir(target) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "\x1b[36m[thclaws] opening workspace {} — restarting\x1b[0m",
+                                    target.display()
+                                );
+                                let _ = proxy_for_bots.send_event(UserEvent::ReloadRequested);
+                                return;
+                            }
+                            Err(e) => serde_json::json!({
+                                "type": "cwd_changed", "path": path, "ok": false,
+                                "error": format!("cannot enter '{path}': {e}"),
+                            }),
+                        }
+                    } else {
+                        serde_json::json!({
+                            "type": "cwd_changed", "path": path, "ok": false,
+                            "error": format!("'{path}' is not a valid directory"),
+                        })
+                    };
+                    let _ = proxy_for_bots.send_event(UserEvent::Dispatch(reply.to_string()));
+                    return;
+                }
+                if kind == "bots_list" {
+                    let (addr, token) = (*host_addr, host_token.clone());
+                    let active = bridge_for_ipc
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|b| b.slug.clone()))
+                        .unwrap_or_default();
+                    let proxy_list = proxy_for_bots.clone();
+                    tokio::spawn(async move {
+                        let payload = crate::bots::desktop::list_frame(addr, &token, &active).await;
+                        let _ = proxy_list.send_event(UserEvent::Dispatch(payload));
+                    });
+                    return;
+                }
+                if kind == "bots_templates" {
+                    let (addr, token) = (*host_addr, host_token.clone());
+                    let proxy_tpl = proxy_for_bots.clone();
+                    tokio::spawn(async move {
+                        let frame = crate::bots::desktop::templates_frame(addr, &token).await;
+                        let _ = proxy_tpl.send_event(UserEvent::Dispatch(frame));
+                    });
+                    return;
+                }
+                if matches!(kind, "bots_add" | "bots_remove" | "bots_restart") {
+                    // Host mutations from the panel. Over the bridge rather
+                    // than `fetch`, because the page's `/bots` fetch would go
+                    // to the `thclaws://` protocol handler, which serves files,
+                    // not the host. The answer is one frame, then a fresh list
+                    // so the rail catches up without a poll.
+                    let (addr, token) = (*host_addr, host_token.clone());
+                    let slug = parsed
+                        .get("slug")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let purge = parsed.get("purge").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let blank = parsed.get("blank").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let (method, path, body) = match kind {
+                        "bots_add" => (
+                            "POST",
+                            "/bots".to_string(),
+                            Some(serde_json::json!({ "slug": slug, "blank": blank })),
+                        ),
+                        "bots_remove" => (
+                            "DELETE",
+                            format!(
+                                "/bots/{}?purge={purge}",
+                                urlencoding::encode(&slug)
+                            ),
+                            None,
+                        ),
+                        _ => (
+                            "POST",
+                            format!("/bots/{}/restart", urlencoding::encode(&slug)),
+                            None,
+                        ),
+                    };
+                    let active = bridge_for_ipc
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|b| b.slug.clone()))
+                        .unwrap_or_default();
+                    let proxy_act = proxy_for_bots.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            crate::bots::desktop::action_frame(addr, &token, method, &path, body)
+                                .await;
+                        let _ = proxy_act.send_event(UserEvent::Dispatch(result));
+                        let list = crate::bots::desktop::list_frame(addr, &token, &active).await;
+                        let _ = proxy_act.send_event(UserEvent::Dispatch(list));
+                    });
+                    return;
+                }
+                if kind == "bot_switch" {
+                    let slug = parsed
+                        .get("slug")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if !slug.is_empty() {
+                        let (addr, token) = (*host_addr, host_token.clone());
+                        let proxy_for_bot = proxy_for_bots.clone();
+                        let link = crate::bots::desktop::connect(
+                            addr,
+                            token,
+                            slug.clone(),
+                            move |frame| {
+                                let _ = proxy_for_bot.send_event(UserEvent::Dispatch(frame));
+                            },
+                        );
+                        // Dropping the old bridge closes its socket, so the
+                        // bot we left keeps running but stops streaming here.
+                        if let Ok(mut cur) = bridge_for_ipc.lock() {
+                            *cur = Some(link);
+                        }
+                        let _ = proxy_for_bots.send_event(UserEvent::Dispatch(
+                            serde_json::json!({"type": "bot_switched", "slug": slug}).to_string(),
+                        ));
+                    }
+                    return;
+                }
+                if let Ok(link) = bridge_for_ipc.lock() {
+                    if let Some(bridge) = link.as_ref() {
+                        bridge.send(body.to_string());
+                    }
+                }
+                return;
+            }
             let Ok(msg) = serde_json::from_str::<serde_json::Value>(body) else {
                 return;
             };
@@ -1107,6 +1688,10 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 // the shared dispatch path today.
                 let on_zoom: crate::ipc::ZoomFn = Arc::new(|_scale: f64| {});
                 let ipc_ctx = crate::ipc::IpcContext {
+                    // The window is ONE viewer for the life of the app. It
+                    // cannot be derived from `dispatch`, which is rebuilt
+                    // above on every message.
+                    viewer_id: gui_viewer_id,
                     is_serve_mode: false,
                     shared: shared_for_ipc.clone(),
                     approver: approver_for_ipc.clone(),
@@ -1117,6 +1702,37 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                     on_zoom,
                     workflow_approver: shared_for_ipc.workflow_approver.clone(),
                 };
+                // dev-plan/59: a folder picked at startup that is a multi-bot
+                // workspace — or a v2 agent this app would upgrade — is not
+                // something the in-process engine can be pointed at: it
+                // would load the migration tombstone as its instructions.
+                // Such a pick restarts the app there, and the launch path
+                // does what it does for any folder.
+                if msg.get("type").and_then(|t| t.as_str()) == Some("set_cwd") {
+                    if let Some(path) = msg.get("path").and_then(|v| v.as_str()) {
+                        let target = std::path::Path::new(path);
+                        if target.is_dir() && crate::bots::migrate::opens_as_host(target) {
+                            crate::recent_dirs::save_recent_dir(path);
+                            if std::env::set_current_dir(target).is_ok() {
+                                eprintln!(
+                                    "\x1b[36m[thclaws] opening workspace {} — restarting\x1b[0m",
+                                    target.display()
+                                );
+                                let _ = proxy_for_bots.send_event(UserEvent::ReloadRequested);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if msg.get("type").and_then(|t| t.as_str()) == Some("workspace_trust") {
+                    let dir = std::env::current_dir().unwrap_or_default();
+                    if confirm_trust(&dir) {
+                        crate::ipc::trust_and_apply(&ipc_ctx, &dir);
+                    } else {
+                        (ipc_ctx.dispatch)(crate::ipc::trust_declined_frame());
+                    }
+                    return;
+                }
                 if crate::ipc::handle_ipc(msg.clone(), &ipc_ctx) {
                     return;
                 }
@@ -1321,125 +1937,8 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                         .send_event(UserEvent::FileContent(payload.to_string()));
                 }
                 // set_cwd migrated to crate::ipc::handle_ipc.
-                "shell_input" | "chat_prompt" | "pty_write" => {
-                    // Unified entry point: a line of user input from
-                    // either tab. `chat_prompt` and `pty_write` are
-                    // legacy aliases kept so the frontend can roll over
-                    // without a flag-day. `pty_write` historically sent
-                    // a base64 chunk per keystroke — for backward compat
-                    // with any in-flight callers we accept both
-                    // `text` (new) and `data` (base64 of the line).
-                    let line = if let Some(t) = msg.get("text").and_then(|v| v.as_str()) {
-                        t.to_string()
-                    } else if let Some(b64) = msg.get("data").and_then(|v| v.as_str()) {
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-
-                    // Optional image attachments shipped alongside the
-                    // text (Phase 4 paste/drag-drop). Frontend sends
-                    // `attachments: [{mediaType, data}, ...]` where
-                    // data is the base64 of the raw image bytes (no
-                    // data: prefix). Only the chat tab emits this
-                    // field; the terminal tab never has attachments.
-                    //
-                    // Caps below are defense-in-depth against a
-                    // malicious / buggy frontend bypassing the
-                    // ChatView per-image 10 MB cap. With both caps,
-                    // the worst-case payload is bounded at ~67 MB
-                    // base64 (50 MB raw) per IPC message, which the
-                    // agent can ingest without OOM on common dev
-                    // hardware.
-                    const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
-                    const MAX_ATTACHMENTS_TOTAL_B64_BYTES: usize = 67 * 1024 * 1024;
-
-                    let mut attachments: Vec<(String, String)> = msg
-                        .get("attachments")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|a| {
-                                    let media_type = a
-                                        .get("mediaType")
-                                        .and_then(|v| v.as_str())?
-                                        .to_string();
-                                    let data =
-                                        a.get("data").and_then(|v| v.as_str())?.to_string();
-                                    if data.is_empty() {
-                                        None
-                                    } else {
-                                        Some((media_type, data))
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
-                        eprintln!(
-                            "[ipc chat_user_message] dropping {} attachments over the {}-per-message cap",
-                            attachments.len() - MAX_ATTACHMENTS_PER_MESSAGE,
-                            MAX_ATTACHMENTS_PER_MESSAGE,
-                        );
-                        attachments.truncate(MAX_ATTACHMENTS_PER_MESSAGE);
-                    }
-                    let total_b64: usize =
-                        attachments.iter().map(|(_, d)| d.len()).sum();
-                    if total_b64 > MAX_ATTACHMENTS_TOTAL_B64_BYTES {
-                        eprintln!(
-                            "[ipc chat_user_message] attachments total {} bytes (b64) exceed {} cap; dropping all",
-                            total_b64, MAX_ATTACHMENTS_TOTAL_B64_BYTES,
-                        );
-                        attachments.clear();
-                    }
-
-                    if !attachments.is_empty() {
-                        let _ = shared_for_ipc.input_tx.send(ShellInput::LineWithImages {
-                            text: trimmed.to_string(),
-                            images: attachments,
-                        });
-                    } else if !trimmed.is_empty() {
-                        // dev-plan/32 Tier 3 Terminal-tab approval
-                        // intercept (mirrors crate::ipc::handle_ipc).
-                        // The worker loop is blocked on the workflow
-                        // approver oneshot, so typed approvals queued
-                        // through input_tx wait forever. Resolve at
-                        // the IPC boundary instead.
-                        let pending = shared_for_ipc.workflow_approver.pending_ids();
-                        if !pending.is_empty() {
-                            match crate::workflow::parse_chat_decision(trimmed) {
-                                Some(decision) => {
-                                    if let Some(id) = pending.into_iter().next_back() {
-                                        shared_for_ipc
-                                            .workflow_approver
-                                            .resolve(&id, decision);
-                                    }
-                                    return;
-                                }
-                                None => {
-                                    let _ = shared_for_ipc.events_tx.send(
-                                        crate::shared_session::ViewEvent::SlashOutput(
-                                            "workflow review pending — type \
-                                             `approve`, `cancel`, or `rework: <note>` \
-                                             (or click in the Chat tab)"
-                                                .to_string(),
-                                        ),
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        let _ = shared_for_ipc
-                            .input_tx
-                            .send(ShellInput::Line(trimmed.to_string()));
-                    }
-                }
+                // shell_input / chat_prompt / pty_write (incl. image
+                // attachments) migrated to crate::ipc::handle_ipc.
                 "pty_spawn" => {
                     // Legacy ack: the frontend sends this on Terminal-tab
                     // mount to trigger initial sidebar state. The shared
@@ -1526,6 +2025,9 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                 ));
             }
             Event::UserEvent(UserEvent::SendInitialState) => {
+                // The classic window's "the page is listening" signal. Host
+                // mode has its own — see `dispatch_update_notice`.
+                dispatch_update_notice(&proxy);
                 let config = AppConfig::load().unwrap_or_default();
                 // No auto-switch here. This used to rewrite settings.json to
                 // a local runtime whenever the active provider had no key —
@@ -1565,6 +2067,7 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                     "type": "initial_state",
                     "provider": provider_name,
                     "model": config.model,
+                    "thinking": crate::providers::ThinkingLevel::json(config.thinking_budget),
                     "provider_ready": provider_ready,
                     "mcp_servers": mcp_servers,
                     "sessions": sessions,
@@ -1572,20 +2075,44 @@ fn run_gui_inner(serve: Option<crate::server::ServeConfig>) {
                     "team_enabled": team_enabled,
                     "version": crate::version::VERSION,
                 });
-                let js = format!(
-                    "window.__thclaws_dispatch('{}')",
-                    escape_for_js(&state.to_string())
-                );
-                let _ = webview.evaluate_script(&js);
+                let cwd = std::env::current_dir().unwrap_or_default();
+                for frame in [
+                    state.to_string(),
+                    crate::tools::todo::todo_update_frame(&cwd),
+                ] {
+                    let js = format!("window.__thclaws_dispatch('{}')", escape_for_js(&frame));
+                    let _ = webview.evaluate_script(&js);
+                }
             }
             Event::UserEvent(UserEvent::QuitRequested) => {
                 request_gui_shutdown(&shared_for_events, control_flow, latest_window_size);
             }
             Event::UserEvent(UserEvent::ReloadRequested) => {
-                // Save the live window size first (the re-exec bypasses the
-                // close path), then re-exec off-thread after a beat so the
-                // "[reload]…" line paints before the process image is replaced.
+                // #211: a restart keeps its working directory, so the folder is
+                // already decided — it must never re-open the startup picker.
+                // Marking here covers `/reload` too, not just a folder pick.
+                crate::util::mark_picker_answered();
                 persist_window_size(latest_window_size);
+                // A reload IS a restart, so it owes everything a quit does.
+                // Without this the re-exec left the engine-managed Chromium
+                // and this session's tmux teammates orphaned — and
+                // `request_gui_shutdown` notes that a surviving Chromium
+                // breaks the next launch's CDP attach. Flush the session
+                // first, so "on-disk sessions survive" is actually true.
+                let _ = shared_for_events.input_tx.send(ShellInput::SaveAndQuit);
+                crate::team::kill_my_teammates();
+                crate::audit::shutdown();
+                crate::browser_cdp::shutdown();
+                // #209/#210: agents log into this process's pipes, and an
+                // exec pulls those out from under them. Stop and wait BEFORE
+                // arming the exec below — not in parallel with it, or the
+                // 400ms timer fires while agents are still being stopped and
+                // we reproduce the crash that fix removed.
+                if !crate::server::stop_host_agents(std::time::Duration::from_secs(5)) {
+                    crate::util::log_line(
+                        "\x1b[33m[reload] agents did not stop within 5s — re-execing anyway\x1b[0m",
+                    );
+                }
                 std::thread::spawn(|| {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     let err = crate::util::reexec_self();
@@ -1649,6 +2176,33 @@ mod gui_shell_asset_tests {
                 "rest {rest:?} should be the inline-bridge-injected index.html",
             );
         }
+    }
+
+    /// The desktop shell iframe has an opaque origin, so the shell's own
+    /// `style.css` / `main.js` are inlined (as on `--serve`) and what is
+    /// still fetched carries a CORS header.
+    #[test]
+    fn desktop_shell_html_is_self_contained_for_an_opaque_origin() {
+        let reg = crate::gui_shell::ShellRegistry::builtin_only();
+        let res = serve_gui_shell_asset(&reg, "media-studio/");
+        let html = String::from_utf8_lossy(res.body()).to_string();
+        assert!(
+            !html.contains(r#"src="main.js""#),
+            "main.js should be inlined"
+        );
+        assert!(
+            !html.contains(r#"href="style.css""#),
+            "style.css should be inlined"
+        );
+        assert_eq!(
+            res.headers()
+                .get("Access-Control-Allow-Origin")
+                .map(|v| v.to_str().unwrap()),
+            Some("*")
+        );
+        let css = serve_gui_shell_asset(&reg, "media-studio/style.css");
+        assert_eq!(css.status(), 200);
+        assert!(css.headers().contains_key("Access-Control-Allow-Origin"));
     }
 
     #[test]
@@ -1771,5 +2325,40 @@ mod tool_coalesce_tests {
             envelope["input"]["note"],
             "Authorization: Bearer <redacted>"
         );
+    }
+}
+
+#[cfg(test)]
+mod host_frame_tests {
+    use super::frame_type_is;
+    use crate::bots::desktop::tag;
+    use crate::event_render::HOST_RELOAD_FRAME_TYPE;
+
+    /// The regression: the host used to compare the reload frame against a
+    /// fixed string, but every frame reaches it through `tag`, which stamps
+    /// `_bot` in front of the object. Nothing ever matched, so `/reload` in
+    /// host mode printed its message and did nothing. Built with the real
+    /// `tag` rather than a hand-written copy of its output — writing that
+    /// copy from memory is what produced the bug.
+    #[test]
+    fn a_tagged_reload_frame_is_recognised() {
+        let raw = serde_json::json!({ "type": HOST_RELOAD_FRAME_TYPE }).to_string();
+        assert!(frame_type_is(&raw, HOST_RELOAD_FRAME_TYPE));
+        assert!(frame_type_is(&tag("main", &raw), HOST_RELOAD_FRAME_TYPE));
+    }
+
+    /// And the reason it is decided on the parsed `type`: a bot streams the
+    /// user's own words back as chat envelopes, so a substring test would
+    /// hand every user a way to restart the host by typing the frame name.
+    #[test]
+    fn user_text_quoting_the_frame_name_is_not_a_reload() {
+        let chat = serde_json::json!({
+            "type": "chat_text_delta",
+            "text": r#"{"type":"host_reload_requested"}"#,
+        })
+        .to_string();
+        assert!(chat.contains(HOST_RELOAD_FRAME_TYPE));
+        assert!(!frame_type_is(&chat, HOST_RELOAD_FRAME_TYPE));
+        assert!(!frame_type_is(&tag("main", &chat), HOST_RELOAD_FRAME_TYPE));
     }
 }

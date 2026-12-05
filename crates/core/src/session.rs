@@ -266,6 +266,11 @@ pub struct TurnUsage {
     /// `messages.len()` at the moment the turn completed.
     pub after: usize,
     pub text: String,
+    /// The turn's priced cost (main loop + side calls), so the session's
+    /// `$ session` total survives a worker restart. 0 for unpriced turns
+    /// and footers written before this field.
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 impl PartialEq for Session {
@@ -291,8 +296,10 @@ pub struct SessionMeta {
 impl Session {
     pub fn new(model: impl Into<String>, cwd: impl Into<String>) -> Self {
         let now = now_secs();
+        let id = generate_id();
+        crate::audit::set_session(&id);
         Self {
-            id: generate_id(),
+            id,
             created_at: now,
             updated_at: now,
             model: model.into(),
@@ -506,14 +513,20 @@ impl Session {
 
     /// Append this turn's usage footer to the JSONL and remember it in
     /// memory, so both a live reload and a fresh `/load` show it.
-    pub fn append_turn_usage_to(&mut self, path: &Path, text: &str) -> Result<()> {
+    pub fn append_turn_usage_to(&mut self, path: &Path, text: &str, cost_usd: f64) -> Result<()> {
         let after = self.messages.len();
-        append_turn_usage(path, after, text)?;
+        append_turn_usage(path, after, text, cost_usd)?;
         self.turn_usage.push(TurnUsage {
             after,
             text: text.to_string(),
+            cost_usd,
         });
         Ok(())
+    }
+
+    /// Sum of the priced turns recorded on this session.
+    pub fn cost_usd(&self) -> f64 {
+        self.turn_usage.iter().map(|t| t.cost_usd).sum()
     }
 
     /// Record a mid-session model switch: append a `model` event (so a restore
@@ -547,6 +560,18 @@ impl Session {
     /// Same per-line skip-with-warning behavior as `load_from` (corrupt
     /// lines logged + skipped). Same headerless-file salvage path.
     pub fn load_meta_from(path: &Path) -> Result<SessionMeta> {
+        let (meta, skipped) = Self::scan_meta(path)?;
+        if skipped > 0 {
+            eprintln!(
+                "\x1b[33m[session] {}: meta scan skipped {skipped} corrupt line(s)\x1b[0m",
+                path.display()
+            );
+        }
+        Ok(meta)
+    }
+
+    /// The scan, and how many lines it could not place.
+    fn scan_meta(path: &Path) -> Result<(SessionMeta, usize)> {
         let file = std::fs::File::open(path)?;
         let reader = BufReader::new(file);
 
@@ -641,6 +666,11 @@ impl Session {
                     // line" on every sidebar refresh (May 2026 user
                     // report).
                 }
+                "turn_usage" => {
+                    // The per-turn cost line shown under a reply. Written
+                    // after every turn, so without an arm of its own every
+                    // session ever used was "corrupt" on every refresh.
+                }
                 "user" | "assistant" | "system" => {
                     if let Some(ts) = val.get("timestamp").and_then(|v| v.as_u64()) {
                         if ts > last_timestamp {
@@ -662,13 +692,6 @@ impl Session {
                     skipped += 1;
                 }
             }
-        }
-
-        if skipped > 0 {
-            eprintln!(
-                "\x1b[33m[session] {}: meta scan skipped {skipped} corrupt line(s)\x1b[0m",
-                path.display()
-            );
         }
 
         // Headerless-file salvage path — mirrors load_from.
@@ -694,7 +717,7 @@ impl Session {
             }
         });
 
-        Ok(SessionMeta {
+        let meta = SessionMeta {
             id: h.id,
             updated_at: if last_timestamp > 0 {
                 last_timestamp
@@ -704,7 +727,8 @@ impl Session {
             model: latest_model.unwrap_or(h.model),
             message_count,
             title,
-        })
+        };
+        Ok((meta, skipped))
     }
 
     /// Load a session from a JSONL file. Reads the header + all message events.
@@ -817,6 +841,7 @@ impl Session {
                     turn_usage.push(TurnUsage {
                         after: ev.after,
                         text: ev.text,
+                        cost_usd: ev.cost_usd,
                     });
                 }
             } else if kind == "plan_snapshot" {
@@ -1162,12 +1187,49 @@ struct TurnUsageEvent {
     kind: String, // always "turn_usage"
     after: usize,
     text: String,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    cost_usd: f64,
     timestamp: u64,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Where `/dream` finds sessions, as glob patterns the agent's tools
+/// resolve — they resolve against the workspace, while an agent under a
+/// workspace host keeps its sessions under its own folder.
+///
+/// Two lists, because they answer different questions. `mine` is what
+/// this agent digests. `live` is every session in the workspace, and is
+/// what decides whether a `sess-…` in a page's `sources:` still exists:
+/// since dev-plan/64 D1 the `dreams` base is shared by all agents, and an
+/// agent that judged liveness by its own folder would strip every other
+/// agent's provenance as "deleted".
+pub fn dream_session_globs() -> (String, Vec<String>) {
+    const SESSIONS: &str = ".thclaws/state/sessions/*.jsonl";
+    let ws = crate::workdir::workspace_root();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ws.clone());
+    let rel = |p: &Path| -> Option<String> {
+        let (p, ws) = (p.canonicalize().ok()?, ws.canonicalize().ok()?);
+        let r = p
+            .strip_prefix(&ws)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
+        Some(r)
+    };
+    let mine = match rel(&cwd) {
+        Some(r) if !r.is_empty() => format!("{r}/{SESSIONS}"),
+        _ => SESSIONS.to_string(),
+    };
+    let live = vec![SESSIONS.to_string(), format!(".thclaws/bots/*/{SESSIONS}")];
+    (mine, live)
 }
 
 /// Append a per-turn usage footer. Called once per completed turn, so a
 /// reloaded session shows the same cost/latency lines the live one did.
-pub fn append_turn_usage(path: &Path, after: usize, text: &str) -> Result<()> {
+pub fn append_turn_usage(path: &Path, after: usize, text: &str, cost_usd: f64) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1175,16 +1237,36 @@ pub fn append_turn_usage(path: &Path, after: usize, text: &str) -> Result<()> {
         kind: "turn_usage".into(),
         after,
         text: text.to_string(),
+        cost_usd,
         timestamp: now_secs(),
     };
     let line = serde_json::to_string(&event)?;
     append_locked(path, |file| writeln!(file, "{}", line))
 }
 
+/// Does the file hold no `kind` snapshot, or is its newest one null? The GUI
+/// broadcasters fire on every session load, so without this each app start
+/// appended a `{plan:null}`/`{goal:null}` pair — the session file "changed"
+/// with no one working, and a `/cloud pull` refused to overwrite it.
+fn latest_snapshot_is_null(path: &Path, kind: &str, field: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let tag = format!("\"type\":\"{kind}\"");
+    text.lines()
+        .rev()
+        .find(|l| l.contains(&tag))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .map_or(true, |v| v.get(field).map_or(true, |x| x.is_null()))
+}
+
 pub fn append_plan_snapshot(
     path: &Path,
     plan: Option<&crate::tools::plan_state::Plan>,
 ) -> Result<()> {
+    if plan.is_none() && latest_snapshot_is_null(path, "plan_snapshot", "plan") {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1205,6 +1287,9 @@ pub fn append_goal_snapshot(
     path: &Path,
     goal: Option<&crate::goal_state::GoalState>,
 ) -> Result<()> {
+    if goal.is_none() && latest_snapshot_is_null(path, "goal_snapshot", "goal") {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1298,7 +1383,9 @@ impl SessionStore {
 
     pub fn load(&self, id: &str) -> Result<Session> {
         Self::validate_id(id)?;
-        Session::load_from(&self.path_for(id))
+        let s = Session::load_from(&self.path_for(id))?;
+        crate::audit::set_session(&s.id);
+        Ok(s)
     }
 
     /// Resolve a user-supplied identifier to a session id. Tries id match
@@ -1815,6 +1902,98 @@ mod tests {
         // plan_snapshot's 99999 timestamp must NOT bump updated_at —
         // M6.16.1 fix preserved.
         assert_eq!(streamed.updated_at, 1300);
+    }
+
+    /// dev-plan/64 D1 made `dreams` workspace-wide while sessions stayed
+    /// per agent. `/dream` judges a `sess-…` source dead when no session
+    /// file has that id — so it must look in every agent's folder, and at
+    /// the path sessions are really kept under.
+    #[test]
+    fn dream_looks_for_sessions_where_they_are() {
+        let _g = crate::kms::test_env_lock();
+        let prev_cwd = std::env::current_dir().unwrap();
+        let prev_ws = std::env::var("THCLAWS_WORKSPACE_ROOT").ok();
+        let ws = tempdir().unwrap();
+        let bot = ws.path().join(".thclaws/bots/writer");
+        std::fs::create_dir_all(&bot).unwrap();
+
+        std::env::set_var("THCLAWS_WORKSPACE_ROOT", ws.path());
+        std::env::set_current_dir(&bot).unwrap();
+        let (mine, live) = dream_session_globs();
+        assert_eq!(mine, ".thclaws/bots/writer/.thclaws/state/sessions/*.jsonl");
+        assert!(live.contains(&".thclaws/bots/*/.thclaws/state/sessions/*.jsonl".to_string()));
+        assert!(live.contains(&".thclaws/state/sessions/*.jsonl".to_string()));
+
+        std::env::remove_var("THCLAWS_WORKSPACE_ROOT");
+        std::env::set_current_dir(ws.path()).unwrap();
+        assert_eq!(dream_session_globs().0, ".thclaws/state/sessions/*.jsonl");
+
+        std::env::set_current_dir(prev_cwd).unwrap();
+        if let Some(v) = prev_ws {
+            std::env::set_var("THCLAWS_WORKSPACE_ROOT", v);
+        }
+    }
+
+    /// `$ session` is the sum of the persisted turn costs, so a worker
+    /// restart or a `/load` brings the session's total back with it.
+    #[test]
+    fn turn_costs_survive_a_reload() {
+        let td = tempdir().unwrap();
+        let path = td.path().join("sess-cost.jsonl");
+        let mut s = Session::new("m", "/tmp");
+        s.messages.push(Message::user("q"));
+        s.append_to(&path).unwrap();
+        s.append_turn_usage_to(&path, "[tokens: 1in/1out · 1s]", 0.25)
+            .unwrap();
+        s.append_turn_usage_to(&path, "[tokens: 2in/2out · 1s]", 0.5)
+            .unwrap();
+        s.append_turn_usage_to(&path, "[tokens: 3in/3out · 1s]", 0.0)
+            .unwrap();
+        let loaded = Session::load_from(&path).unwrap();
+        assert!((loaded.cost_usd() - 0.75).abs() < 1e-12);
+        assert_eq!(loaded.turn_usage.len(), 3);
+    }
+
+    /// Every record the engine writes is one the sidebar's scan can place.
+    /// Built with the real writers, not hand-typed JSON: `turn_usage` was
+    /// added to the writers and never to the scan, so every session that
+    /// had taken a turn was reported "corrupt" on every sidebar refresh —
+    /// eight times in a 25-line log.
+    #[test]
+    fn the_meta_scan_places_every_record_the_engine_writes() {
+        let td = tempdir().unwrap();
+        let path = td.path().join("sess-all.jsonl");
+        let mut s = Session::new("claude-sonnet-4-5", "/tmp");
+        s.messages.push(Message::user("q"));
+        s.messages.push(Message::assistant("a"));
+        s.append_to(&path).unwrap();
+        s.append_turn_usage_to(&path, "1.2k in · 300 out", 0.0125)
+            .unwrap();
+        s.append_rename_to(&path, "a title").unwrap();
+        s.append_provider_state_to(&path, Some("abcd".into()))
+            .unwrap();
+        let goal = crate::goal_state::GoalState::new("g".into(), None, None, false);
+        s.append_goal_snapshot_to(&path, Some(&goal)).unwrap();
+        s.append_compaction_to(&path, &[Message::user("summary")])
+            .unwrap();
+
+        let (meta, skipped) = Session::scan_meta(&path).unwrap();
+        assert_eq!(skipped, 0, "a record type the scan does not know");
+        assert_eq!(meta.title.as_deref(), Some("a title"));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| {
+                use std::io::Write as _;
+                writeln!(f, r#"{{"type":"from_the_future"}}"#)
+            })
+            .unwrap();
+        assert_eq!(
+            Session::scan_meta(&path).unwrap().1,
+            1,
+            "still counts strangers"
+        );
     }
 
     /// Regression for the May 2026 user report: every session file
@@ -2468,6 +2647,38 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains(r#""type":"header""#));
         assert!(contents.contains(r#""model":"test-model""#));
+    }
+
+    #[test]
+    fn null_snapshots_are_written_only_on_a_real_clear() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sess-test.jsonl");
+        let header = r#"{"type":"header","id":"sess-test","model":"m","cwd":"","created_at":100}"#;
+        std::fs::write(&path, format!("{header}\n")).unwrap();
+        let count = |k: &str| {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .matches(&format!(r#""type":"{k}""#))
+                .count()
+        };
+
+        // App start on a session that never had a plan or goal: nothing.
+        append_plan_snapshot(&path, None).unwrap();
+        append_goal_snapshot(&path, None).unwrap();
+        assert_eq!((count("plan_snapshot"), count("goal_snapshot")), (0, 0));
+
+        // A plan existed, so clearing it is a real transition — once.
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n{}\n",
+                r#"{"type":"plan_snapshot","plan":{"steps":[]},"timestamp":1}"#
+            ),
+        )
+        .unwrap();
+        append_plan_snapshot(&path, None).unwrap();
+        append_plan_snapshot(&path, None).unwrap();
+        assert_eq!(count("plan_snapshot"), 2);
     }
 
     #[test]

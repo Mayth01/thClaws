@@ -29,6 +29,13 @@ where
     MEMBER_ID.scope(member_id, fut).await
 }
 
+pub fn sync_scope_member<F, T>(member_id: String, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    MEMBER_ID.sync_scope(member_id, f)
+}
+
 /// The active member id, when inside a multiuser member scope.
 pub fn current_member_id() -> Option<String> {
     MEMBER_ID.try_with(|m| m.clone()).ok()
@@ -36,11 +43,14 @@ pub fn current_member_id() -> Option<String> {
 
 /// Attach the member header to an outbound request when a member scope
 /// is active — the single helper every gateway-capable HTTP site calls.
+/// Also the turn header (`gateway_turn`), added only when the request goes
+/// to the thClaws gateway.
 pub fn attach_member(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match current_member_id() {
+    let rb = match current_member_id() {
         Some(id) => rb.header(MEMBER_HEADER, id),
         None => rb,
-    }
+    };
+    crate::gateway_turn::tag(rb)
 }
 
 #[cfg(test)]

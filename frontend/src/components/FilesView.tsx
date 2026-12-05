@@ -17,14 +17,23 @@ import {
   FileText,
   Code2,
   Type,
+  ListTree,
+  Globe,
+  FileOutput,
 } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
+import {
+  DEFAULT_INGEST_MODE,
+  INGEST_MODES,
+  type IngestMode,
+} from "./kmsIngestModes";
 import { assetUrl, workspacePrefix } from "../lib/assetUrl";
 import { parentDir } from "../lib/markdownRoundTrip";
 import { useTheme } from "../hooks/useTheme";
 import { MarkdownEditor } from "./MarkdownEditor";
 import { CodeEditor } from "./CodeEditor";
 import { EpubViewer } from "./EpubViewer";
+import { SlideDeckViewer } from "./SlideDeckViewer";
 
 // Target languages for the Files-tab "Translate" action. `code` becomes the
 // `<stem>-<code>.md` filename suffix; `label` is what the combobox shows.
@@ -88,6 +97,26 @@ function platformConfirm(opts: {
     });
   });
 }
+
+// "Convert to…" targets that make sense per source type; the conversion
+// runs on the document service (DocConvert's `convert_file`).
+function convertTargets(name: string): string[] {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (["docx", "doc", "odt", "rtf", "txt", "html", "htm"].includes(ext)) {
+    return ext === "docx" ? ["pdf"] : ["pdf", "docx"];
+  }
+  if (["xlsx", "xls", "ods", "csv"].includes(ext)) {
+    return ext === "xlsx" ? ["pdf"] : ["pdf", "xlsx"];
+  }
+  if (["pptx", "ppt", "odp"].includes(ext)) {
+    return ext === "pptx" ? ["pdf"] : ["pdf", "pptx"];
+  }
+  return [];
+}
+
+// Files the translator / summarizer subagents can read: markdown, plus the
+// office formats and PDF their reader tools cover.
+const LANG_ACTION_RE = /\.(md|markdown|pdf|docx|pptx|xlsx|xls)$/i;
 
 type FileEntry = {
   name: string;
@@ -160,16 +189,83 @@ function fileToBase64(file: File): Promise<string> {
 // across themes — the old `hover:bg-white/10` was invisible on the light
 // theme. `danger` paints the resting state red (e.g. Delete); hovering any
 // row fills it with the accent and flips the text to the accent foreground.
+/// A panel beside the context menu, not below it.
+///
+/// The menu it hangs off is `position: fixed` at the click point with no
+/// edge handling of its own, so this measures the menu's box and opens
+/// to the left when the right edge is too close, and lifts itself when
+/// the bottom is. Absolute inside the hovered row: the row is the
+/// positioning context, which keeps the panel glued to it while the
+/// menu's own height changes between file types.
+///
+/// Placement is written onto the node from a callback ref rather than
+/// held in state. Measuring needs a real layout, and `useEffect` +
+/// `setState` would mean a second render every time the panel opens —
+/// plus the cascading-render lint this codebase already trips ten times
+/// elsewhere. The caller remounts the panel (via `key`) when its
+/// contents change height, which is what re-runs this.
+function SubMenu({
+  anchorRef,
+  children,
+}: {
+  anchorRef: React.RefObject<HTMLDivElement | null>;
+  children: React.ReactNode;
+}) {
+  const place = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      const menu = anchorRef.current?.getBoundingClientRect();
+      const panel = node.getBoundingClientRect();
+      if (!menu) return;
+      if (menu.right + panel.width > window.innerWidth - 8) {
+        node.style.left = "auto";
+        node.style.right = "100%";
+      } else {
+        node.style.right = "auto";
+        node.style.left = "100%";
+      }
+      // `panel.bottom` is where it sits now; anything past the viewport
+      // comes back as a negative offset rather than a scrollbar.
+      const over = panel.bottom - (window.innerHeight - 8);
+      node.style.top = over > 0 ? `${-over}px` : "0px";
+    },
+    [anchorRef],
+  );
+  return (
+    <div
+      ref={place}
+      className="absolute rounded border shadow-lg text-xs py-1"
+      style={{
+        top: 0,
+        left: "100%",
+        minWidth: "180px",
+        maxHeight: "60vh",
+        overflowY: "auto",
+        zIndex: 57,
+        background: "var(--bg-primary)",
+        borderColor: "var(--border)",
+        color: "var(--text-primary)",
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 function MenuItem({
   icon,
   label,
   danger,
   onClick,
+  title,
 }: {
   icon: React.ReactNode;
   label: string;
   danger?: boolean;
   onClick: () => void;
+  /// Hover text. The ingest modes carry what each one costs and what
+  /// it does not give you, which the label has no room for.
+  title?: string;
 }) {
   const [hover, setHover] = useState(false);
   return (
@@ -183,6 +279,7 @@ function MenuItem({
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
       onClick={onClick}
+      title={title}
     >
       {icon} {label}
     </button>
@@ -195,6 +292,16 @@ function shortPath(p: string): string {
   if (p === "." || p === "") return ".";
   const last = p.split("/").filter(Boolean).pop() ?? p;
   return p.includes("/") ? `../${last}` : last;
+}
+
+/// A file the dashboard bridge may read or write: a plain name beside the
+/// dashboard, never a path, a dotfile, the agent's own instruction files,
+/// or anything under `.thclaws/`.
+function isDashboardFile(dir: string, filename: string): boolean {
+  if (typeof filename !== "string" || filename.length === 0 || filename.length > 255) return false;
+  if (/[/\\\0]/.test(filename) || filename.startsWith(".")) return false;
+  if (/^(agents|claude)\.md$/i.test(filename)) return false;
+  return !dir.split(/[/\\]/).some((seg) => seg === ".thclaws");
 }
 
 function isMarkdownPath(path: string): boolean {
@@ -228,6 +335,62 @@ function isMarkdownPath(path: string): boolean {
 // .md file's sibling assets. Without this the srcDoc iframe has an
 // opaque base URL and relative paths fail silently. The asset handler
 // already enforces the sandbox check, so security is unchanged.
+// Resolve a markdown link (`docs/spec.md`, `../notes.md`, `images/a%20b.png`,
+// `docs/` for a folder) against the file it was written in, into a workspace
+// path the file IPC understands. Percent-escapes are decoded per segment —
+// generated indexes encode spaces and parens so the links stay valid markdown.
+// Returns null when the link resolves to nothing usable.
+// Desktop GUI (wry) vs `--serve` in a browser. wry injects `window.ipc`;
+// the hosted webapp has no such bridge. The two differ in how a sandboxed
+// preview frame can talk to the app — see the iframe's sandbox attribute.
+const isDesktopShell = typeof window !== "undefined" && !!window.ipc;
+
+function resolveWorkspaceLink(
+  fromFile: string,
+  href: string,
+): { path: string; isDir: boolean } | null {
+  const clean = href.split(/[?#]/)[0];
+  if (!clean) return null;
+  const isDir = clean.endsWith("/");
+  const decode = (seg: string) => {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  };
+  // An absolute link starts from the filesystem root; anything else starts
+  // from the previewed file's directory.
+  const fromDir = clean.startsWith("/")
+    ? ""
+    : fromFile.replace(/\\/g, "/").replace(/\/[^/]*$/, "");
+  const parts = clean.startsWith("/")
+    ? [""]
+    : fromDir && fromDir !== fromFile
+      ? fromDir.split("/")
+      : [];
+  for (const seg of clean.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 1 || (parts.length === 1 && parts[0] !== "")) parts.pop();
+      continue;
+    }
+    parts.push(decode(seg));
+  }
+  const path = parts.join("/");
+  if (!path || path === "/") return isDir ? { path: ".", isDir } : null;
+  return { path, isDir };
+}
+
+// Windows: the IPC backend echoes the requested path back with `\`
+// separators, while a markdown link resolves to the same file with `/`
+// (see resolveLink / injectBaseHref above). Compare a separator-normalized
+// form so a valid response is not mistaken for a stale one. Reported as
+// issue #197 — clicking a linked file showed nothing at all.
+function samePath(a: string, b: string): boolean {
+  return a.replace(/\\/g, "/") === b.replace(/\\/g, "/");
+}
+
 function injectBaseHref(html: string, filePath: string): string {
   const normalized = filePath.replace(/\\/g, "/");
   const lastSlash = normalized.lastIndexOf("/");
@@ -260,10 +423,19 @@ export function FilesView({ active }: Props) {
   // KMS list (name/scope) for the entry menu's "Add to KMS" submenu.
   // Kept in sync via `kms_update` broadcasts; requested once on mount.
   const [kmsList, setKmsList] = useState<{ name: string; scope: string }[]>([]);
-  // Whether the entry menu's "Add to KMS" row is expanded into its KMS
-  // picker (only used when more than one KMS exists). Reset when the menu
-  // opens/closes so it never leaks between right-clicks.
-  const [kmsPick, setKmsPick] = useState(false);
+  // The "Add to knowledge base" flyout. The four modes used to be four
+  // flat rows in a menu that already has eleven, and picking one with
+  // several bases expanded a list *below* them, so the menu grew twice
+  // over on the commonest file type. One row now, one panel beside it.
+  //
+  // `kmsPickMode` doubles as the panel's depth: null shows the modes,
+  // a mode shows the bases for it. Only ever one panel — a second
+  // flyout would need its own edge-flip against the first one's box.
+  const [kmsFlyout, setKmsFlyout] = useState(false);
+  const [kmsPickMode, setKmsPickMode] = useState<IngestMode | null>(null);
+  // Measured so the panel can open to the left when the menu was
+  // right-clicked near the right edge. The menu itself has no flip.
+  const entryMenuRef = useRef<HTMLDivElement | null>(null);
   // New file / folder name modal. null = closed; otherwise which kind.
   const [createKind, setCreateKind] = useState<"file" | "folder" | null>(null);
   const [createName, setCreateName] = useState("");
@@ -287,6 +459,21 @@ export function FilesView({ active }: Props) {
     name: string;
   } | null>(null);
   const [langCode, setLangCode] = useState("th");
+  // Folder-index modal. null = closed; otherwise the folder being indexed.
+  // `recursive` / `force` mirror the FolderIndex tool's own options.
+  const [indexAction, setIndexAction] = useState<{
+    path: string;
+    name: string;
+  } | null>(null);
+  const [indexLang, setIndexLang] = useState("th");
+  // How much of the tree the index *lists*. "all" = every file grouped by
+  // folder; "one-level" = this folder's files + one summarizing row per
+  // subfolder (everything deeper is still scanned, it just isn't listed);
+  // "flat" = don't descend at all.
+  const [indexScope, setIndexScope] = useState<"all" | "one-level" | "flat">(
+    "all",
+  );
+  const [indexForce, setIndexForce] = useState(false);
   const { resolved: themeMode } = useTheme();
 
   // The file being displayed. `content` is what the backend returned —
@@ -303,6 +490,10 @@ export function FilesView({ active }: Props) {
     /// slide-render service. The viewer mounts THIS path; `path`
     /// stays the file the user actually opened.
     renderPath?: string;
+    /// Per-slide PNGs of a rendered deck, in order. Present ⇒ the pane
+    /// pages through the deck one slide at a time instead of dropping
+    /// the whole PDF into a scrolling iframe.
+    slides?: string[];
   } | null>(null);
 
   // Bumped on every Refresh click; used as part of iframe `key` props so
@@ -315,6 +506,10 @@ export function FilesView({ active }: Props) {
   // the slide-render service). Cleared when its file_content lands.
   // Without this the tab looks frozen for the ~13s a cold render takes.
   const [renderPending, setRenderPending] = useState<string | null>(null);
+  // A rendered deck previews one slide at a time; this flips that pane
+  // to the PDF iframe instead (scrolling, text selection, print).
+  // Per-file — reopening a deck starts back on the slides.
+  const [deckAsPdf, setDeckAsPdf] = useState(false);
 
   const [mode, setMode] = useState<ViewMode>("preview");
   // Source-text kept separate from preview.content because the preview
@@ -330,9 +525,21 @@ export function FilesView({ active }: Props) {
   // chapters) want the bytes left alone. Sticks for the tab's lifetime.
   const [mdSourceEdit, setMdSourceEdit] = useState(false);
   const [saveToast, setSaveToast] = useState<string | null>(null);
+  const [publishNotice, setPublishNotice] = useState<string | null>(null);
   // True while files are being dragged over the tree panel (drop-to-upload).
   const [dragActive, setDragActive] = useState(false);
   const pendingNavigation = useRef<{ path: string } | null>(null);
+  // The file the preview pane is *supposed* to be showing — set the moment a
+  // file is requested, before its content comes back. `file_content`
+  // responses for anything else are dropped.
+  //
+  // Without this the pane bounces: opening a file from a link in another
+  // file's preview also walks the tree to the new folder, and that
+  // `currentPath` change re-runs the 2s auto-refresh effect, which re-reads
+  // whatever `preview.path` still holds — the file we just left. The stale
+  // response lands after the requested one and snaps the pane back, so the
+  // link looks like it flips between the two files.
+  const requestedPathRef = useRef<string>("");
 
   useEffect(() => {
     const unsub = subscribe((msg) => {
@@ -365,6 +572,14 @@ export function FilesView({ active }: Props) {
           }
           return;
         }
+        // Late response for a file the pane has already navigated away
+        // from — drop it instead of letting it overwrite the current one.
+        if (
+          requestedPathRef.current &&
+          !samePath(incomingPath, requestedPathRef.current)
+        ) {
+          return;
+        }
         const incomingReadMode: ReadMode =
           (msg.mode as ReadMode) ?? "preview";
         setPreview({
@@ -373,6 +588,9 @@ export function FilesView({ active }: Props) {
           mime: msg.mime as string,
           readMode: incomingReadMode,
           renderPath: (msg.render_path as string) || undefined,
+          slides: Array.isArray(msg.slides)
+            ? (msg.slides as string[])
+            : undefined,
         });
         setRenderPending(null);
         if (incomingReadMode === "source") {
@@ -416,8 +634,12 @@ export function FilesView({ active }: Props) {
     // and a fresh charge — before the first one answers.
     const refresh = () => {
       send({ type: "file_list", path: currentPath, show_hidden: showHidden });
-      if (preview && mode === "preview" && !renderPending) {
-        send({ type: "file_read", path: preview.path, mode: "preview", theme: themeMode });
+      // Poll the file the pane was last *asked* for, not the one whose
+      // content happens to be rendered — between a click and its response
+      // those differ, and re-reading the old one flips the pane back to it.
+      const target = requestedPathRef.current || preview?.path;
+      if (target && mode === "preview" && !renderPending) {
+        send({ type: "file_read", path: target, mode: "preview", theme: themeMode });
       }
     };
     refresh();
@@ -428,7 +650,6 @@ export function FilesView({ active }: Props) {
   // reference each time), resetting the interval unnecessarily.
   // `showHidden` triggers an immediate refresh when toggled so the
   // listing flips without waiting for the next 2s tick.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, currentPath, preview?.path, mode, themeMode, showHidden, renderPending]);
 
   // Drag-and-drop upload into the directory currently shown in the tree.
@@ -510,10 +731,11 @@ export function FilesView({ active }: Props) {
     return unsub;
   }, []);
 
-  // Collapse the "Add to KMS" picker whenever the entry menu opens or
-  // closes, so a stale expansion never carries into the next right-click.
+  // Close the flyout whenever the entry menu opens or closes, so a
+  // stale panel never carries into the next right-click.
   useEffect(() => {
-    setKmsPick(false);
+    setKmsFlyout(false);
+    setKmsPickMode(null);
   }, [entryMenu]);
 
   // Ingest a .md file into the named KMS (Files-tab "Add to KMS"). Mirrors
@@ -521,7 +743,13 @@ export function FilesView({ active }: Props) {
   // alias collision (`force` false) the backend flags `collision`; we then
   // confirm and re-ingest with `force: true` to replace the existing entry.
   const addToKms = useCallback(
-    (path: string, name: string, kmsName: string, force = false) => {
+    (
+      path: string,
+      name: string,
+      kmsName: string,
+      force = false,
+      mode: IngestMode = DEFAULT_INGEST_MODE,
+    ) => {
       const reqId = Date.now() + Math.floor(Math.random() * 100000);
       const unsub = subscribe((msg) => {
         if (msg.type !== "kms_ingest_result" || msg.id !== reqId) return;
@@ -529,12 +757,17 @@ export function FilesView({ active }: Props) {
         if (msg.ok) {
           const imgs = Number(msg.images_copied ?? 0);
           const verb = msg.overwrote ? "updated in" : "added to";
+          const tail = msg.atomic
+            ? msg.research_error
+              ? ` — atomic notes not started: ${String(msg.research_error)}`
+              : " — building atomic notes (see Research sidebar)…"
+            : " — summarizing…";
           setSaveToast(
             `${verb} ${kmsName}: ${String(msg.alias ?? name)}${
               imgs > 0 ? ` (+${imgs} image${imgs === 1 ? "" : "s"})` : ""
-            } — summarizing…`,
+            }${tail}`,
           );
-          setTimeout(() => setSaveToast(null), 3500);
+          setTimeout(() => setSaveToast(null), 4500);
           // Auto-summary: hand the backend-composed prompt to the main
           // agent as a normal chat turn so it upgrades the stub page into
           // a curated summary (KmsRead/KmsSearch/KmsWrite). Visible in chat.
@@ -551,7 +784,7 @@ export function FilesView({ active }: Props) {
             yesLabel: "Replace",
             noLabel: "Cancel",
           }).then((confirmed) => {
-            if (confirmed) addToKms(path, name, kmsName, true);
+            if (confirmed) addToKms(path, name, kmsName, true, mode);
           });
           return;
         }
@@ -560,7 +793,7 @@ export function FilesView({ active }: Props) {
         );
         setTimeout(() => setSaveToast(null), 3500);
       });
-      send({ type: "kms_ingest", id: reqId, path, kms: kmsName, force });
+      send({ type: "kms_ingest", id: reqId, path, kms: kmsName, force, mode });
     },
     [],
   );
@@ -587,7 +820,7 @@ export function FilesView({ active }: Props) {
         TRANSLATE_LANGUAGES[0];
       const slash = path.lastIndexOf("/");
       const dir = slash >= 0 ? path.slice(0, slash) : "";
-      const stem = name.replace(/\.(md|markdown)$/i, "");
+      const stem = name.replace(LANG_ACTION_RE, "");
       const suffix = mode === "summarize" ? `-${lang.code}-sum` : `-${lang.code}`;
       const outPath = `${dir ? `${dir}/` : ""}${stem}${suffix}.md`;
       const prompt =
@@ -606,6 +839,44 @@ export function FilesView({ active }: Props) {
       setLangAction(null);
     },
     [langAction, langCode],
+  );
+
+  // Index a folder: write `<folder>/index.md` — one row per file with a
+  // description read from its content. Same hand-off shape as translate /
+  // summarize (a `/agent` side-channel prompt), routed to the built-in
+  // `folder-indexer` subagent. The heavy lifting is the deterministic
+  // `FolderIndex` tool: it fingerprints every file and only hands the agent
+  // what actually changed since the last run, so re-indexing a settled folder
+  // reads nothing. `force` bypasses those cached fingerprints.
+  const submitIndexAction = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!indexAction) return;
+      const { path, name } = indexAction;
+      const lang =
+        TRANSLATE_LANGUAGES.find((l) => l.code === indexLang) ??
+        TRANSLATE_LANGUAGES[0];
+      const opts = [
+        `recursive: ${indexScope !== "flat"}`,
+        ...(indexScope === "one-level" ? ["report_depth: 1"] : []),
+        ...(indexForce ? ["force: true"] : []),
+      ].join(", ");
+      const shape =
+        indexScope === "one-level"
+          ? " List only this folder's own files, with one summarizing row per " +
+            "immediate subfolder (scan everything underneath to write those rollups)."
+          : "";
+      const prompt =
+        `/agent folder-indexer --language=${lang.code} Index the folder ` +
+        `\`${path}\` into \`${path}/index.md\`, writing the summaries in ` +
+        `${lang.label}.${shape} Call FolderIndex with { path: "${path}", ${opts} } ` +
+        `on every call, and loop plan → read → commit until nothing is pending.`;
+      send({ type: "shell_input", text: prompt });
+      setSaveToast(`indexing ${name}…`);
+      setTimeout(() => setSaveToast(null), 3500);
+      setIndexAction(null);
+    },
+    [indexAction, indexLang, indexScope, indexForce],
   );
 
   // Delete a file or folder from the tree context menu. Confirms first
@@ -636,6 +907,7 @@ export function FilesView({ active }: Props) {
             (preview.path === path || preview.path.startsWith(`${path}/`))
           ) {
             setPreview(null);
+            requestedPathRef.current = "";
           }
           send({ type: "file_list", path: currentPath, show_hidden: showHidden });
         } else {
@@ -655,6 +927,47 @@ export function FilesView({ active }: Props) {
   // converts the base64 payload into a Blob and triggers a browser
   // `<a download>` click. The subscriber unhooks itself once the
   // matching reply lands so we don't leak handlers across clicks.
+  // "Convert to…": the backend replies `needs_confirm` first unless the
+  // install's document service is the organisation's own (EE), so the user
+  // sees where the file is going before it is uploaded.
+  const convertDoc = useCallback(
+    (path: string, name: string, to: string, confirmed = false) => {
+      const unsub = subscribe((msg) => {
+        if (
+          msg.type !== "doc_convert_result" ||
+          msg.path !== path ||
+          msg.to !== to
+        ) {
+          return;
+        }
+        unsub();
+        if (msg.needs_confirm) {
+          setSaveToast(null);
+          void platformConfirm({
+            title: `Convert ${name} to ${to.toUpperCase()}?`,
+            message:
+              `The file is uploaded to ${String(msg.destination ?? "the document service")} ` +
+              `for conversion; the result is saved beside it.`,
+            yesLabel: "Upload and convert",
+          }).then((yes) => {
+            if (yes) convertDoc(path, name, to, true);
+          });
+          return;
+        }
+        if (msg.ok) {
+          setSaveToast(`wrote ${String(msg.out ?? "").split(/[\\/]/).pop()}`);
+          send({ type: "file_list", path: currentPath, show_hidden: showHidden });
+        } else {
+          setSaveToast(`convert failed: ${msg.error ?? "unknown error"}`);
+        }
+        setTimeout(() => setSaveToast(null), 4000);
+      });
+      setSaveToast(`converting ${name} to ${to.toUpperCase()}…`);
+      send({ type: "doc_convert", path, to, confirmed });
+    },
+    [currentPath, showHidden],
+  );
+
   const downloadFile = useCallback((path: string) => {
     const reqId = Date.now() + Math.floor(Math.random() * 1000);
     const unsub = subscribe((msg) => {
@@ -782,6 +1095,7 @@ export function FilesView({ active }: Props) {
             preview.path.startsWith(`${target.path}/`))
         ) {
           setPreview(null);
+            requestedPathRef.current = "";
         }
         setRenameTarget(null);
         setRenameName("");
@@ -797,6 +1111,7 @@ export function FilesView({ active }: Props) {
 
   const openFile = useCallback((path: string) => {
     setMode("preview");
+    requestedPathRef.current = path;
     send({ type: "file_read", path, mode: "preview", theme: themeMode });
   }, [themeMode]);
 
@@ -815,6 +1130,159 @@ export function FilesView({ active }: Props) {
     openFile(path);
   };
 
+  // Open a file the user clicked *inside* a rendered markdown preview (an
+  // `index.md` row, a relative link between chapters). Same unsaved-edit
+  // guard as clicking the tree, plus it walks the tree to the file's folder
+  // so the sidebar shows where you landed.
+  const openLinkedFile = useCallback(
+    async (path: string) => {
+      if (mode === "edit" && editorDirty) {
+        const ok = await platformConfirm({
+          title: "Unsaved changes",
+          message: `You have unsaved edits to ${preview?.path ?? "this file"}. Discard them and open the linked file?`,
+          yesLabel: "Discard",
+          noLabel: "Cancel",
+        });
+        if (!ok) return;
+        setEditorDirty(false);
+      }
+      const slash = path.lastIndexOf("/");
+      const dir = slash > 0 ? path.slice(0, slash) : ".";
+      if (dir !== currentPath) {
+        send({ type: "file_list", path: dir, show_hidden: showHidden });
+      }
+      openFile(path);
+    },
+    [mode, editorDirty, preview, currentPath, showHidden, openFile],
+  );
+
+  // The click handler is attached to the *iframe's* document from out here,
+  // so it must not close over stale state: the iframe is bound once per
+  // load, while these change with the tab's state.
+  const openLinkedFileRef = useRef(openLinkedFile);
+  const showHiddenRef = useRef(showHidden);
+  const previewPathRef = useRef("");
+  // The markdown preview frame, so the postMessage bridge below can check
+  // that a link message really came from it.
+  const previewFrameRef = useRef<HTMLIFrameElement | null>(null);
+  // The HTML preview frame — the only sender the dashboard bridge trusts.
+  const htmlFrameRef = useRef<HTMLIFrameElement | null>(null);
+  useEffect(() => {
+    openLinkedFileRef.current = openLinkedFile;
+    showHiddenRef.current = showHidden;
+    previewPathRef.current = preview?.path ?? "";
+  }, [openLinkedFile, showHidden, preview?.path]);
+
+  // Act on a link clicked inside a rendered markdown preview: a workspace
+  // file opens in this tab (that's what makes `index.md`'s file rows
+  // clickable), a folder link walks the tree, http(s) goes to the OS
+  // browser. Shared by both delivery paths below — the href is whatever the
+  // markdown actually said, already stripped of any `#anchor` handling.
+  const followPreviewLink = useCallback((raw: string) => {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+      if (/^https?:/i.test(raw)) {
+        // The wry webview is single-document — navigating it would blow
+        // away the app. Hand external links to the OS browser.
+        send({ type: "open_external", url: raw });
+      }
+      // mailto:, custom schemes: ignored.
+      return;
+    }
+    // Resolve against the previewed file's own directory rather than reading
+    // the anchor's resolved URL: the injected <base> maps an absolute
+    // workspace path to `/file-asset/private/…`, and parsing that back loses
+    // the leading slash (the backend then reads a nonexistent relative path).
+    // Path arithmetic on what the markdown said can't get that wrong.
+    const target = resolveWorkspaceLink(previewPathRef.current, raw);
+    if (!target) return;
+    // A trailing slash means a folder (index.md's section headings link one)
+    // — walk the tree there instead of asking the backend to read a
+    // directory as a file.
+    if (target.isDir) {
+      send({
+        type: "file_list",
+        path: target.path || ".",
+        show_hidden: showHiddenRef.current,
+      });
+      return;
+    }
+    void openLinkedFileRef.current(target.path);
+  }, []);
+  const followPreviewLinkRef = useRef(followPreviewLink);
+  followPreviewLinkRef.current = followPreviewLink;
+
+  // Delivery path 1 — `--serve` (browser). The page and the `srcdoc` frame
+  // share an http(s) origin, so the frame can keep `allow-same-origin` (its
+  // <img> subresources must carry the session cookie or the cloud
+  // ForwardAuth gate 302s them to login) and the parent reaches into
+  // `contentDocument` to handle clicks. No `allow-scripts`: nothing runs
+  // inside the frame.
+  //
+  // Left alone, every link resolves through the injected `<base>` to a
+  // `/file-asset/` URL and the frame navigates to the raw bytes, replacing
+  // the preview with a naked file and no way back.
+  const bindPreviewLinks = useCallback(
+    (e: React.SyntheticEvent<HTMLIFrameElement>) => {
+      let doc: Document | null = null;
+      try {
+        doc = e.currentTarget.contentDocument;
+      } catch {
+        // Cross-origin (shouldn't happen with allow-same-origin): leave the
+        // frame's default link behaviour alone rather than break.
+        return;
+      }
+      if (!doc) return;
+      const marker = doc as Document & { __thclawsLinksBound?: boolean };
+      if (marker.__thclawsLinksBound) return;
+      marker.__thclawsLinksBound = true;
+      doc.addEventListener("click", (ev) => {
+        const anchor = (ev.target as HTMLElement | null)?.closest?.(
+          "a",
+        ) as HTMLAnchorElement | null;
+        const raw = anchor?.getAttribute("href");
+        if (!anchor || !raw) return;
+        // In-document anchor: the injected <base> would send this to a
+        // different URL, so scroll to the target ourselves.
+        if (raw.startsWith("#")) {
+          ev.preventDefault();
+          const id = raw.slice(1);
+          const target =
+            doc.getElementById(id) ??
+            doc.getElementById(decodeURIComponent(id)) ??
+            doc.querySelector(`a[name="${CSS.escape(decodeURIComponent(id))}"]`);
+          target?.scrollIntoView({ behavior: "smooth", block: "start" });
+          return;
+        }
+        ev.preventDefault();
+        followPreviewLinkRef.current(raw);
+      });
+    },
+    [],
+  );
+
+  // Delivery path 2 — desktop GUI. The app is served from a custom scheme
+  // (`thclaws://localhost`), where a `srcdoc` frame does NOT hand the parent
+  // access to its document, so path 1 silently binds nothing and clicks go
+  // nowhere. There the frame is sandboxed with `allow-scripts` instead
+  // (deliberately WITHOUT `allow-same-origin`, so it stays opaque and can't
+  // reach back into the app), and the bridge script the backend appends to
+  // every rendered preview reports the click by `postMessage` — which works
+  // regardless of origin. Desktop assets come from the custom protocol and
+  // need no cookie, so nothing is lost by dropping same-origin there.
+  useEffect(() => {
+    const handler = (e: MessageEvent) => {
+      const d = e.data as { type?: string; href?: string } | null;
+      if (!d || d.type !== "thclaws-preview-link" || typeof d.href !== "string")
+        return;
+      // Only the preview frame may drive the pane — an MCP-App widget or a
+      // GUI Shell posting this shape must not move the user's files around.
+      if (e.source !== previewFrameRef.current?.contentWindow) return;
+      followPreviewLinkRef.current(d.href);
+    };
+    window.addEventListener("message", handler);
+    return () => window.removeEventListener("message", handler);
+  }, []);
+
   const closePreview = async () => {
     setRenderPending(null);
     if (mode === "edit" && editorDirty) {
@@ -827,6 +1295,7 @@ export function FilesView({ active }: Props) {
       if (!ok) return;
     }
     setPreview(null);
+            requestedPathRef.current = "";
     setMode("preview");
     setEditorDirty(false);
   };
@@ -847,12 +1316,19 @@ export function FilesView({ active }: Props) {
   ///      .md and code-mirror previews), but iframe-rendered HTML
   ///      uses src={assetUrl(path)} not srcDoc={content}, so it
   ///      doesn't notice the state change without a key bump.
-  const refreshPreview = () => {
+  const refreshPreview = async () => {
     if (!preview) return;
     if (editorDirty) {
-      const ok = window.confirm(
-        "You have unsaved changes in the editor. Refresh anyway? Unsaved edits will be lost."
-      );
+      // `platformConfirm`, not `window.confirm`: the desktop webview has no
+      // browser dialog, so the bare call answered falsy and Refresh silently
+      // did nothing whenever the editor was dirty — the one case this guard
+      // exists for.
+      const ok = await platformConfirm({
+        title: "Unsaved changes",
+        message:
+          "You have unsaved changes in the editor. Refresh anyway? Unsaved edits will be lost.",
+        yesLabel: "Refresh",
+      });
       if (!ok) return;
       setEditorDirty(false);
     }
@@ -904,9 +1380,11 @@ export function FilesView({ active }: Props) {
   //   - thclaws-dashboard-load  {filename}           →  file_read IPC
   // Each pairs with a *-ack response back to the same iframe.
   //
-  // Sender origin isn't checked because the iframe runs sandboxed
-  // from a `thclaws://` asset URL — the attack surface is bounded
-  // to our own dashboard content.
+  // Only the HTML preview frame this pane opened may ask, and only for a
+  // plain file beside it: any other frame (an MCP widget, a GUI shell, a
+  // page in the lightbox) can post this shape too, and a `filename` with a
+  // path in it reached every workspace file, `.thclaws/` and `.env`
+  // included.
   //
   // The load path correlates async file_read responses to requesting
   // iframes via a single-slot pendingDashboardLoad ref. Concurrent
@@ -928,6 +1406,8 @@ export function FilesView({ active }: Props) {
           }
         | undefined;
       if (!d || !preview) return;
+      if (d.type !== "thclaws-dashboard-save" && d.type !== "thclaws-dashboard-load") return;
+      if (!e.source || e.source !== htmlFrameRef.current?.contentWindow) return;
 
       // Resolve `filename` (e.g. "TASKS.md") against the directory of
       // the currently-previewed file. So opening
@@ -935,7 +1415,23 @@ export function FilesView({ active }: Props) {
       // "TASKS.md" hits `/proj/business-cards/TASKS.md`.
       const slash = preview.path.lastIndexOf("/");
       const dir = slash > 0 ? preview.path.slice(0, slash) : ".";
-      const targetPath = `${dir}/${d.filename || "TASKS.md"}`;
+      const filename = d.filename || "TASKS.md";
+      if (!isDashboardFile(dir, filename)) {
+        (e.source as Window).postMessage(
+          {
+            type:
+              d.type === "thclaws-dashboard-save"
+                ? "thclaws-dashboard-save-ack"
+                : "thclaws-dashboard-load-ack",
+            reqId: d.reqId,
+            ok: false,
+            error: "not a file this dashboard may use",
+          },
+          "*",
+        );
+        return;
+      }
+      const targetPath = `${dir}/${filename}`;
 
       if (d.type === "thclaws-dashboard-save") {
         try {
@@ -1012,6 +1508,11 @@ export function FilesView({ active }: Props) {
     return () => window.removeEventListener("beforeunload", handler);
   }, [editorDirty]);
 
+  const previewPath = preview?.path;
+  useEffect(() => {
+    setDeckAsPdf(false);
+  }, [previewPath]);
+
   const isHtml = preview?.mime === "text/html";
   const isImage = preview?.mime.startsWith("image/");
   const isPdf = preview?.mime === "application/pdf";
@@ -1025,9 +1526,21 @@ export function FilesView({ active }: Props) {
 
   return (
     <div
-      className="flex flex-col sm:flex-row h-full"
+      className="relative flex flex-col sm:flex-row h-full"
       style={{ background: "var(--bg-primary)" }}
     >
+      {publishNotice && (
+        <div
+          className="absolute bottom-3 right-3 z-20 text-[11px] px-3 py-1.5 rounded shadow"
+          style={{
+            background: "var(--bg-secondary)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          {publishNotice}
+        </div>
+      )}
       {/* Tree panel — full-width strip on top below `sm` (capped height so
           the editor stays visible), fixed-width left column at `sm:`+. */}
       <div
@@ -1197,9 +1710,9 @@ export function FilesView({ active }: Props) {
               className="flex-1 min-h-0 flex flex-col items-center justify-center gap-2 text-xs"
               style={{ color: "var(--text-secondary)" }}
             >
-              <div className="animate-pulse">Rendering slides…</div>
+              <div className="animate-pulse">Rendering preview…</div>
               <div className="opacity-70">
-                Converting this deck on thclaws.cloud · cached after the first time
+                Converting this file to PDF · cached after the first time
               </div>
             </div>
           </div>
@@ -1332,19 +1845,50 @@ export function FilesView({ active }: Props) {
                 />
               </div>
             ) : isPdf ? (
-              // Stream off /file-asset/ like audio/video — Chrome
-              // refuses to run its PDF viewer inside a data: iframe
-              // (opaque origin ⇒ implicitly sandboxed; the viewer's
-              // internal about:srcdoc frame logs "Blocked script
-              // execution… 'allow-scripts'"), and a book PDF would
-              // round-trip 5MB+ of base64 through the WS anyway.
-              <iframe
-                key={`pdf-${preview.renderPath ?? preview.path}-${previewVersion}`}
-                src={assetUrl(preview.renderPath ?? preview.path)}
-                className="w-full flex-1 min-h-0 rounded border"
-                style={{ borderColor: "var(--border)", background: "#fff" }}
-                title={preview.path}
-              />
+              preview.slides && preview.slides.length > 0 && !deckAsPdf ? (
+                // A converted `.pptx`: page through the per-slide PNGs
+                // the render already produced. The PDF viewer would
+                // show the same deck as one continuous scroll, which
+                // reads like an export, not a presentation.
+                <SlideDeckViewer
+                  key={`deck-${preview.path}-${previewVersion}`}
+                  slides={preview.slides}
+                  version={previewVersion}
+                  label={preview.path.split("/").pop()}
+                  onShowPdf={() => setDeckAsPdf(true)}
+                />
+              ) : (
+                // Stream off /file-asset/ like audio/video — Chrome
+                // refuses to run its PDF viewer inside a data: iframe
+                // (opaque origin ⇒ implicitly sandboxed; the viewer's
+                // internal about:srcdoc frame logs "Blocked script
+                // execution… 'allow-scripts'"), and a book PDF would
+                // round-trip 5MB+ of base64 through the WS anyway.
+                <div className="flex-1 min-h-0 flex flex-col">
+                  <iframe
+                    key={`pdf-${preview.renderPath ?? preview.path}-${previewVersion}`}
+                    src={assetUrl(preview.renderPath ?? preview.path)}
+                    className="w-full flex-1 min-h-0 rounded border"
+                    style={{
+                      borderColor: "var(--border)",
+                      background: "#fff",
+                    }}
+                    title={preview.path}
+                  />
+                  {preview.slides && preview.slides.length > 0 && (
+                    <div className="flex items-center justify-end px-2 py-1 shrink-0">
+                      <button
+                        onClick={() => setDeckAsPdf(false)}
+                        className="px-2 py-0.5 rounded text-[11px] font-mono hover:bg-white/10"
+                        style={{ color: "var(--text-secondary)" }}
+                        title="Back to one slide at a time"
+                      >
+                        ‹ Slides
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
             ) : isEpub ? (
               // EPUB renders via epub.js (see EpubViewer): it fetches
               // the bytes off /file-asset and unzips client-side, since
@@ -1395,24 +1939,37 @@ export function FilesView({ active }: Props) {
                 // the document so relative `![alt](img/foo.png)` refs
                 // resolve via /file-asset/ instead of failing against
                 // srcDoc's opaque base URL.
-                // sandbox: `allow-same-origin` WITHOUT `allow-scripts`.
+                // sandbox: exactly one of the two grants, never both —
+                // together they'd let the frame script its way back into
+                // the app.
+                //
+                // `--serve`: `allow-same-origin` WITHOUT `allow-scripts`.
                 // The rendered markdown is static HTML — no JS needed —
                 // but its <img> subresources must carry the session
                 // cookie or the cloud ForwardAuth gate 302s them to
                 // login (sandboxed opaque origins send no credentials,
-                // so chapter figures showed as broken images). Without
-                // allow-scripts the same-origin grant is inert: nothing
-                // executes inside the frame.
+                // so chapter figures showed as broken images). Nothing
+                // executes inside the frame; the parent handles link
+                // clicks through `contentDocument` (bindPreviewLinks).
+                //
+                // Desktop: `allow-scripts` WITHOUT `allow-same-origin`.
+                // The custom `thclaws://` scheme doesn't give the parent
+                // that document access, so the frame stays opaque and
+                // reports link clicks by postMessage instead. Its assets
+                // come from the custom protocol, which needs no cookie.
                 <iframe
+                  ref={previewFrameRef}
                   key={`md-${preview.path}-${previewVersion}`}
                   srcDoc={injectBaseHref(preview.content, preview.path)}
+                  onLoad={bindPreviewLinks}
                   className="w-full flex-1 min-h-0 rounded border"
                   style={{ borderColor: "var(--border)", background: "var(--bg-primary)" }}
-                  sandbox="allow-same-origin"
+                  sandbox={isDesktopShell ? "allow-scripts" : "allow-same-origin"}
                   title={preview.path}
                 />
               ) : (
                 <iframe
+                  ref={htmlFrameRef}
                   key={`html-${preview.path}-${previewVersion}`}
                   src={assetUrl(preview.path)}
                   className="w-full flex-1 min-h-0 rounded border"
@@ -1461,6 +2018,7 @@ export function FilesView({ active }: Props) {
             }}
           />
           <div
+            ref={entryMenuRef}
             className="fixed z-[56] rounded border shadow-lg text-xs py-1"
             style={{
               left: entryMenu.x,
@@ -1484,51 +2042,200 @@ export function FilesView({ active }: Props) {
                 }}
               />
             )}
-            {/* Markdown-only: ingest into a KMS. One KMS → ingest
-                straight away; several → expand an inline picker; none →
-                a hint toast. */}
+            {/* HTML-only: hand the path to `/publish`. Deliberately a
+                `shell_input` rather than a dedicated IPC — the slash
+                command already validates, reads through the sandbox and
+                reports refusals (no token, no credit, too big), and
+                routing through it means the URL lands in the
+                conversation where it can be copied, instead of in a
+                toast that disappears. No backend change at all. */}
+            {!entryMenu.isDir && /\.(html|htm)$/i.test(entryMenu.name) && (
+              <MenuItem
+                icon={<Globe size={13} />}
+                label="Publish to the web…"
+                onClick={() => {
+                  const m = entryMenu;
+                  setEntryMenu(null);
+                  send({ type: "shell_input", text: `/publish ${m.path}` });
+                  // The link lands in Chat, not here — without this the
+                  // Files tab shows no sign the click did anything.
+                  setPublishNotice(`Publishing ${m.name} — the link will appear in Chat`);
+                  setTimeout(() => setPublishNotice(null), 6000);
+                }}
+              />
+            )}
+            {/* PDF-only: a markdown sibling, extracted not generated.
+                No model, no cost, no waiting on a turn — the backend
+                shells out to poppler and repairs Thai marks. */}
+            {!entryMenu.isDir && /\.pdf$/i.test(entryMenu.name) && (
+              <MenuItem
+                icon={<FileText size={13} />}
+                label="Convert to markdown"
+                title="Extract the text beside the PDF as .md — no model for text PDFs; a scan is OCR'd on your organisation's document service, then proofread by the agent against the page images"
+                onClick={() => {
+                  const m = entryMenu;
+                  setEntryMenu(null);
+                  setSaveToast(`converting ${m.name}…`);
+                  // One-shot, like the upload path: the long-lived
+                  // subscription up top has `[]` deps, so `currentPath`
+                  // read from inside it would be whatever it was on
+                  // mount and the tree would refresh the wrong folder.
+                  const unsub = subscribe((msg) => {
+                    if (
+                      msg.type !== "pdf_to_markdown_result" ||
+                      msg.path !== m.path
+                    ) {
+                      return;
+                    }
+                    unsub();
+                    if (msg.ok) {
+                      const out = String(msg.out ?? "");
+                      send({
+                        type: "file_list",
+                        path: currentPath,
+                        show_hidden: showHidden,
+                      });
+                      if (msg.ocr) {
+                        // Tesseract alone misreads Thai scans: the agent
+                        // proofreads the draft against the page images.
+                        setSaveToast(
+                          `OCR done — the agent is proofreading ${out.split("/").pop()} against the scan…`,
+                        );
+                        send({
+                          type: "shell_input",
+                          text:
+                            `/agent content-extractor Proofread \`${out}\`. It is raw OCR of the scanned PDF ` +
+                            `\`${m.path}\`. Read the PDF with PdfRead (it attaches every page image), ` +
+                            `correct the markdown against the images — misread words and numbers, missing ` +
+                            `vowels and tone marks, junk lines from specks — keep the document's own ` +
+                            `headings and order, drop the <!-- page --> comments, and overwrite ` +
+                            `\`${out}\` with the corrected text. Do not modify the PDF.`,
+                        });
+                        setTimeout(() => setSaveToast(null), 6000);
+                        return;
+                      }
+                      setSaveToast(`wrote ${out.split("/").pop()}`);
+                    } else {
+                      setSaveToast(
+                        `convert failed: ${msg.error ?? "unknown error"}`,
+                      );
+                    }
+                    setTimeout(() => setSaveToast(null), 4000);
+                  });
+                  send({ type: "pdf_to_markdown", path: m.path });
+                }}
+              />
+            )}
+            {/* Markdown-only: ingest into a knowledge base. One row that
+                opens a panel beside the menu — the four modes, then the
+                bases when there is more than one to choose from. */}
             {!entryMenu.isDir && /\.(md|markdown)$/i.test(entryMenu.name) && (
-              <>
+              <div
+                style={{ position: "relative" }}
+                onMouseEnter={() => kmsList.length > 0 && setKmsFlyout(true)}
+                onMouseLeave={() => {
+                  setKmsFlyout(false);
+                  setKmsPickMode(null);
+                }}
+              >
                 <MenuItem
                   icon={<Library size={13} />}
-                  label={
-                    kmsList.length > 1
-                      ? `Add to KMS${kmsPick ? " ▾" : " ▸"}`
-                      : "Add to KMS"
+                  label="Add to knowledge base ▸"
+                  title={
+                    kmsList.length === 0
+                      ? "No knowledge base yet — create one first"
+                      : "Archive it, summarise it, or break it into cited notes"
                   }
                   onClick={() => {
-                    const m = entryMenu;
                     if (kmsList.length === 0) {
                       setEntryMenu(null);
                       setSaveToast("no KMS yet — create one first");
                       setTimeout(() => setSaveToast(null), 3000);
-                    } else if (kmsList.length === 1) {
-                      setEntryMenu(null);
-                      addToKms(m.path, m.name, kmsList[0].name);
-                    } else {
-                      setKmsPick((v) => !v);
+                      return;
                     }
+                    setKmsFlyout((open) => !open);
                   }}
                 />
-                {kmsPick &&
-                  kmsList.length > 1 &&
-                  kmsList.map((k) => (
-                    <MenuItem
-                      key={`${k.scope}:${k.name}`}
-                      icon={<Library size={12} />}
-                      label={`↳ ${k.name}`}
-                      onClick={() => {
-                        const m = entryMenu;
-                        setEntryMenu(null);
-                        addToKms(m.path, m.name, k.name);
-                      }}
-                    />
-                  ))}
-              </>
+                {kmsFlyout && kmsList.length > 0 && (
+                  <SubMenu
+                    key={kmsPickMode ?? "modes"}
+                    anchorRef={entryMenuRef}
+                  >
+                    {kmsPickMode === null
+                      ? INGEST_MODES.map(({ id: mode, label, hint }) => (
+                          <MenuItem
+                            key={`add-${mode}`}
+                            icon={<Library size={13} />}
+                            title={hint}
+                            label={
+                              kmsList.length > 1 ? `${label}…` : label
+                            }
+                            onClick={() => {
+                              const m = entryMenu;
+                              // One base is the common case: no second
+                              // choice to make, so do not ask for one.
+                              if (kmsList.length === 1) {
+                                setEntryMenu(null);
+                                addToKms(
+                                  m.path,
+                                  m.name,
+                                  kmsList[0].name,
+                                  false,
+                                  mode,
+                                );
+                              } else {
+                                setKmsPickMode(mode);
+                              }
+                            }}
+                          />
+                        ))
+                      : [
+                          <MenuItem
+                            key="back"
+                            icon={<span style={{ width: 13 }}>‹</span>}
+                            label="Back"
+                            onClick={() => setKmsPickMode(null)}
+                          />,
+                          ...kmsList.map((k) => (
+                            <MenuItem
+                              key={`${k.scope}:${k.name}`}
+                              icon={<Library size={12} />}
+                              label={k.name}
+                              onClick={() => {
+                                const m = entryMenu;
+                                setEntryMenu(null);
+                                addToKms(
+                                  m.path,
+                                  m.name,
+                                  k.name,
+                                  false,
+                                  kmsPickMode,
+                                );
+                              }}
+                            />
+                          )),
+                        ]}
+                  </SubMenu>
+                )}
+              </div>
             )}
-            {/* Markdown-only: translate or summarize into a chosen language,
-                saved as a `<stem>-<code>.md` / `<stem>-<code>-sum.md` sibling. */}
-            {!entryMenu.isDir && /\.(md|markdown)$/i.test(entryMenu.name) && (
+            {!entryMenu.isDir &&
+              convertTargets(entryMenu.name).map((to) => (
+                <MenuItem
+                  key={`convert-${to}`}
+                  icon={<FileOutput size={13} />}
+                  label={`Convert to ${to.toUpperCase()}`}
+                  title="Converted on the document service and saved beside the file"
+                  onClick={() => {
+                    const m = entryMenu;
+                    setEntryMenu(null);
+                    convertDoc(m.path, m.name, to);
+                  }}
+                />
+              ))}
+            {/* Translate or summarize into a chosen language, saved as a
+                `<stem>-<code>.md` / `<stem>-<code>-sum.md` sibling. */}
+            {!entryMenu.isDir && LANG_ACTION_RE.test(entryMenu.name) && (
               <>
                 <MenuItem
                   icon={<Languages size={13} />}
@@ -1536,7 +2243,8 @@ export function FilesView({ active }: Props) {
                   onClick={() => {
                     const m = entryMenu;
                     setEntryMenu(null);
-                    setLangCode("th");
+                    // A Thai file is usually translated out of Thai.
+                    setLangCode(/[\u0E00-\u0E7F]/.test(m.name) ? "en" : "th");
                     setLangAction({ mode: "translate", path: m.path, name: m.name });
                   }}
                 />
@@ -1551,6 +2259,21 @@ export function FilesView({ active }: Props) {
                   }}
                 />
               </>
+            )}
+            {/* Folders-only: catalogue the folder into `index.md`. */}
+            {entryMenu.isDir && (
+              <MenuItem
+                icon={<ListTree size={13} />}
+                label="Index folder…"
+                onClick={() => {
+                  const m = entryMenu;
+                  setEntryMenu(null);
+                  setIndexLang("th");
+                  setIndexScope("all");
+                  setIndexForce(false);
+                  setIndexAction({ path: m.path, name: m.name });
+                }}
+              />
             )}
             <MenuItem
               icon={<Pencil size={13} />}
@@ -1828,7 +2551,7 @@ export function FilesView({ active }: Props) {
               <div style={{ color: "var(--text-secondary)" }}>
                 Saves to{" "}
                 <span className="font-mono" style={{ color: "var(--text-primary)" }}>
-                  {langAction.name.replace(/\.(md|markdown)$/i, "")}-{langCode}
+                  {langAction.name.replace(LANG_ACTION_RE, "")}-{langCode}
                   {langAction.mode === "summarize" ? "-sum" : ""}.md
                 </span>
               </div>
@@ -1858,6 +2581,141 @@ export function FilesView({ active }: Props) {
                 }}
               >
                 {langAction.mode === "summarize" ? "Summarize" : "Translate"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {indexAction && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center"
+          style={{ background: "var(--modal-backdrop, rgba(0,0,0,0.55))" }}
+          onClick={() => setIndexAction(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setIndexAction(null);
+          }}
+        >
+          <form
+            className="rounded-lg border shadow-xl w-[420px] max-w-[92vw]"
+            style={{
+              background: "var(--bg-primary)",
+              borderColor: "var(--border)",
+              color: "var(--text-primary)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={submitIndexAction}
+          >
+            <div
+              className="px-4 py-2 border-b text-sm font-semibold flex items-center gap-2"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <ListTree size={14} style={{ color: "var(--accent)" }} />
+              <span>Index folder</span>
+            </div>
+            <div className="px-4 py-3 space-y-3 text-xs">
+              <div style={{ color: "var(--text-secondary)" }}>
+                Catalogue{" "}
+                <span className="font-mono" style={{ color: "var(--text-primary)" }}>
+                  {indexAction.name}
+                </span>{" "}
+                into{" "}
+                <span className="font-mono" style={{ color: "var(--text-primary)" }}>
+                  {indexAction.name}/index.md
+                </span>
+                , describing each file in:
+              </div>
+              <select
+                autoFocus
+                value={indexLang}
+                onChange={(e) => setIndexLang(e.target.value)}
+                className="w-full px-2 py-1.5 rounded border text-xs"
+                style={{
+                  background: "var(--bg-secondary)",
+                  borderColor: "var(--border)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {TRANSLATE_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
+                  </option>
+                ))}
+              </select>
+              <div className="space-y-1.5">
+                <div style={{ color: "var(--text-secondary)" }}>Listing:</div>
+                {(
+                  [
+                    ["all", "Every file, grouped by subfolder"],
+                    ["one-level", "This folder + one row per subfolder"],
+                    ["flat", "This folder only"],
+                  ] as const
+                ).map(([value, label]) => (
+                  <label
+                    key={value}
+                    className="flex items-center gap-2 cursor-pointer"
+                  >
+                    <input
+                      type="radio"
+                      name="index-scope"
+                      checked={indexScope === value}
+                      onChange={() => setIndexScope(value)}
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+                {indexScope === "one-level" && (
+                  <div
+                    className="pl-6"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Subfolders are still scanned in full — each one gets a
+                    sentence describing what's inside, not a file list.
+                  </div>
+                )}
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={indexForce}
+                  onChange={(e) => setIndexForce(e.target.checked)}
+                />
+                <span>Re-read every file (ignore cache)</span>
+              </label>
+              <div style={{ color: "var(--text-secondary)" }}>
+                Only files whose content changed since the last run are re-read —
+                fingerprints live in{" "}
+                <span className="font-mono" style={{ color: "var(--text-primary)" }}>
+                  .thclaws-index.json
+                </span>
+                .
+              </div>
+            </div>
+            <div
+              className="px-4 py-2.5 border-t flex justify-end gap-2"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <button
+                type="button"
+                onClick={() => setIndexAction(null)}
+                className="px-3 py-1.5 rounded border text-xs"
+                style={{
+                  background: "var(--bg-secondary)",
+                  borderColor: "var(--border)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded text-xs font-medium"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-fg, #fff)",
+                }}
+              >
+                Index
               </button>
             </div>
           </form>

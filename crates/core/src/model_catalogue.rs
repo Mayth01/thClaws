@@ -148,6 +148,15 @@ pub struct ModelEntry {
     /// Desktop users with their own provider key are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_per_image_usd: Option<f64>,
+    /// The reasoning-effort values this model's API accepts, lowest first
+    /// (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). `[]`
+    /// means it refuses the parameter; absent means nobody has measured it.
+    /// Measured, never read off a docs page — `scripts/probe/reasoning-effort-probe.py`
+    /// asks each API with a value nothing accepts and records the set the
+    /// rejection names. OpenAI/xAI `reasoning_effort`, Gemini 3
+    /// `thinkingLevel`, Anthropic adaptive `output_config.effort` (#213).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
 }
 
 impl ModelEntry {
@@ -207,6 +216,29 @@ pub struct TokenUsage {
     /// pricing for most providers — leave 0 if your provider doesn't
     /// distinguish.
     pub reasoning_tokens: u32,
+}
+
+impl TokenUsage {
+    /// From what a provider reported for one call.
+    ///
+    /// `Usage::input_tokens` is the UNCACHED input on every provider — it is
+    /// Anthropic's native meaning, and the OpenAI-compatible parser subtracts
+    /// the cached part to match. `prompt_tokens` here is the TOTAL, from
+    /// which `compute_cost_usd` subtracts the cached part itself. Passing
+    /// `input_tokens` straight through subtracted it twice: a turn with
+    /// 9.5k new tokens and 80k cached was priced as 0 new tokens, so the
+    /// session cost read low exactly when a conversation was long — and
+    /// lower the better the cache worked.
+    pub fn from_usage(u: &crate::providers::Usage) -> Self {
+        let cached = u.cache_read_input_tokens.unwrap_or(0);
+        Self {
+            prompt_tokens: u.input_tokens.saturating_add(cached),
+            completion_tokens: u.output_tokens,
+            cached_input_tokens: cached,
+            cache_creation_tokens: u.cache_creation_input_tokens.unwrap_or(0),
+            reasoning_tokens: u.reasoning_output_tokens.unwrap_or(0),
+        }
+    }
 }
 
 /// All models known for one provider, plus the provider-level metadata
@@ -346,8 +378,11 @@ impl Catalogue {
     /// portion. Subtract `cached_input_tokens` so uncached input pays
     /// `input_per_mtok`, cached portion pays `cached_input_per_mtok`,
     /// and newly-written cache tokens pay `cache_creation_per_mtok` on
-    /// top. Reasoning tokens (OpenAI o1) are billed separately at
-    /// `reasoning_per_mtok` when set; otherwise folded into completion.
+    /// top. Reasoning tokens are a part of `completion_tokens` on every
+    /// provider that reports them (OpenAI, DashScope/Qwen, DeepSeek, and
+    /// Gemini once its parser folds thoughts in): that part pays
+    /// `reasoning_per_mtok` when set, the output rate otherwise — never
+    /// both. Adding them on top priced thinking twice.
     pub fn compute_cost_usd(&self, model: &str, usage: &TokenUsage) -> Option<f64> {
         let entry = self.find_entry(model)?;
         if entry.tier_billed == Some(true) {
@@ -378,9 +413,13 @@ impl Catalogue {
             entry.cached_input_per_mtok.or(entry.input_per_mtok),
         );
         let cache_write = per_m(usage.cache_creation_tokens, entry.cache_creation_per_mtok);
-        let output = per_m(usage.completion_tokens, entry.output_per_mtok);
+        let reasoning_tokens = usage.reasoning_tokens.min(usage.completion_tokens);
+        let output = per_m(
+            usage.completion_tokens - reasoning_tokens,
+            entry.output_per_mtok,
+        );
         let reasoning = per_m(
-            usage.reasoning_tokens,
+            reasoning_tokens,
             entry.reasoning_per_mtok.or(entry.output_per_mtok),
         );
         let total = uncached + cached + cache_write + output + reasoning;
@@ -750,6 +789,10 @@ impl EffectiveCatalogue {
                             price_per_image_usd: e
                                 .price_per_image_usd
                                 .or(baseline.price_per_image_usd),
+                            reasoning_efforts: e
+                                .reasoning_efforts
+                                .clone()
+                                .or(baseline.reasoning_efforts),
                         },
                         None => e.clone(),
                     };
@@ -808,6 +851,68 @@ impl EffectiveCatalogue {
 /// from catalogue hits and from fallbacks — callers (e.g. `/models`
 /// rendering, the no-catalogue-entry warning) use it to decide when to
 /// nudge the user.
+/// The order every `reasoning_efforts` list is written in.
+pub const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// [`ModelEntry::reasoning_efforts`] for `model`: `Some(&[])` = measured to
+/// refuse the parameter, `None` = not measured.
+///
+/// Keyed by the bare id, so a router's `openrouter/openai/gpt-5.4`, xAI's
+/// `xai/grok-4.6` and a dated `gpt-5.4-2026-03-17` all find their row. Read
+/// from the catalogue built into the binary: a cache from `/models refresh`
+/// can predate the field, and a set that silently vanished would send
+/// values the API refuses.
+pub fn reasoning_efforts(model: &str) -> Option<&'static [String]> {
+    static INDEX: std::sync::OnceLock<HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut out = HashMap::new();
+        let Some(c) = Catalogue::from_json_str(BASELINE_JSON) else {
+            return out;
+        };
+        for pc in c.providers.values() {
+            for (id, e) in &pc.models {
+                if let Some(v) = &e.reasoning_efforts {
+                    let bare = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+                    out.entry(bare).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        out
+    });
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    index
+        .get(&id)
+        .or_else(|| index.get(undated(&id)))
+        .map(Vec::as_slice)
+}
+
+/// `gpt-5.4-2026-03-17` / `claude-opus-5-20260101` -> the base id. A dated
+/// alias is the same model.
+pub fn undated(id: &str) -> &str {
+    let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    let dashed = |t: &str| {
+        t.len() == 11
+            && t.starts_with('-')
+            && digits(&t[1..5])
+            && &t[5..6] == "-"
+            && digits(&t[6..8])
+            && &t[8..9] == "-"
+            && digits(&t[9..11])
+    };
+    let compact = |t: &str| t.len() == 9 && t.starts_with('-') && digits(&t[1..]);
+    if id.len() > 11 && id.is_char_boundary(id.len() - 11) && dashed(&id[id.len() - 11..]) {
+        return &id[..id.len() - 11];
+    }
+    if id.len() > 9 && id.is_char_boundary(id.len() - 9) && compact(&id[id.len() - 9..]) {
+        return &id[..id.len() - 9];
+    }
+    id
+}
+
 pub fn effective_context_window(model: &str) -> u32 {
     effective_context_window_with(&EffectiveCatalogue::load(), model).0
 }
@@ -817,6 +922,23 @@ pub fn effective_context_window(model: &str) -> u32 {
 /// `max_tokens` against this so we don't hit per-model 400 errors
 /// (e.g. gpt-4.1 = 32768). `None` means no documented limit was
 /// found — caller picks a safe default.
+/// Whether the catalogue knows this model at all (alias + vendor-prefix
+/// resolution included). Used before switching onto a *recommended*
+/// model — a skill's `model:` field ages out when the vendor retires
+/// the id, and swapping onto a dead model turns a working turn into a
+/// provider 400.
+pub fn is_known_model(model: &str) -> bool {
+    let cat = EffectiveCatalogue::load();
+    if cat.overrides.contains_key(model) {
+        return true;
+    }
+    cat.cache
+        .as_ref()
+        .and_then(|c| c.find_entry(model))
+        .or_else(|| cat.baseline.find_entry(model))
+        .is_some()
+}
+
 pub fn effective_max_output(model: &str) -> Option<u32> {
     let cat = EffectiveCatalogue::load();
     cat.lookup_max_output_override(model)
@@ -859,7 +981,10 @@ pub fn load_overrides_from_settings() -> HashMap<String, ModelEntry> {
     let mut out: HashMap<String, ModelEntry> = HashMap::new();
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(home) = crate::util::home_dir() {
-        paths.push(home.join(".config/thclaws/settings.json"));
+        paths.push(home.join(format!(
+            ".config/{}/settings.json",
+            crate::profile::app_dir_name()
+        )));
     }
     let project_root = std::env::var("THCLAWS_PROJECT_ROOT")
         .ok()
@@ -913,7 +1038,10 @@ pub fn save_override(
     let path = match scope {
         OverrideScope::User => {
             let home = crate::util::home_dir().ok_or(RefreshError::NoHome)?;
-            home.join(".config/thclaws/settings.json")
+            home.join(format!(
+                ".config/{}/settings.json",
+                crate::profile::app_dir_name()
+            ))
         }
         OverrideScope::Project => {
             let root = std::env::var("THCLAWS_PROJECT_ROOT")
@@ -1020,6 +1148,8 @@ pub fn provider_kind_name(k: crate::providers::ProviderKind) -> &'static str {
     match k {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::AtlasCloud => "atlascloud",
+        ProviderKind::Unifically => "unifically",
+        ProviderKind::Requesty => "requesty",
         ProviderKind::MetaAi => "meta",
         ProviderKind::NineRouter => "9router",
         // Must match `ProviderKind::name()` so a round-trip via
@@ -1042,10 +1172,12 @@ pub fn provider_kind_name(k: crate::providers::ProviderKind) -> &'static str {
         ProviderKind::OllamaCloud => "ollama-cloud",
         ProviderKind::DashScope => "dashscope",
         ProviderKind::QwenCloud => "qwen-cloud",
+        ProviderKind::Sis => "sis",
         ProviderKind::ZAi => "zai",
         ProviderKind::LMStudio => "lmstudio",
         ProviderKind::VLlm => "vllm",
         ProviderKind::LlamaCpp => "llamacpp",
+        ProviderKind::LiteLlm => "litellm",
         ProviderKind::AzureAIFoundry => "azure",
         ProviderKind::OpenAICompat => "openai-compat",
         ProviderKind::DeepSeek => "deepseek",
@@ -1067,7 +1199,10 @@ pub fn cache_path() -> Option<PathBuf> {
     } else {
         crate::util::home_dir()?.join(".config")
     };
-    Some(base.join("thclaws").join("model_catalogue.json"))
+    Some(
+        base.join(crate::profile::app_dir_name())
+            .join("model_catalogue.json"),
+    )
 }
 
 /// Age of the user cache based on its file mtime. `None` when the
@@ -1280,7 +1415,59 @@ mod canonical_id_tests {
 mod tests {
     use super::*;
 
+    /// #213: `max` takes the last value of a set, so every set must be in
+    /// [`EFFORT_ORDER`]; a typo would be sent to an API that refuses it.
     #[test]
+    fn every_reasoning_effort_set_is_known_and_lowest_first() {
+        let c = Catalogue::from_json_str(BASELINE_JSON).unwrap();
+        let mut seen = 0;
+        for (prov, pc) in &c.providers {
+            for (id, e) in &pc.models {
+                let Some(v) = &e.reasoning_efforts else {
+                    continue;
+                };
+                seen += 1;
+                let pos: Vec<usize> = v
+                    .iter()
+                    .map(|x| {
+                        EFFORT_ORDER
+                            .iter()
+                            .position(|o| o == x)
+                            .unwrap_or_else(|| panic!("{prov}/{id}: unknown effort {x:?}"))
+                    })
+                    .collect();
+                assert!(
+                    pos.windows(2).all(|w| w[0] < w[1]),
+                    "{prov}/{id}: {v:?} out of order"
+                );
+            }
+        }
+        assert!(seen >= 40, "the measured sets went missing ({seen})");
+        assert_eq!(
+            reasoning_efforts("gpt-5.4-2026-03-17")
+                .unwrap()
+                .last()
+                .unwrap(),
+            "xhigh"
+        );
+        assert_eq!(
+            reasoning_efforts("openrouter/openai/gpt-5.1").unwrap()[0],
+            "none"
+        );
+        assert_eq!(
+            reasoning_efforts("claude-opus-5-20260101")
+                .unwrap()
+                .last()
+                .unwrap(),
+            "max"
+        );
+        assert_eq!(
+            reasoning_efforts("xai/grok-4.20-0309-reasoning"),
+            Some(&[][..])
+        );
+        assert_eq!(reasoning_efforts("gpt-4o"), None);
+    }
+
     /// The marker is the only signal that separates a guessed window from a
     /// sourced one — the number can't, since a guess can coincide with a real
     /// value. Asserted against the shipped catalogue rather than a fixture so
@@ -1963,7 +2150,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_reasoning_tokens_billed_separately() {
+    fn cost_reasoning_tokens_are_part_of_completion() {
         let c = pricing_catalogue();
         let cost = c
             .compute_cost_usd(
@@ -1977,9 +2164,10 @@ mod tests {
                 },
             )
             .expect("priced");
-        // 1000 * 3.0/1M + 500 * 12.0/1M + 200 * 12.0/1M
-        // = 0.003 + 0.006 + 0.0024 = 0.0114
-        assert!((cost - 0.0114).abs() < 1e-9, "got {cost}");
+        // 200 of the 500 completion tokens are reasoning, priced once:
+        // 1000 * 3.0/1M + 300 * 12.0/1M + 200 * 12.0/1M
+        // = 0.003 + 0.0036 + 0.0024 = 0.009
+        assert!((cost - 0.009).abs() < 1e-9, "got {cost}");
     }
 
     #[test]
@@ -2113,6 +2301,84 @@ mod tests {
         assert!(
             Catalogue::from_json_str(v3).is_none(),
             "v3 must not load against v4 binary — falls through to compiled-in baseline"
+        );
+    }
+}
+
+#[cfg(test)]
+mod known_model_tests {
+
+    /// A provider's `input_tokens` is the uncached part; the cost formula
+    /// wants the total and subtracts the cached part itself. Handing the
+    /// one to the other subtracted it twice.
+    #[test]
+    fn cached_tokens_are_subtracted_once() {
+        let u = crate::providers::Usage {
+            input_tokens: 9_500,
+            output_tokens: 1_000,
+            cache_read_input_tokens: Some(80_000),
+            ..Default::default()
+        };
+        let t = super::TokenUsage::from_usage(&u);
+        assert_eq!(t.prompt_tokens, 89_500);
+        assert_eq!(t.cached_input_tokens, 80_000);
+        assert_eq!(
+            t.prompt_tokens.saturating_sub(t.cached_input_tokens),
+            9_500,
+            "what gets the full input rate is the uncached part — it was 0"
+        );
+    }
+
+    use super::{is_known_model, EffectiveCatalogue};
+
+    /// Any id the catalogue currently carries for `provider`. Taking the
+    /// fixture from the catalogue rather than naming a model is the whole
+    /// point: this test used to assert on `deepseek-v4-flash`, DeepSeek
+    /// renamed it to `deepseek-flash` on 2026-09-10, and the test failed —
+    /// which is precisely the scenario its own doc comment describes. A
+    /// hardcoded vendor id has the vendor's lifetime, not ours.
+    fn any_id_for(provider: &str) -> String {
+        let cat = EffectiveCatalogue::load();
+        let mut ids: Vec<String> = cat
+            .list_models_for_provider(provider)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("catalogue carries no models for {provider}"))
+    }
+
+    /// A skill's `model:` ages out — the vendor retires the id while the
+    /// frontmatter still names it — and switching onto an id the catalogue no
+    /// longer carries turns a working turn into a provider 400. Callers gate
+    /// on this, so it has to recognise the id in the shapes people actually
+    /// write: bare, and vendor-prefixed.
+    #[test]
+    fn known_ids_are_recognised_bare_and_vendor_prefixed() {
+        for provider in ["deepseek", "openai"] {
+            let id = any_id_for(provider);
+            assert!(is_known_model(&id), "bare {id} should be known");
+            assert!(
+                is_known_model(&format!("{provider}/{id}")),
+                "{provider}/{id} should be known"
+            );
+        }
+        assert!(!is_known_model("gpt-4o-mini-2024-07-18-retired"));
+        assert!(!is_known_model(""));
+    }
+
+    /// The fallback is appended to the candidate list and then runs the same
+    /// gauntlet as every other candidate — so a fallback the catalogue does
+    /// not know is silently skipped, and the feature quietly does nothing.
+    #[test]
+    fn the_configured_fallback_survives_its_own_known_model_check() {
+        assert!(
+            is_known_model(crate::config::DEFAULT_SKILL_MODEL_FALLBACK),
+            "DEFAULT_SKILL_MODEL_FALLBACK ({}) is not in the catalogue, so the \
+             skill-model fallback would be skipped by is_known_model",
+            crate::config::DEFAULT_SKILL_MODEL_FALLBACK
         );
     }
 }

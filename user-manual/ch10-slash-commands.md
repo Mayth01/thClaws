@@ -4,6 +4,9 @@ Slash commands are the control plane. Type `/` followed by a name to
 run a command instead of sending the line to the model. Type `/help`
 any time to see the full list.
 
+![Typing `/` in the Chat box opens the command palette — every command grouped by what it touches, with its description](../user-manual-img/ch-10/slash-palette.png)
+
+
 > **CLI and GUI are peers.** Every command in this chapter works
 > identically from the CLI REPL, the GUI's Terminal tab, and the GUI's
 > Chat tab — the `/<word>` input goes through the same dispatcher in
@@ -41,11 +44,16 @@ tried first.
 | `/load ID\|NAME` | Load a session by id, id-prefix, or title |
 | `/sessions` | List saved sessions (newest first) |
 | `/rename [NAME]` | Rename the current session (no arg clears the title) |
+| `/fork` | Save the current session, then start a fresh one seeded with a summary of it — a clean context that remembers where you were |
 | `/resume ID\|NAME` | (CLI flag `--resume`) restart with a session loaded |
 | `/clear` | Wipe in-memory history (doesn't touch saved files) |
 | `/history` | Print a message-count summary |
+| `/translate [--language=<code>] <text or file>` | Translate text or a file in a side conversation — an alias for `/agent translator …`, so it never touches your session |
+| `/summarize [--language=<code>] <text>` | Summarise in a side conversation — an alias for `/agent summarizer …`. `--language` sets the summary's language, not the source's |
+| `/extract <url or file>` | Clip a page or file into clean markdown, images downloaded alongside. Runs isolated, so the raw page never enters your context — the point of it for long pages |
 | `/compact` | Summarise history to free tokens |
 | `/cwd` | Show the working directory (sandbox root) |
+| `/pwd` | Same thing — the shell name for it |
 
 ### Memory & context
 
@@ -97,6 +105,10 @@ tried first.
 | `/kms new [--project] NAME` | Create a new KMS (default scope is user) |
 | `/kms use NAME` | Attach a KMS to this project's chats |
 | `/kms off NAME` | Detach a KMS |
+| `/kms entry [NAME] [--set SLUG \| --clear]` | Show or set the page the KMS browser opens on. Recorded when the KMS's first page is created; inferred when nothing is recorded |
+| `/kms verify [NAME] [--llm] [--fix]` | Evidence check: citations resolve, archived sources still carry their quotes, nothing asserts a number uncited. `--llm` adds a per-page entailment audit; `--fix` unwraps links written inside URLs |
+| `/kms rename OLD NEW` | Rename a KMS folder; the attachment follows (also: right-click a KMS in the sidebar) |
+| `/kms drop NAME [--force]` | Delete a KMS; dry-run without `--force` (also: sidebar right-click → Delete…) |
 | `/kms show NAME` | Print the KMS's `index.md` |
 | `/kms maintain NAME [--apply]` | One-command maintenance: structural fixes + source reconciliation vs live sessions + stale refresh + contradiction reconciliation, in one staged pass. Dry-run by default. GUI-only. Alias: `tidy` |
 | `/kms html NAME [OUT]` | Generate a single-file interactive HTML site from a KMS (v0.8.5+). Agent reads the KMS via tools, designs components, writes `<OUT>/index.html` (default `./<NAME>-site/`) in your workspace |
@@ -111,12 +123,13 @@ See [Chapter 9](ch09-knowledge-bases-kms.md) for the full KMS concept + workflow
 | Command | What it does |
 |---|---|
 | `/research <query>` | Spawn a background research job — multi-iteration web search + multi-page KMS write |
-| `/research [--kms NAME] [--max-pages N] [--max-iter K] [--score-threshold 0.X] [--budget-time T] <query>` | Start with overrides |
+| `/research [--kms NAME] [--max-notes N] [--max-iter K] [--novelty 0.X] [--worker-model ID] [--append] [--dry-run] [--budget-time T] <query>` | Start with overrides (see ch20) |
 | `/research` (or `/research list`) | List all jobs (newest first) |
 | `/research status ID` | Detailed view (phase, iteration, score) |
 | `/research show ID` | Print synthesized result in chat |
 | `/research cancel ID` | Cancel a running job; partial result discarded |
 | `/research wait ID` | Block CLI prompt until terminal (CLI-only) |
+| `/policy` (or `/policy status`) | Active org policy: source file, issuer, expiry, which blocks are on, and audit sinks with their dropped-record counts (Enterprise) |
 
 See [Chapter 20](ch20-research.md) for the full pipeline + KMS layout + flag reference.
 
@@ -125,8 +138,9 @@ See [Chapter 20](ch20-research.md) for the full pipeline + KMS layout + flag ref
 | Command | What it does |
 |---|---|
 | `/permissions MODE` | Switch between `auto` and `ask` mid-session |
-| `/thinking BUDGET` | Extended-thinking token budget (0 = off, only for Anthropic) |
+| `/thinking 0-5` | Thinking level for every provider: `0` off · `1` low · `2` medium · `3` high · `4` xhigh · `5` max · `auto` (provider default). A model without a level gets the nearest one it accepts. Also `/thinking <tokens>` for a raw budget. Same knob as the **think** pills under the model chip; persists to `thinkingBudget` |
 | `/tasks` | List tasks / todos the agent has created |
+| `/plan [enter\|exit\|status]` | Toggle plan mode — read-only exploration, then step-gated execution. `status` reports the current plan without changing mode ([Chapter 18](ch18-plan-mode.md)) |
 | `/config key=val` | Override a config value for this session only |
 | `/agent NAME PROMPT` | Spawn a user-driven side-channel subagent (GUI-only, runs concurrently with main) |
 | `/agents` | List active background side-channel agents (id, name, elapsed) |
@@ -136,9 +150,38 @@ See [Chapter 20](ch20-research.md) for the full pipeline + KMS layout + flag ref
 | `/dream [FOCUS]` | Dispatch the built-in dream agent to consolidate KMS (GUI-only) — see [Chapter 9](ch09-knowledge-bases-kms.md) |
 | `/team` | Attach to the team tmux session (or show team status) |
 | `/doctor` | Run diagnostic checks |
+| `/cost` | Session spend, by provider and model |
 | `/usage` | Token usage by provider and model |
 | `/version` | Show the thClaws version and commit SHA |
+| `/system [stats \| grep <pattern>]` | Print the system prompt actually being sent this turn. `stats` shows its size breakdown by section; `grep <pattern>` searches it — useful for "is my AGENTS.md actually in there?" |
+| `/reload` | Re-read settings, skills, agents and MCP config without restarting |
+| `/reload-prompt` | Re-read only the prompt templates |
 | `/quit` | Exit (aliases: `/exit`, `/q`). In the GUI, opens a native confirm dialog ("Quit?") before closing — Cancel keeps the session open |
+
+### Automation
+
+Each of these has its own chapter; the table is the quick reference.
+
+| Command | What it does |
+|---|---|
+| `/schedule list \| show <id> \| run <id> \| pause\|resume <id> \| rm <id>` | Manage recurring (cron / interval / watch) jobs — see [Chapter 19](ch19-scheduling.md) |
+| `/loop <interval> <body>` \| `status` \| `stop` | Repeat a message on a fixed interval (default 5 min). One loop at a time — see [Chapter 31](ch31-loops-and-goals.md) |
+| `/goal start <objective> [--budget-tokens N] [--budget-time T] [--auto] [--require <path>]` \| `status` \| `show` \| `continue` \| `complete` \| `abandon` | A long-running objective the agent audits itself against, with budgets and hard limits. Pairs with `/loop`, or drives itself with `--auto` — see [Chapter 31](ch31-loops-and-goals.md) |
+| `/workflow run <goal> \| exec <path> \| list \| inspect <id> \| resume <id> \| rm <id>` | Author, review and run a multi-agent workflow script — see [Chapter 25](ch25-workflows.md) |
+
+### Cloud and deployment
+
+| Command | What it does |
+|---|---|
+| `/cloud list [--mine] \| get <slug> \| status` | Browse and install agents from the thClaws.cloud catalog — see [Chapter 27](ch27-thclaws-cloud.md) |
+| `/publish <file.html>` | Put a self-contained HTML page on the web at a private URL that expires in 3 days. Needs a thClaws.cloud token and a credit balance above zero |
+| `/deploy [--pod URL] [--token T] [--dry-run] [--full] [--no-restart]` | Ship this workspace's `.thclaws/` to a remote pod. `--dry-run` first |
+
+### Learning
+
+| Command | What it does |
+|---|---|
+| `/quiz <topic\|url\|file>` | Generate a study quiz from a topic, a URL or a local file, then play it |
 
 ### Shell escape
 

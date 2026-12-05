@@ -31,7 +31,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: super::http_client(),
             api_key: api_key.into(),
             base_url: DEFAULT_API_URL.to_string(),
             api_key_header: None,
@@ -90,7 +90,7 @@ impl AnthropicProvider {
                         Role::Assistant => "assistant",
                         Role::System => unreachable!(),
                     },
-                    "content": m.content,
+                    "content": anthropic_blocks(&m.content),
                 })
             })
             .collect();
@@ -154,7 +154,16 @@ impl AnthropicProvider {
 
         if let Some(budget) = req.thinking_budget {
             if budget > 0 {
-                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                match thinking_shape(&req.model) {
+                    ThinkingShape::Adaptive => {
+                        body["thinking"] = json!({"type": "adaptive"});
+                        body["output_config"] = json!({"effort": adaptive_effort(budget)});
+                    }
+                    ThinkingShape::Budget => {
+                        let budget = budget_below_max_tokens(budget, req.max_tokens);
+                        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    }
+                }
             }
         }
 
@@ -175,19 +184,30 @@ impl AnthropicProvider {
         body
     }
 
+    /// An API key that isn't scoped to a workspace must name one (#232).
+    fn with_workspace(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match workspace_id() {
+            Some(w) if self.api_key_header.is_none() => rb.header("anthropic-workspace-id", w),
+            _ => rb,
+        }
+    }
+
     /// POST `body` to `base_url` with the standard Anthropic headers.
     /// Used by `stream` for both the cache-enabled first attempt and
     /// the cache-disabled retry. Returns the raw `reqwest::Response`
     /// — caller is responsible for status checking and body draining.
     async fn send_request(&self, body: &Value) -> Result<reqwest::Response> {
-        crate::multi_tenant::attach_member(self.client.post(&self.base_url))
-            .header(self.auth_header_name(), &self.api_key)
-            .header("anthropic-version", API_VERSION)
-            .header("content-type", "application/json")
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| Error::Provider(format!("http: {e}")))
+        self.with_workspace(crate::multi_tenant::attach_member(
+            self.client.post(&self.base_url),
+        ))
+        .header(self.auth_header_name(), &self.api_key)
+        .header("anthropic-version", API_VERSION)
+        .header("content-type", "application/json")
+        .json(body)
+        .send()
+        .await
+        .inspect(crate::desktop_update::observe)
+        .map_err(|e| Error::Provider(format!("http: {e}")))
     }
 }
 
@@ -203,8 +223,7 @@ impl Provider for AnthropicProvider {
             .unwrap_or_else(|| format!("{}/models", self.base_url.trim_end_matches('/')));
 
         let resp = self
-            .client
-            .get(&models_url)
+            .with_workspace(self.client.get(&models_url))
             .header(self.auth_header_name(), &self.api_key)
             .header("anthropic-version", API_VERSION)
             .send()
@@ -516,8 +535,179 @@ fn merge_usage(start: Option<Usage>, end: Option<Usage>) -> Option<Usage> {
     }
 }
 
+/// Which of Anthropic's two incompatible thinking shapes a model takes.
+///
+/// Measured against the live API on 2026-09-21, because the split is not
+/// guessable from the ids: `claude-opus-4-6` takes a budget while
+/// `claude-opus-4-7` refuses it, and the newest models — `claude-opus-5`
+/// and `claude-sonnet-5` — refuse it too. They answer
+///   400 "thinking.type.enabled" is not supported for this model.
+///       Use "thinking.type.adaptive" and "output_config.effort"…
+/// so before this branch existed, every request carrying a thinking
+/// level to the current flagship models failed outright.
+///
+/// Refreshed by re-running `scripts/probe/reasoning-effort-probe.py`;
+/// the measurements live in `docs/reasoning-effort-measured.json` and the
+/// result in `model_catalogue.json`.
+fn workspace_id() -> Option<String> {
+    std::env::var("ANTHROPIC_WORKSPACE_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// History blocks in Anthropic's wire shape (#233). Our `Thinking` stores
+/// its text as `content`; Anthropic wants `thinking` plus the signature it
+/// issued, so unsigned thinking (from another provider) is dropped. Gemini's
+/// `thought_signature` on tool calls is not an Anthropic field.
+fn anthropic_blocks(blocks: &[crate::types::ContentBlock]) -> Value {
+    use crate::types::ContentBlock;
+    let mut out: Vec<Value> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        match b {
+            ContentBlock::Thinking { content, signature } => {
+                if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                    out.push(json!({"type": "thinking", "thinking": content, "signature": sig}));
+                }
+            }
+            other => {
+                let mut v = serde_json::to_value(other).unwrap_or(Value::Null);
+                if let (ContentBlock::ToolUse { .. }, Some(obj)) = (other, v.as_object_mut()) {
+                    obj.remove("thought_signature");
+                }
+                out.push(v);
+            }
+        }
+    }
+    if out.is_empty() && !blocks.is_empty() {
+        out.push(json!({"type": "text", "text": "…"}));
+    }
+    Value::Array(out)
+}
+
+enum ThinkingShape {
+    /// `thinking:{type:adaptive}` + `output_config:{effort}`.
+    Adaptive,
+    /// `thinking:{type:enabled, budget_tokens}`.
+    Budget,
+}
+
+fn thinking_shape(model: &str) -> ThinkingShape {
+    // The adaptive models are the ones whose catalogue row lists effort
+    // values (`reasoning_efforts`, #213); a dated alias finds its base row.
+    if crate::model_catalogue::reasoning_efforts(model).is_some_and(|v| !v.is_empty()) {
+        ThinkingShape::Adaptive
+    } else {
+        ThinkingShape::Budget
+    }
+}
+
+/// Our token budget expressed on Anthropic's adaptive scale.
+///
+/// The API names the set itself: `output_config.effort: Input should be
+/// 'low', 'medium', 'high', 'xhigh' or 'max'` — one value per level.
+fn adaptive_effort(budget: u32) -> &'static str {
+    use crate::providers::ThinkingLevel as L;
+    match L::from_budget(Some(budget)) {
+        None | Some(L::Off) | Some(L::Low) => "low",
+        Some(L::Medium) => "medium",
+        Some(L::High) => "high",
+        Some(L::XHigh) => "xhigh",
+        Some(L::Max) => "max",
+    }
+}
+
+/// `budget_tokens` must stay below `max_tokens` (a 400 otherwise) and at or
+/// above 1 024. `xhigh`/`max` ask for more than any request carries, so on
+/// a budget model they mean "as much as this request allows".
+pub(crate) fn budget_below_max_tokens(budget: u32, max_tokens: u32) -> u32 {
+    budget.min(max_tokens.saturating_sub(1)).max(1_024)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn history_thinking_goes_out_in_anthropic_shape() {
+        use crate::types::ContentBlock;
+        let v = super::anthropic_blocks(&[
+            ContentBlock::Thinking {
+                content: "why".into(),
+                signature: Some("sig".into()),
+            },
+            ContentBlock::Thinking {
+                content: "from deepseek".into(),
+                signature: None,
+            },
+            ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+                thought_signature: Some("gemini".into()),
+            },
+        ]);
+        let a = v.as_array().unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            a[0],
+            serde_json::json!({"type": "thinking", "thinking": "why", "signature": "sig"})
+        );
+        assert!(a[1].get("thought_signature").is_none() && a[1]["type"] == "tool_use");
+        let only = super::anthropic_blocks(&[ContentBlock::Thinking {
+            content: "x".into(),
+            signature: None,
+        }]);
+        assert_eq!(only[0]["type"], "text");
+    }
+
+    #[test]
+    fn the_flagship_models_get_the_shape_they_accept() {
+        // Measured 2026-09-21. Before this split, every request carrying
+        // a thinking level to these six failed with
+        //   400 "thinking.type.enabled" is not supported for this model.
+        for adaptive in [
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-opus-5-20260101",
+        ] {
+            assert!(
+                matches!(
+                    super::thinking_shape(adaptive),
+                    super::ThinkingShape::Adaptive
+                ),
+                "{adaptive} refuses thinking.type=enabled"
+            );
+        }
+        for budget in [
+            "claude-opus-4-6",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+        ] {
+            assert!(
+                matches!(super::thinking_shape(budget), super::ThinkingShape::Budget),
+                "{budget} takes a token budget"
+            );
+        }
+
+        // The API names this set itself:
+        //   output_config.effort: Input should be 'low', 'medium',
+        //   'high', 'xhigh' or 'max'
+        assert_eq!(super::adaptive_effort(1_024), "low");
+        assert_eq!(super::adaptive_effort(8_000), "medium");
+        assert_eq!(super::adaptive_effort(32_000), "high");
+        assert_eq!(super::adaptive_effort(128_000), "xhigh");
+        assert_eq!(super::adaptive_effort(500_000), "max");
+
+        assert_eq!(super::budget_below_max_tokens(256_000, 64_000), 63_999);
+        assert_eq!(super::budget_below_max_tokens(2_048, 64_000), 2_048);
+        assert_eq!(super::budget_below_max_tokens(256_000, 512), 1_024);
+    }
     use super::*;
     use crate::types::{ContentBlock, Message};
 

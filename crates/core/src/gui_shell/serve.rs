@@ -122,12 +122,21 @@ pub fn serve_shell_index(shell: &ShellRef, ws_url: &str) -> Response<Body> {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, must-revalidate"),
         )
-        // Strip Referer so the per-shell token in the URL doesn't
-        // leak when the shell links to an external page (Risk 14 in
-        // dev-plan/33).
+        // Keep the per-shell token in the URL from leaking when the shell
+        // links to an external page (Risk 14 in dev-plan/33) — but only to
+        // external pages.
+        //
+        // `same-origin`, not `no-referrer`: under a workspace host the shell's
+        // own `style.css` / `main.js` are same-origin requests carrying no
+        // `?bot=` of their own, and `supervisor_forward` reads the Referer to
+        // learn which agent they belong to. `no-referrer` withheld it there
+        // too, so every sub-asset was routed to whichever agent happened to be
+        // first and 404'd — the shell rendered unstyled, with no error to
+        // explain it. Desktop never saw this: `thclaws://` serves assets
+        // directly and never reaches the supervisor.
         .header(
             header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
+            HeaderValue::from_static("same-origin"),
         )
         .body(Body::from(injected))
         .expect("build mode-b index response")
@@ -206,8 +215,8 @@ pub fn serve_project_asset(
             .or_else(|_| crate::sandbox::Sandbox::check_in(workspace, &decoded))
     };
     let resolved = match resolved {
-        Ok(p) => p,
-        Err(_) => {
+        Ok(p) if !is_private_asset(workspace, &p) => p,
+        _ => {
             return Response::builder()
                 .status(StatusCode::FORBIDDEN)
                 .body(Body::from("forbidden"))
@@ -231,6 +240,17 @@ pub fn serve_project_asset(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         );
+    // A hosted workspace on a path-scheme install (`<tenant>/u/<h>/<s>/`)
+    // shares its origin with the web app, whose JWT sits in localStorage.
+    // Workspace HTML/SVG is whatever the agent or a fetched page wrote, so
+    // it gets an opaque origin wherever it is opened — top-level tab or
+    // iframe. Not PDFs: a sandboxed document can't host the PDF viewer.
+    if is_scriptable_document(mime) {
+        rb = rb.header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WORKSPACE_DOC_CSP),
+        );
+    }
     if let Some((start, end, total)) = range_meta {
         rb = rb.status(StatusCode::PARTIAL_CONTENT).header(
             header::CONTENT_RANGE,
@@ -239,6 +259,13 @@ pub fn serve_project_asset(
     }
     rb.body(Body::from(bytes))
         .expect("build project-asset response")
+}
+
+pub const WORKSPACE_DOC_CSP: &str =
+    "sandbox allow-scripts allow-popups allow-forms allow-downloads allow-modals";
+
+fn is_scriptable_document(mime: &str) -> bool {
+    mime.starts_with("text/html") || mime.starts_with("image/svg+xml")
 }
 
 fn mime_for_path(path: &std::path::Path) -> &'static str {
@@ -298,14 +325,146 @@ pub fn serve_shell_asset(shell: &ShellRef, rel: &str) -> Response<Body> {
                 .expect("build 404");
         }
     };
-    Response::builder()
+    let mut rb = Response::builder()
         .header(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap())
         .header(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
+        );
+    // A shell folder is agent-supplied content: any HTML/SVG in it gets the
+    // same opaque origin as the shell index (see `SHELL_INDEX_CSP`).
+    if is_scriptable_document(mime) {
+        rb = rb.header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WORKSPACE_DOC_CSP),
+        );
+    }
+    rb.body(Body::from(bytes)).expect("build asset response")
+}
+
+/// The Mode C shell index runs agent-supplied script. On a path-scheme
+/// install (`<tenant>/u/<h>/<s>/gui-shell/<id>/`) it would otherwise share
+/// the web app's origin and read its localStorage JWT — opened in the
+/// workspace's iframe or as a link sent to an admin. No `allow-same-origin`,
+/// so the shell talks to the host only over the postMessage bridge.
+pub const SHELL_INDEX_CSP: &str = WORKSPACE_DOC_CSP;
+
+/// Largest shell asset inlined into the Mode C index.
+const INLINE_ASSET_MAX: usize = 4 * 1024 * 1024;
+
+/// Inline the shell's own relative `<script src>` (as a `data:` URL, so
+/// `defer`/`async` and order still hold) and `<link rel="stylesheet">` (as a
+/// `<style>`) into the Mode C index.
+///
+/// The sandboxed index has an opaque origin, so the browser treats its
+/// sub-requests as cross-site and the cloud's `SameSite=Lax` session cookie
+/// no longer rides on them — ForwardAuth would bounce `style.css`/`main.js`
+/// to /login. The index itself is a navigation from the (unsandboxed) parent
+/// and still carries the cookie, so everything it carries inline loads.
+/// Later dynamic loads (images, `fetch`) go through the bridge's parent
+/// proxy instead.
+pub fn inline_shell_assets(html: &[u8], shell: &ShellRef) -> Vec<u8> {
+    use base64::Engine;
+    use std::sync::OnceLock;
+    static SCRIPT: OnceLock<regex::Regex> = OnceLock::new();
+    static LINK: OnceLock<regex::Regex> = OnceLock::new();
+    let Ok(text) = std::str::from_utf8(html) else {
+        return html.to_vec();
+    };
+    let script = SCRIPT.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)(<script\b[^>]*?\ssrc\s*=\s*)("[^"]*"|'[^']*'|[^\s>"']+)([^>]*>)"#,
         )
-        .body(Body::from(bytes))
-        .expect("build asset response")
+        .expect("script regex")
+    });
+    let link = LINK.get_or_init(|| regex::Regex::new(r#"(?is)<link\b[^>]*>"#).expect("link regex"));
+    let read = |raw: &str| -> Option<Vec<u8>> {
+        let rel = local_asset_path(raw)?;
+        let (bytes, _) = shell.read_asset(&rel).ok()?;
+        (bytes.len() <= INLINE_ASSET_MAX).then_some(bytes)
+    };
+    let out = script.replace_all(text, |c: &regex::Captures| {
+        let raw = unquote(&c[2]);
+        match read(raw) {
+            Some(bytes) => format!(
+                "{}\"data:text/javascript;base64,{}\"{}",
+                &c[1],
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                &c[3]
+            ),
+            None => c[0].to_string(),
+        }
+    });
+    let out = link.replace_all(&out, |c: &regex::Captures| {
+        let tag = &c[0];
+        let is_stylesheet = attr(tag, "rel")
+            .map(|r| {
+                r.split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+            })
+            .unwrap_or(false);
+        let css = is_stylesheet
+            .then(|| attr(tag, "href"))
+            .flatten()
+            .and_then(read)
+            .and_then(|b| String::from_utf8(b).ok());
+        match css {
+            Some(css) => {
+                let media = attr(tag, "media")
+                    .map(|m| format!(" media=\"{}\"", m.replace('"', "&quot;")))
+                    .unwrap_or_default();
+                format!("<style{media}>{}</style>", css.replace("</", "<\\/"))
+            }
+            None => tag.to_string(),
+        }
+    });
+    out.into_owned().into_bytes()
+}
+
+fn unquote(v: &str) -> &str {
+    let v = v.trim();
+    v.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(v)
+}
+
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let re = regex::Regex::new(&format!(
+        r#"(?is)\s{}\s*=\s*("[^"]*"|'[^']*'|[^\s>"']+)"#,
+        regex::escape(name)
+    ))
+    .ok()?;
+    re.captures(tag)
+        .map(|c| unquote(c.get(1).unwrap().as_str()))
+}
+
+/// A shell-relative asset path, or `None` for anything that is not one
+/// (absolute, scheme-qualified, protocol-relative, templated). Containment
+/// is still `read_asset`'s job.
+fn local_asset_path(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('#')
+        || raw.contains("${")
+        || raw.contains('\\')
+    {
+        return None;
+    }
+    let scheme_like = raw
+        .split_once(':')
+        .map(|(s, _)| !s.is_empty() && !s.contains(['/', '?', '#']))
+        .unwrap_or(false);
+    if scheme_like {
+        return None;
+    }
+    let path = raw.split(['?', '#']).next().unwrap_or("");
+    let path = path.trim_start_matches("./");
+    if path.is_empty() || path.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    urlencoding::decode(path).ok().map(|p| p.into_owned())
 }
 
 /// Serve a shell's index.html for the cloud `--serve` mount (Mode C):
@@ -315,6 +474,31 @@ pub fn serve_shell_asset(shell: &ShellRef, rel: &str) -> Response<Body> {
 /// and skip the Mode B WS-URL injection entirely (no relative-path
 /// games for `/__bridge.js` when the workspace lives under a traefik
 /// strip-prefix).
+/// Paths inside the workspace that `/file-asset` must not hand to a page,
+/// even an authenticated one: anything a same-origin script can fetch, an
+/// HTML file previewed in Files or a gui-shell can too.
+/// - `.thclaws/state/browser-profile/`: the managed browser's profile on a
+///   cloud runner, with its cookie jar and saved logins.
+/// - `.home/`: the runner's `$HOME` (same PVC, second mount), holding
+///   gui-shell tokens and user config.
+fn is_private_asset(workspace: &std::path::Path, resolved: &std::path::Path) -> bool {
+    let root = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let Ok(rel) = resolved
+        .strip_prefix(&root)
+        .or_else(|_| resolved.strip_prefix(workspace))
+    else {
+        return false;
+    };
+    let rel = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let under = |p: &str| rel == p || rel.starts_with(&format!("{p}/"));
+    under(".thclaws/state/browser-profile") || under(".home")
+}
+
 pub fn serve_shell_index_inline(shell: &ShellRef) -> Response<Body> {
     let (bytes, _mime) = match shell.read_asset("index.html") {
         Ok(pair) => pair,
@@ -325,7 +509,8 @@ pub fn serve_shell_index_inline(shell: &ShellRef) -> Response<Body> {
                 .expect("build 500");
         }
     };
-    let injected = inject_inline_bridge_with_id(&bytes, &shell.manifest().id);
+    let inlined = inline_shell_assets(&bytes, shell);
+    let injected = inject_inline_bridge_with_id(&inlined, &shell.manifest().id);
     Response::builder()
         .header(
             header::CONTENT_TYPE,
@@ -336,8 +521,15 @@ pub fn serve_shell_index_inline(shell: &ShellRef) -> Response<Body> {
             HeaderValue::from_static("no-store, must-revalidate"),
         )
         .header(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SHELL_INDEX_CSP),
+        )
+        // See the mode-B response above: `same-origin` still withholds the
+        // per-shell token from external pages, while leaving the Referer that
+        // routes this shell's own sub-assets to the right agent.
+        .header(
             header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
+            HeaderValue::from_static("same-origin"),
         )
         .body(Body::from(injected))
         .expect("build mode-c index response")
@@ -471,6 +663,149 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_asset_withholds_the_browser_profile_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        for (rel, private) in [
+            ("images/a.png", false),
+            (".thclaws/state/browser-output/page.png", false),
+            (".thclaws/state/browser-profile/thclaws-cookies.json", true),
+            (".thclaws/state/browser-profile", true),
+            (".home/.config/thclaws/settings.json", true),
+            (".HOME/x", true),
+            (".homepage.html", false),
+        ] {
+            assert_eq!(is_private_asset(&ws, &ws.join(rel)), private, "{rel}");
+        }
+    }
+
+    /// The shell's own `style.css` and `main.js` are same-origin requests
+    /// that carry no `?bot=`, and under a workspace host
+    /// `server::supervisor_forward` reads the Referer to learn which agent
+    /// they belong to. `no-referrer` — which this header was once set to,
+    /// to keep the per-shell token out of external links — withheld it from
+    /// those requests too, so every sub-asset was routed to whichever agent
+    /// came first and 404'd: the shell rendered unstyled with nothing in the
+    /// log to say why.
+    ///
+    /// `same-origin` keeps the original protection (nothing is sent
+    /// cross-origin) and restores the routing. Do not "harden" this back.
+    #[test]
+    fn the_shell_index_keeps_its_same_origin_referer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("index.html"), b"<html></html>").unwrap();
+        let manifest: crate::gui_shell::manifest::ShellManifest = serde_json::from_str(
+            r#"{"id":"deskx","name":"Desk X","version":"1.0.0",
+                "description":"t","entry":"index.html"}"#,
+        )
+        .expect("manifest parses");
+        let shell = ShellRef::OnDisk {
+            manifest,
+            root: tmp.path().to_path_buf(),
+            source: crate::gui_shell::registry::ShellSource::Project,
+        };
+        let resp = serve_shell_index_inline(&shell);
+        let policy = resp
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .expect("shell index sets a referrer policy");
+        assert_eq!(policy, "same-origin");
+    }
+
+    fn disk_shell(files: &[(&str, &str)]) -> (tempfile::TempDir, ShellRef) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (name, body) in files {
+            let p = tmp.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let manifest: crate::gui_shell::manifest::ShellManifest = serde_json::from_str(
+            r#"{"id":"deskx","name":"Desk X","version":"1.0.0",
+                "description":"t","entry":"index.html"}"#,
+        )
+        .expect("manifest parses");
+        let shell = ShellRef::OnDisk {
+            manifest,
+            root: tmp.path().to_path_buf(),
+            source: crate::gui_shell::registry::ShellSource::Project,
+        };
+        (tmp, shell)
+    }
+
+    /// The shell must not share the web app's origin (its JWT is in
+    /// localStorage on path-scheme installs), wherever it is opened.
+    #[test]
+    fn the_shell_index_and_its_html_assets_get_an_opaque_origin() {
+        let (_tmp, shell) = disk_shell(&[
+            ("index.html", "<html><head></head></html>"),
+            ("other.html", "x"),
+            ("icon.svg", "<svg/>"),
+            ("main.js", "1"),
+        ]);
+        let index = serve_shell_index_inline(&shell);
+        let v = index
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("shell index has a CSP")
+            .to_str()
+            .unwrap();
+        assert!(
+            v.starts_with("sandbox ") && v.contains("allow-scripts"),
+            "{v}"
+        );
+        assert!(!v.contains("allow-same-origin"), "{v}");
+        for rel in ["other.html", "icon.svg"] {
+            let r = serve_shell_asset(&shell, rel);
+            let v = r.headers().get(header::CONTENT_SECURITY_POLICY);
+            assert!(v.is_some_and(|v| !v.to_str().unwrap().contains("allow-same-origin")));
+        }
+        assert!(serve_shell_asset(&shell, "main.js")
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_none());
+    }
+
+    #[test]
+    fn inline_shell_assets_carries_own_css_and_js() {
+        let (_tmp, shell) = disk_shell(&[
+            ("style.css", "body{color:red}</style><b>"),
+            ("main.js", "window.x=1"),
+            ("lib/v.js", "window.v=1"),
+            ("secret.txt", "s"),
+        ]);
+        let html = br#"<head><link rel="icon" href="icon.svg"><link rel="stylesheet" href="./style.css" media="screen"><link rel=stylesheet href="https://cdn/x.css">
+<script data-src="x" src="main.js" defer></script><script src='lib/v.js?v=2'></script>
+<script src="/abs.js"></script><script src="../secret.txt"></script><script src="https://cdn/y.js"></script></head>"#;
+        let out = String::from_utf8(inline_shell_assets(html, &shell)).unwrap();
+        assert!(
+            out.contains(r#"<style media="screen">body{color:red}<\/style><b></style>"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<link rel="icon" href="icon.svg">"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"href="https://cdn/x.css""#), "{out}");
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        assert!(
+            out.contains(&format!(
+                r#"src="data:text/javascript;base64,{}" defer>"#,
+                b64("window.x=1")
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&b64("window.v=1")), "{out}");
+        for kept in [
+            r#"src="/abs.js""#,
+            r#"src="../secret.txt""#,
+            r#"src="https://cdn/y.js""#,
+        ] {
+            assert!(out.contains(kept), "{kept} rewritten: {out}");
+        }
+    }
     use std::net::SocketAddr;
 
     fn dummy_token(val: &str) -> ShellToken {
@@ -479,6 +814,33 @@ mod tests {
             created_at: 0,
             ttl_secs: None,
         }
+    }
+
+    #[test]
+    fn workspace_html_and_svg_get_an_opaque_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("a.html", "<script>1</script>"),
+            ("A.HTM", "x"),
+            ("b.svg", "<svg/>"),
+            ("c.png", "x"),
+            ("d.pdf", "x"),
+        ] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let csp = |rel: &str| {
+            serve_project_asset(dir.path(), rel, None)
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        for rel in ["a.html", "A.HTM", "b.svg"] {
+            let v = csp(rel).unwrap_or_else(|| panic!("{rel} has no CSP"));
+            assert!(v.starts_with("sandbox "), "{rel}: {v}");
+            assert!(!v.contains("allow-same-origin"), "{rel}: {v}");
+        }
+        assert_eq!(csp("c.png"), None);
+        assert_eq!(csp("d.pdf"), None);
     }
 
     #[test]

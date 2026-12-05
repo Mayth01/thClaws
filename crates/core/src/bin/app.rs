@@ -77,8 +77,9 @@ struct Cli {
     #[arg(long)]
     no_session: bool,
 
-    /// Output format: text (default), stream-json
-    #[arg(long, default_value = "text")]
+    /// Print mode output: text (default) streams the answer; json prints one
+    /// object at the end (result, stop_reason, exit_code, usage, timing)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     output_format: String,
 
     /// Comma-separated list of allowed tool names
@@ -89,9 +90,55 @@ struct Cli {
     #[arg(long)]
     disallowed_tools: Option<String>,
 
-    /// Max agent loop iterations per turn (0 = unlimited, default 200)
+    /// Max agent loop iterations per turn (0 = unlimited; default from
+    /// maxIterations, 50). In print mode, hitting it exits 3.
     #[arg(long)]
     max_iterations: Option<usize>,
+
+    /// Print mode: stop the turn after this many seconds, save the session
+    /// and exit 124
+    #[arg(long, value_name = "SECS")]
+    timeout: Option<u64>,
+
+    /// Print mode: sampling temperature, sent by OpenAI-compatible providers
+    /// (env THCLAWS_TEMPERATURE)
+    #[arg(long)]
+    temperature: Option<f64>,
+
+    /// Print mode: nucleus sampling top_p, sent by OpenAI-compatible
+    /// providers (env THCLAWS_TOP_P)
+    #[arg(long)]
+    top_p: Option<f64>,
+
+    /// Print mode: sampling seed, sent by OpenAI-compatible providers
+    /// (env THCLAWS_SEED)
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Read the prompt from this file ("-" = stdin) instead of the
+    /// positional arguments
+    #[arg(long, value_name = "PATH")]
+    prompt_file: Option<std::path::PathBuf>,
+
+    /// Read the system prompt from this file ("-" = stdin)
+    #[arg(long, value_name = "PATH")]
+    system_prompt_file: Option<std::path::PathBuf>,
+
+    /// System prompt from the base prompt, date and working directory only:
+    /// no git, project instructions, memory, KMS, skills or MCP sections
+    /// (env THCLAWS_BARE=1). Pair with THCLAWS_FIXED_DATE=YYYY-MM-DD for a
+    /// prompt that is the same on every run
+    #[arg(long)]
+    bare: bool,
+
+    /// Max output tokens per model call (overrides maxTokens)
+    #[arg(long)]
+    max_tokens: Option<u32>,
+
+    /// Print mode: append every request body sent to the model to this
+    /// JSONL file (env THCLAWS_REQUEST_LOG). Created 0600
+    #[arg(long, value_name = "PATH")]
+    request_log: Option<std::path::PathBuf>,
 
     /// Run as a team agent
     #[arg(long)]
@@ -112,6 +159,14 @@ struct Cli {
     /// --cli / --print.
     #[arg(long)]
     serve: bool,
+
+    /// dev-plan/59: run `--serve` as the workspace HOST — a supervisor
+    /// that starts one `thclaws --serve` per agent from
+    /// `.thclaws/bots.json`, proxies the browser's socket to it and
+    /// restarts it when it dies. The host itself loads no agent, no
+    /// model and no MCP. This build supervises the first agent listed.
+    #[arg(long)]
+    supervisor: bool,
 
     /// Port for `--serve` mode. Default 8443.
     #[arg(long, default_value_t = 8443)]
@@ -225,7 +280,9 @@ struct Cli {
 
     /// Run the Facebook Page Messenger bridge headless (no GUI window).
     /// Connects to the relay using the binding JWT in
-    /// ~/.config/thclaws/messenger.json (pair via the GUI first). The
+    /// ./.thclaws/messenger.json — project-scoped since dev-plan/33
+    /// Tier 2; the legacy ~/.config/thclaws/messenger.json is only read
+    /// when THCLAWS_MESSENGER_USER_CONFIG=1. Pair via the GUI first. The
     /// agent runs locally; Messenger is just the chat surface.
     /// dev-plan/31.
     #[arg(long)]
@@ -339,6 +396,13 @@ enum Command {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// dev-plan/59: workspaces that hold more than one agent — inspect the
+    /// layout, or move a single-agent workspace into it.
+    #[cfg(feature = "gui")]
+    Bots {
+        #[command(subcommand)]
+        cmd: BotsCmd,
+    },
     /// GUI Shell authoring (dev-plan/39 Tier 2) — scaffold a new shell
     /// from a vendored template, preview locally with hot-reload, lint
     /// the manifest, or pack into a single-file HTML for publish.
@@ -346,6 +410,94 @@ enum Command {
     Shell {
         #[command(subcommand)]
         cmd: ShellCmd,
+    },
+}
+
+#[cfg(feature = "gui")]
+#[derive(Subcommand)]
+enum BotsCmd {
+    /// Print the workspace layout version and the agents in it.
+    Status {
+        /// Workspace to inspect. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Get an Agent Template into this workspace as an agent
+    /// (`.thclaws/bots/<slug>/`) and list it in `.thclaws/bots.json`.
+    /// A running host picks it up on its next start.
+    Add {
+        /// Agent Template name, as `/cloud list` shows it.
+        slug: String,
+        /// Pin a version instead of taking the latest.
+        #[arg(long)]
+        version: Option<String>,
+        /// Overwrite a folder bound to a different Agent Template.
+        #[arg(long)]
+        force: bool,
+        /// Workspace to install into. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Remove an agent from this workspace. Its folder — sessions, KMS, browser logins —
+    /// stays on disk unless `--purge`.
+    Remove {
+        slug: String,
+        /// Also delete the agent's folder and everything in it.
+        #[arg(long)]
+        purge: bool,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Move a single-agent (v2) workspace into the v3 layout,
+    /// which can hold more than one agent.
+    /// Everything at the workspace root — your files, your git repository
+    /// and `.thclaws/` alike — becomes `.thclaws/bots/main/`, and the root
+    /// becomes the host that supervises it. Resumable: if it is interrupted,
+    /// run it again.
+    Migrate {
+        /// Print what would move, then stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Workspace to migrate. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Point an agent's own `.thclaws/…` paths back at its folder. Migration
+    /// does this for workspaces it moves; this is for one already on disk,
+    /// whose agent still looks for its scripts and state at the workspace root
+    /// and so reports an empty project.
+    FixPaths {
+        /// Report what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Workspace to repair. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Undo a double migration: a workspace an older engine migrated twice
+    /// holds its real agent one level too deep, and the host supervises a
+    /// folder that is not an agent. Promotes the inner workspace and keeps the
+    /// bare outer host beside it.
+    Unnest {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Workspace to un-nest. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Undo `migrate` for a workspace whose one agent is `main`: the agent goes
+    /// back to the root, and the host's `.thclaws/` is kept beside it.
+    Unmigrate {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Workspace to convert back. Defaults to the current directory.
+        #[arg(long)]
+        path: Option<String>,
     },
 }
 
@@ -458,6 +610,11 @@ enum CloudCmd {
         /// Provide the token inline instead of prompting.
         #[arg(long)]
         token: Option<String>,
+        /// Sign in through the browser (your organisation's login) and store
+        /// a token for this machine. The one form of `cloud login` kept: no
+        /// token ever passes through argv.
+        #[arg(long)]
+        browser: bool,
     },
     /// REMOVED — open thclaws and clear the CLI token in
     /// Settings → thClaws.cloud.
@@ -598,6 +755,44 @@ enum ScheduleCmd {
     /// and a brief recent-fires summary across all schedules.
     Status,
 }
+/// Any panic in a tokio task unwinds that task but leaves the runtime — and
+/// the bound port — alive, so systemd `Restart=on-failure` sits on a
+/// never-failing parent and the user has to `kill -9` to get the port back.
+/// Chain the default hook so the traceback still reaches stderr, then abort so
+/// the OS releases the listening socket immediately (#151). Shared by
+/// `--serve` and `--serve --supervisor`, which have the same port to lose.
+#[cfg(feature = "gui")]
+fn install_serve_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let where_ = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".into());
+        let text = format!("panic at {where_}: {payload}");
+        // Kept where a dead stderr cannot swallow it (#210).
+        thclaws_core::util::write_panic_log(&text);
+        if thclaws_core::util::panic_is_print_failure(&payload) {
+            // Our own log write failed, which means the host's pipe is gone.
+            // Reporting it would write to that same pipe and panic again —
+            // a panic inside a panic is an abort, and that is the crash report
+            // users saw on every quit. Leave quietly instead; this agent's work
+            // is done the moment its host is.
+            std::process::exit(0);
+        }
+        default_hook(info);
+        thclaws_core::util::log_line(
+            "\x1b[31m[--serve] panic — aborting so the port is released\x1b[0m",
+        );
+        std::process::abort();
+    }));
+}
 
 /// Hide the console allocated for the Windows console-subsystem binary when
 /// the user is launching the GUI. CLI mode keeps the console attached so
@@ -714,14 +909,34 @@ fn respawn_detached_for_gui_if_needed(cli: &Cli) {
 #[cfg(not(all(windows, feature = "gui")))]
 fn respawn_detached_for_gui_if_needed(_cli: &Cli) {}
 
+/// dev-plan/59: a workspace holding `.thclaws/bots.json` is a v3 host tree.
+/// The layout decides the process shape — see `server::run_supervisor`.
+#[cfg(feature = "gui")]
+fn workspace_is_v3() -> bool {
+    std::env::current_dir()
+        .map(|d| d.join(thclaws_core::bots::CONFIG_REL).exists())
+        .unwrap_or(false)
+}
+
+#[cfg(not(feature = "gui"))]
+fn workspace_is_v3() -> bool {
+    false
+}
+
 #[tokio::main]
 async fn main() {
     // dev-plan/49: if this is the internal `__confine` re-exec (Linux Landlock
     // path), install the ruleset + exec the target here and never return.
     thclaws_core::confine::maybe_handle_confine_subcommand();
+    thclaws_core::office::maybe_handle_fixup_subcommand();
     secrets::load_into_env();
     endpoints::load_into_env();
     load_dotenv();
+    // Co-located AI Server (DGX Spark appliance): if the loopback discovery
+    // endpoint answers, point the `litellm` provider at its gateway. Runs
+    // after the three env layers above so it can only fill in what none of
+    // them set. A no-op (one refused loopback connection) everywhere else.
+    thclaws_core::aiserver::bootstrap().await;
     let _ = Sandbox::init();
 
     // M6.45 / #79-followup: warn if there are additional thclaws
@@ -743,8 +958,23 @@ async fn main() {
         eprintln!("\x1b[31m{}\x1b[0m", e.refuse_message());
         std::process::exit(2);
     }
+    thclaws_core::audit::init();
 
     let cli = Cli::parse();
+    #[cfg(feature = "gui")]
+    if cli.serve {
+        thclaws_core::bots::supervisor::take_handover_from_stdin();
+    }
+
+    // clap's `requires = "serve"` does not fire for a flag: `--serve` has an
+    // implicit `false` default, which counts as present. Without this check
+    // `--supervisor` on its own silently opened the desktop GUI.
+    if cli.supervisor && !cli.serve {
+        eprintln!(
+            "\x1b[31m--supervisor is a mode of --serve; use `thclaws --serve --supervisor`\x1b[0m"
+        );
+        std::process::exit(1);
+    }
 
     // Subcommand short-circuit. `thclaws schedule …` and
     // `thclaws daemon` don't need the bootstrap, don't open a
@@ -807,6 +1037,11 @@ async fn main() {
             std::process::exit(code);
         }
         #[cfg(feature = "gui")]
+        Some(Command::Bots { cmd }) => {
+            let code = run_bots_subcommand(cmd).await;
+            std::process::exit(code);
+        }
+        #[cfg(feature = "gui")]
         Some(Command::Shell { cmd }) => {
             let code = run_shell_subcommand(cmd).await;
             std::process::exit(code);
@@ -820,6 +1055,121 @@ async fn main() {
         || cli.messenger
         || cli.workflow.is_some()
         || cli.team_agent.is_some();
+    // Whether this process still has to be told which folder it is for. A
+    // desktop opened from an icon starts wherever the OS put it — Documents on
+    // Windows, where the Start-menu shortcut sets
+    // `WorkingDirectory="PersonalFolder"`. Nothing may write into that folder
+    // until the picker is answered: `.thclaws/state` alone makes
+    // `looks_like_v2_agent` true, so a bootstrap there turns the user's
+    // Documents into a workspace that the next launch offers to upgrade —
+    // and `is_never_a_workspace` does not cover it, because it guards home
+    // itself, not the folders inside it. A pick carries the answer across a
+    // re-exec in THCLAWS_PICKER_ANSWERED; a CLI / `-p` / `--serve` run chose
+    // its folder by `cd`-ing into it.
+    #[cfg(feature = "gui")]
+    let folder_undecided =
+        thclaws_core::util::folder_undecided(!use_cli && (!cli.serve || cli.gui));
+    #[cfg(not(feature = "gui"))]
+    let folder_undecided = false;
+    // dev-plan/59 §7.8: opening a v2 workspace in the app upgrades it. The
+    // desktop and `--serve` are the surfaces a person is looking at, so the
+    // banner below is seen; `-p` and the adapters are left alone, because a
+    // script that opens a folder must not find it rearranged. A container
+    // never does this on its own — 71 hosted workspaces migrating at once on
+    // an image roll is a separate, rehearsed decision (`THCLAWS_AUTO_MIGRATE`).
+    #[cfg(feature = "gui")]
+    {
+        let opens_desktop = !use_cli && (!cli.serve || cli.gui);
+        let auto_allowed = thclaws_core::bots::migrate::auto_migrate_allowed();
+        // `!folder_undecided`: upgrading a folder is the most destructive
+        // thing a launch does, so it waits for the picker like every other
+        // write. A v2 folder that is picked opens as a host, which re-execs,
+        // and the restarted process — marker set — upgrades it then.
+        if auto_allowed
+            && !use_cli
+            && !cli.multi_tenant
+            && !folder_undecided
+            && (cli.serve || opens_desktop)
+        {
+            if let Ok(cwd) = std::env::current_dir() {
+                use thclaws_core::bots::migrate::AutoOutcome;
+                thclaws_core::util::wait_for_reexec_parent(std::time::Duration::from_secs(15));
+                match thclaws_core::bots::migrate::auto_migrate_if_v2(&cwd) {
+                    AutoOutcome::Migrated(report, moves_git) => {
+                        eprintln!("\x1b[36m[thclaws] This workspace can now hold more than one agent.\x1b[0m");
+                        eprintln!(
+                            "\x1b[36m  Your project — files, sessions{} — is now at {}\x1b[0m",
+                            if moves_git { ", git repository" } else { "" },
+                            report.bot_dir.display()
+                        );
+                        eprintln!("\x1b[36m  Anything holding the old path (an editor window, a script, another clone) needs the new one.\x1b[0m");
+                        // The tree under cwd changed; the sandbox root did not,
+                        // but re-derive it rather than trust that.
+                        let _ = Sandbox::init();
+                    }
+                    AutoOutcome::Busy => eprintln!(
+                        "\x1b[33m[thclaws] another thClaws is upgrading this workspace — opening it as it is for now\x1b[0m"
+                    ),
+                    AutoOutcome::Failed(e) => eprintln!(
+                        "\x1b[33m[thclaws] could not upgrade this workspace ({e}) — opening it as it is\x1b[0m"
+                    ),
+                    AutoOutcome::GaveUp(n, e) => eprintln!(
+                        "\x1b[33m[thclaws] this workspace's upgrade failed {n} times ({e}) — not retrying; close thClaws and run `thclaws bots migrate` here\x1b[0m"
+                    ),
+                    AutoOutcome::AlreadyV3 => {}
+                    AutoOutcome::NotV2 => match thclaws_core::bots::migrate::mint_if_fresh(&cwd) {
+                        Some(Ok(_)) => eprintln!(
+                            "\x1b[36m[thclaws] new workspace — it can hold more than one agent\x1b[0m"
+                        ),
+                        Some(Err(e)) => eprintln!(
+                            "\x1b[33m[thclaws] could not set up this new workspace for agents ({e}) — opening it as a single agent\x1b[0m"
+                        ),
+                        None => {}
+                    },
+                }
+            }
+        }
+    }
+
+    // dev-plan/59: a v3 root holds the host, not an agent. A script or a
+    // person running `-p` / `--cli` there meant the workspace's agent, which
+    // is now `bots[0]` — so go there, the way `agent run` enters an agent
+    // folder, instead of loading the migration tombstone as instructions.
+    #[cfg(feature = "gui")]
+    if use_cli && workspace_is_v3() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let target = thclaws_core::bots::BotsConfig::load(&cwd)
+            .ok()
+            .and_then(|c| {
+                c.bots
+                    .first()
+                    .map(|b| thclaws_core::bots::bot_dir(&cwd, &b.slug))
+            });
+        match target {
+            Some(dir) if dir.is_dir() => {
+                // dev-plan/61: the agent's folder becomes the cwd for its
+                // settings and sessions, but its files are the workspace's.
+                // Set before `Sandbox::init` below reads it.
+                std::env::set_var("THCLAWS_WORKSPACE_ROOT", &cwd);
+                if let Err(e) = std::env::set_current_dir(&dir) {
+                    eprintln!("\x1b[31mcannot enter {}: {e}\x1b[0m", dir.display());
+                    std::process::exit(1);
+                }
+                // Same re-init `run_on` does after a gui-shell chdir: the
+                // sandbox root and the project `.env` both follow cwd.
+                let _ = Sandbox::init();
+                load_dotenv();
+                eprintln!(
+                    "\x1b[2m[thclaws] workspace host — running in {}\x1b[0m",
+                    dir.display()
+                );
+            }
+            _ => {
+                eprintln!("\x1b[31mThis directory is a workspace host and its default agent is missing; cd into .thclaws/bots/<slug> and run again.\x1b[0m");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Issue #109: on Windows, respawn detached so cmd.exe / PowerShell
     // return the prompt instead of waiting on the GUI window. Runs
@@ -827,19 +1177,23 @@ async fn main() {
     // the doomed parent. See `respawn_detached_for_gui_if_needed`.
     respawn_detached_for_gui_if_needed(&cli);
 
-    // Workspace layout migration (v1 flat → v2 `state/`): relocate any
-    // legacy runtime dirs under `.thclaws/state/` and seed authored
-    // workflows. Runs BEFORE the default-settings bootstrap so a legacy
-    // workspace (runtime dirs, no settings.json) is detected as legacy
-    // rather than freshly stamped v2. No-op on already-migrated or
-    // multiuser workspaces.
-    thclaws_core::config::ProjectConfig::migrate_workspace_if_needed();
+    // Held back until a folder is chosen — see `folder_undecided` above.
+    // `set_cwd` runs both of these against the folder the user picks.
+    if !folder_undecided {
+        // Workspace layout migration (v1 flat → v2 `state/`): relocate any
+        // legacy runtime dirs under `.thclaws/state/` and seed authored
+        // workflows. Runs BEFORE the default-settings bootstrap so a legacy
+        // workspace (runtime dirs, no settings.json) is detected as legacy
+        // rather than freshly stamped v2. No-op on already-migrated or
+        // multiuser workspaces.
+        thclaws_core::config::ProjectConfig::migrate_workspace_if_needed();
 
-    // First-run bootstrap: drop a `.thclaws/settings.json` with model +
-    // permissions defaults into the project so users get a working
-    // config the first time they `cd` in. Skipped if a config already
-    // exists or if a Claude Code `.claude/settings.json` is present.
-    thclaws_core::config::ProjectConfig::ensure_default_exists();
+        // First-run bootstrap: drop a `.thclaws/settings.json` with model +
+        // permissions defaults into the project so users get a working
+        // config the first time they `cd` in. Skipped if a config already
+        // exists or if a Claude Code `.claude/settings.json` is present.
+        thclaws_core::config::ProjectConfig::ensure_default_exists();
+    }
 
     // Wire up `--set-model` / `--model` before any AppConfig::load runs.
     // `--set-model` persists to `.thclaws/settings.json` (refusing to
@@ -872,7 +1226,21 @@ async fn main() {
     // `--print` (short-lived, would add subprocess noise to a 5s
     // run) and when the user passes `--no-scheduler`. The task
     // ends when the process exits.
-    if !cli.print && !cli.no_scheduler {
+    //
+    // dev-plan/59: also skipped when this process is a host. Firing a job is
+    // running an agent, which the host does not do — and each bot runs its
+    // own scheduler over its own HOME, so a host scheduler would fire the
+    // USER-level schedules a second time, in whatever cwd they named. The
+    // check is on what the process IS, not on the flag: `--serve` and the
+    // desktop both become hosts by detecting the layout.
+    // Same shape as `respawn_detached_for_gui_if_needed`: the desktop window
+    // is what runs when no CLI-ish mode was asked for.
+    // dev-plan/60 G1: the scheduler belongs to whichever process owns the
+    // real HOME — a desktop window, a plain --serve, or a workspace host. The
+    // host used to skip it and leave it to its agents, whose HOME is their own
+    // folder; nothing then read the user's schedules at all.
+    let supervised_child = std::env::var("THCLAWS_SUPERVISED").ok().as_deref() == Some("1");
+    if schedule::in_process_scheduler_wanted(cli.print, cli.no_scheduler, supervised_child) {
         match std::env::current_exe() {
             Ok(binary) => {
                 schedule::spawn_scheduler_task(binary);
@@ -887,18 +1255,18 @@ async fn main() {
     // servers that need to reach the user's authenticated LLM provider
     // (e.g. thclaws-gamedev-mcp's HTTP-transport server forwarding game
     // AI moves). Binds 127.0.0.1:18443 by default (override with
-    // $THCLAWS_LOOPBACK_PORT) with `THCLAWS_API_TOKEN=disable-auth` so
-    // the out-of-process server doesn't need to discover a per-launch
-    // token. Skipped under `--print` (short-lived runs don't host MCP
-    // widgets) and `--serve` (that path already mounts /v1 on the
-    // user's chosen bind; a parallel loopback would double-bind on
-    // operators who pick 18443 for serve, and serve users know their
-    // own URL already). Bind failures are logged + ignored — MCP-Apps
-    // widgets that don't need the bridge keep working without it.
+    // $THCLAWS_LOOPBACK_PORT) behind a per-launch bearer, exported as
+    // `THCLAWS_API_TOKEN` + `THCLAWS_LOOPBACK_URL` before anything below
+    // spawns a child (MCP servers, the v3 host's agents), and written to
+    // `~/.config/<app>/loopback.json` for clients we did not spawn. Not
+    // started under `allow_serve: false`. Skipped under `--print`
+    // (short-lived runs don't host MCP widgets) and `--serve` (that path
+    // already mounts /v1 on the user's chosen bind). Failures are logged
+    // + ignored — MCP-Apps widgets that don't need the bridge keep working.
     if !cli.print && !cli.serve {
         if let Err(e) = thclaws_core::api_v1::spawn_loopback().await {
             eprintln!(
-                "\x1b[33m[api_v1] loopback listener failed to bind: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT to pick a free port\x1b[0m"
+                "\x1b[33m[api_v1] loopback listener not started: {e} — out-of-process MCP-Apps tools relying on the /v1 bridge (e.g. GamedevAiMove) won't be reachable; set THCLAWS_LOOPBACK_PORT if the port is taken\x1b[0m"
             );
         }
     }
@@ -922,6 +1290,34 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            // dev-plan/59 Step 3: the host is a different process shape,
+            // not a flag on the old one — it never builds a ServeConfig,
+            // never spawns a shared session, and serves only the bot
+            // surface. Dispatched before any of the agent-side resolution
+            // below so none of it runs in a supervisor.
+            // dev-plan/59 Step 4: the LAYOUT decides the process shape, not a
+            // flag. A workspace holding `.thclaws/bots.json` is a v3 host, and
+            // serving it as a project would start the agent on the host's own
+            // tree. Detecting it here is what makes the cloud runner template
+            // need no change at all: a migrated workspace becomes a host on
+            // its next start, on desktop and in a pod alike.
+            if cli.supervisor || workspace_is_v3() {
+                // A host has no per-user sessions to route; a multiuser pod
+                // is a v2 shape. Refuse rather than silently drop the flag.
+                if cli.multi_tenant {
+                    eprintln!(
+                        "\x1b[31m--multiuser cannot be combined with a workspace that holds more than one agent\x1b[0m"
+                    );
+                    std::process::exit(1);
+                }
+                install_serve_panic_hook();
+                let bind = std::net::SocketAddr::new(bind_ip, cli.port);
+                if let Err(e) = thclaws_core::server::run_supervisor(bind).await {
+                    eprintln!("\n\x1b[31mhost error: {e}\x1b[0m");
+                    std::process::exit(1);
+                }
+                return;
+            }
             // dev-plan/33 Tier 2 Mode B + dev-plan/39 Tier 1: resolve
             // the bound shell from (a) explicit --gui-shell flag,
             // (b) settings.json::guiShell.serveDefault, (c)
@@ -932,11 +1328,23 @@ async fn main() {
                     .and_then(|s| s.serve_default().map(str::to_string))
             });
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let resolved_shell_id = thclaws_core::gui_shell::resolve_default_shell(
-                cli.gui_shell.as_deref(),
-                settings_default.as_deref(),
-                &cwd,
-            );
+            // dev-plan/59: a bot under a workspace host always serves the
+            // full router. Its window or tab is the host's, which needs
+            // `/ws`; a bound-shell router 404s everything but the shell, so
+            // a bot whose settings name a default shell (`guiShell:
+            // "voxel-craft"`) never took a session, and the desktop opened
+            // on "couldn't reach its backend". The shell still opens — in
+            // the UI tab, through `tabDefault`, as it does on the desktop.
+            let supervised = std::env::var("THCLAWS_SUPERVISED").ok().as_deref() == Some("1");
+            let resolved_shell_id = if supervised {
+                None
+            } else {
+                thclaws_core::gui_shell::resolve_default_shell(
+                    cli.gui_shell.as_deref(),
+                    settings_default.as_deref(),
+                    &cwd,
+                )
+            };
             let gui_shell_mode =
                 resolved_shell_id.map(|shell_id| thclaws_core::server::ShellServeMode {
                     shell_id,
@@ -1008,20 +1416,7 @@ async fn main() {
                 thclaws_core::gui::run_gui_with_serve(serve_config);
                 return;
             }
-            // --serve panic hook: any panic in a tokio task unwinds
-            // that task but leaves the runtime (and the bound port)
-            // alive — systemd `Restart=on-failure` then sits on a
-            // never-failing parent and the user has to `kill -9` to
-            // recover the port. Chain the default hook so the
-            // traceback still hits stderr, then abort() so the OS
-            // releases the listening socket immediately and systemd
-            // can restart on a clean port (#151).
-            let default_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                default_hook(info);
-                eprintln!("\x1b[31m[--serve] panic — aborting so the port is released\x1b[0m");
-                std::process::abort();
-            }));
+            install_serve_panic_hook();
             if let Err(e) = thclaws_core::server::run(serve_config).await {
                 eprintln!("\n\x1b[31mserve error: {e}\x1b[0m");
                 std::process::exit(1);
@@ -1041,7 +1436,54 @@ async fn main() {
         #[cfg(feature = "gui")]
         {
             detach_console_for_gui();
-            thclaws_core::gui::run_gui();
+            // The desktop window is the one surface whose stderr genuinely
+            // has no reader: double-clicked, it is wired to nothing, and
+            // every `[research] …` line the engine writes about what it is
+            // doing is discarded. Keep it. Only here — `--cli`, `-p` and
+            // `--serve` all have someone listening, and a supervised
+            // `--serve` child in particular is read by this very process,
+            // which relays it prefixed and keeps a tail to explain a child
+            // that dies before it serves. Redirecting there would take that
+            // away; redirecting here captures it, relayed lines included.
+            thclaws_core::util::redirect_stderr_to_log();
+            // dev-plan/59 §7.6 step 2: in a v3 workspace the supervisor runs
+            // alongside the window, which is still the window that shipped —
+            // same protocol, same IPC bridge, same untouched bundle. Nothing
+            // about the page changes yet; this only proves the children can
+            // come up without disturbing it.
+            if workspace_is_v3() {
+                let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("\x1b[31m[host] cannot bind a loopback port: {e}\x1b[0m");
+                        std::process::exit(1);
+                    }
+                };
+                let addr = match listener.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("\x1b[31m[host] listener has no address: {e}\x1b[0m");
+                        std::process::exit(1);
+                    }
+                };
+                let token = thclaws_core::bots::supervisor::mint_token();
+                // In-process, not the env: a child inherits the env at exec,
+                // where any same-user process can read it back.
+                thclaws_core::api_v1::guard::set_serve_token(Some(token.clone()));
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let default_bot = thclaws_core::bots::BotsConfig::load(&cwd)
+                    .ok()
+                    .and_then(|c| c.bots.first().map(|b| b.slug.clone()))
+                    .unwrap_or_else(|| "main".to_string());
+                tokio::spawn(async move {
+                    if let Err(e) = thclaws_core::server::run_supervisor_on(listener).await {
+                        eprintln!("\n\x1b[31mhost error: {e}\x1b[0m");
+                    }
+                });
+                thclaws_core::gui::run_gui_host(addr, &token, &default_bot);
+            } else {
+                thclaws_core::gui::run_gui();
+            }
             return;
         }
         #[cfg(not(feature = "gui"))]
@@ -1070,8 +1512,37 @@ async fn main() {
     if let Some(ref mode) = cli.permission_mode {
         config.permissions = mode.clone();
     }
+    // Re-apply after the CLI flags above: a policy a `--permission-mode`
+    // flag could climb over would not be a policy.
+    config.apply_runtime_policy();
     if let Some(ref sp) = cli.system_prompt {
         config.system_prompt = sp.clone();
+    }
+    if let Some(ref path) = cli.system_prompt_file {
+        let stdin_twice = path.as_os_str() == "-"
+            && cli
+                .prompt_file
+                .as_ref()
+                .is_some_and(|p| p.as_os_str() == "-");
+        if stdin_twice {
+            eprintln!(
+                "\x1b[31m--prompt-file and --system-prompt-file can't both read stdin\x1b[0m"
+            );
+            std::process::exit(1);
+        }
+        match read_text_arg(path) {
+            Ok(sp) => config.system_prompt = sp,
+            Err(e) => {
+                eprintln!(
+                    "\x1b[31m--system-prompt-file {}: {e}\x1b[0m",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    if cli.bare {
+        std::env::set_var("THCLAWS_BARE", "1");
     }
     if let Some(ref tools) = cli.allowed_tools {
         config.allowed_tools = Some(tools.split(',').map(|s| s.trim().to_string()).collect());
@@ -1084,6 +1555,9 @@ async fn main() {
     }
     if let Some(n) = cli.max_iterations {
         config.max_iterations = n;
+    }
+    if let Some(n) = cli.max_tokens {
+        config.max_tokens = n;
     }
     if let Some(ref agent_name) = cli.team_agent {
         let team_dir = cli.team_dir.as_deref().unwrap_or(".thclaws/state/team");
@@ -1117,18 +1591,49 @@ async fn main() {
             std::process::exit(1);
         }
     } else if cli.print {
-        let prompt = cli.prompt.join(" ");
+        let prompt = match &cli.prompt_file {
+            Some(path) if !cli.prompt.is_empty() => {
+                eprintln!(
+                    "\x1b[31m--prompt-file {} and a positional prompt: pick one\x1b[0m",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+            Some(path) => match read_text_arg(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("\x1b[31m--prompt-file {}: {e}\x1b[0m", path.display());
+                    std::process::exit(1);
+                }
+            },
+            None => cli.prompt.join(" "),
+        };
         if prompt.is_empty() {
             eprintln!("\x1b[31m--print requires a prompt argument\x1b[0m");
             std::process::exit(1);
         }
-        if let Err(e) =
-            thclaws_core::repl::run_print_mode_with(config, &prompt, cli.verbose, !cli.no_session)
-                .await
-        {
-            eprintln!("\n\x1b[31merror: {e}\x1b[0m");
-            std::process::exit(1);
+        let opts = thclaws_core::repl::PrintOptions {
+            verbose: cli.verbose,
+            save_session: !cli.no_session,
+            json: cli.output_format == "json",
+            timeout: cli.timeout.map(std::time::Duration::from_secs),
+            temperature: cli.temperature,
+            top_p: cli.top_p,
+            seed: cli.seed,
+            request_log: cli.request_log.clone(),
+        };
+        let code = match thclaws_core::repl::run_print_mode_opts(config, &prompt, opts).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("\n\x1b[31merror: {e}\x1b[0m");
+                std::process::exit(1);
+            }
+        };
+        if code != 0 {
+            thclaws_core::audit::shutdown();
+            std::process::exit(code);
         }
+        thclaws_core::audit::shutdown();
     } else {
         if let Err(e) = run_repl(config).await {
             eprintln!("\n\x1b[31merror: {e}\x1b[0m");
@@ -1243,6 +1748,357 @@ fn run_messenger_subcommand(cmd: MessengerCmd) -> i32 {
                  Run `thclaws messenger status` to confirm the binding is detected."
             );
             0
+        }
+    }
+}
+#[cfg(feature = "gui")]
+async fn run_bots_subcommand(cmd: BotsCmd) -> i32 {
+    use thclaws_core::bots::migrate;
+
+    let resolve = |p: Option<String>| -> std::path::PathBuf {
+        p.map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
+    };
+
+    match cmd {
+        BotsCmd::Status { path } => {
+            let ws = resolve(path);
+            match migrate::plan(&ws) {
+                Ok(p) => {
+                    println!("workspace  {}", p.workspace.display());
+                    match &p.status {
+                        migrate::Status::AlreadyV3 => {
+                            println!("layout     multiple agents (v3 or later)");
+                            if let Some((slug, _)) = migrate::nested_bot(&ws) {
+                                println!(
+                                    "nested     agent '{slug}' runs a level below this shelf — \
+                                     an older migration ran twice. It is followed, so nothing \
+                                     is missing; `thclaws bots unnest` flattens it"
+                                );
+                            }
+                        }
+                        migrate::Status::Migrate => println!(
+                            "layout     v2 (single agent) — `thclaws bots migrate` moves it to v3"
+                        ),
+                        migrate::Status::Resume(phase) => {
+                            println!(
+                                "layout     MIGRATION INTERRUPTED at '{phase:?}' — re-run `thclaws bots migrate` to finish it"
+                            );
+                            if let Some((n, e)) = migrate::stuck_migration(&ws) {
+                                println!(
+                                    "attempts   {n} failed, last: {e} — opening the workspace no longer retries it"
+                                );
+                            }
+                        }
+                    }
+                    match thclaws_core::bots::BotsConfig::load(&ws) {
+                        Ok(cfg) => {
+                            for b in &cfg.bots {
+                                println!("agent      {} ({})", b.slug, b.display_name());
+                            }
+                        }
+                        Err(_) => println!("agents     none"),
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    1
+                }
+            }
+        }
+        BotsCmd::Add {
+            slug,
+            version,
+            force,
+            path,
+        } => {
+            let ws = resolve(path);
+            // `main` is already on a runtime — `block_on` here panicked with
+            // "Cannot start a runtime from within a runtime".
+            match thclaws_core::bots::install::install(&ws, &slug, version.as_deref(), force).await
+            {
+                Ok(done) => {
+                    for line in &done.lines {
+                        println!("{line}");
+                    }
+                    println!(
+                        "\n\x1b[32m✓\x1b[0m {} at {}",
+                        if done.newly_registered {
+                            "installed"
+                        } else {
+                            "updated"
+                        },
+                        done.dir.display()
+                    );
+                    if done.newly_registered {
+                        println!("  restart the host to start it: thclaws --serve");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    1
+                }
+            }
+        }
+        BotsCmd::Remove { slug, purge, path } => {
+            let ws = resolve(path);
+            match thclaws_core::bots::install::deregister(&ws, &slug, purge) {
+                Ok(true) => {
+                    println!(
+                        "✓ removed '{slug}'{}",
+                        if purge {
+                            " and deleted its folder"
+                        } else {
+                            " — its folder is still on disk"
+                        }
+                    );
+                    0
+                }
+                Ok(false) => {
+                    eprintln!("no agent '{slug}' in this workspace");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    1
+                }
+            }
+        }
+        BotsCmd::Migrate { dry_run, yes, path } => {
+            let ws = resolve(path);
+            let plan = match migrate::plan(&ws) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    return 1;
+                }
+            };
+            if plan.is_noop() {
+                println!(
+                    "{} is already on the v3 layout — nothing to do.",
+                    ws.display()
+                );
+                return 0;
+            }
+
+            println!("\n\x1b[1mthClaws workspace migration — v2 → v3\x1b[0m\n");
+            println!("  workspace  {}", plan.workspace.display());
+            println!(
+                "  becomes    {}",
+                plan.workspace.join(".thclaws/bots/main").display()
+            );
+            if let migrate::Status::Resume(phase) = &plan.status {
+                println!("  resuming   an interrupted migration, from '{phase:?}'");
+            }
+            println!("\n  moves into the agent folder ({}):", plan.moves.len());
+            for chunk in plan.moves.chunks(4) {
+                println!("    {}", chunk.join("  "));
+            }
+            if !plan.keeps.is_empty() {
+                println!("\n  stays at the root: {}", plan.keeps.join("  "));
+            }
+            if !plan.schedules.is_empty() {
+                println!(
+                    "\n  schedules rewritten to the new path: {}",
+                    plan.schedules.join(", ")
+                );
+            }
+            if plan.moves_git {
+                println!("\n\x1b[33m  Your git repository moves with everything else.\x1b[0m");
+                println!("  Anything holding the old path — an editor window, CI, another");
+                println!("  clone — will need the new one.");
+            }
+            if dry_run {
+                println!("\n(dry run — nothing was moved)");
+                return 0;
+            }
+            // There is no per-workspace lock on a running engine, so this is
+            // the only thing standing between a migration and a `--serve`
+            // holding the tree it is about to move.
+            println!(
+                "\n\x1b[33m  Close any thClaws window, `--serve`, or agent run on this\x1b[0m"
+            );
+            println!("\x1b[33m  workspace before continuing — nothing here can detect one.\x1b[0m");
+            if !yes {
+                print!("\nType `yes` to continue: ");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    println!("cancelled — nothing was moved.");
+                    return 1;
+                }
+            }
+            match migrate::apply(&plan) {
+                Ok(report) => {
+                    println!("\n\x1b[32m✓ migrated\x1b[0m");
+                    println!("  {} entries moved", report.moved);
+                    println!("  your project is now at {}", report.bot_dir.display());
+                    if report.minted_identity {
+                        println!("  minted an agent identity for it (needed to publish)");
+                    }
+                    if !report.rewritten_schedules.is_empty() {
+                        println!(
+                            "  rewrote {} schedule(s): {}",
+                            report.rewritten_schedules.len(),
+                            report.rewritten_schedules.join(", ")
+                        );
+                    }
+                    // `--serve` detects `.thclaws/bots.json` on its own now, so the
+                    // flag is not part of the instruction.
+                    println!("\n  open it with:  thclaws --serve");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("\n\x1b[31mmigration failed: {e}\x1b[0m");
+                    eprintln!("The workspace is mid-migration and safe to resume — run the same");
+                    eprintln!("command again once the cause is fixed.");
+                    1
+                }
+            }
+        }
+        BotsCmd::FixPaths { dry_run, path } => {
+            let ws = resolve(path);
+            let cfg = match thclaws_core::bots::BotsConfig::load(&ws) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[31m{} has no agents to repair: {e}\x1b[0m",
+                        ws.display()
+                    );
+                    return 1;
+                }
+            };
+            println!("workspace  {}", ws.display());
+            let mut total = 0usize;
+            for def in &cfg.bots {
+                let dir = thclaws_core::bots::bot_dir(&ws, &def.slug);
+                match thclaws_core::bots::agent_paths::fix(&dir, dry_run) {
+                    Ok(r) => {
+                        total += r.commands + r.literals;
+                        println!(
+                            "{}      {}{} file(s): {} command(s), {} path(s)",
+                            def.slug,
+                            if dry_run { "would change " } else { "" },
+                            r.files,
+                            r.commands,
+                            r.literals
+                        );
+                        for skipped in &r.skipped {
+                            println!("           left alone (no import block): {skipped}");
+                        }
+                    }
+                    Err(e) => eprintln!("\x1b[31m{}: {e}\x1b[0m", def.slug),
+                }
+            }
+            if total == 0 {
+                println!("nothing to change — these agents already find their own files");
+            } else if !dry_run {
+                println!("\n\x1b[33m  Restart thClaws on this workspace to pick it up.\x1b[0m");
+            }
+            0
+        }
+        BotsCmd::Unnest { yes, path } => {
+            let ws = resolve(path);
+            let Some((slug, dir)) = migrate::nested_bot(&ws) else {
+                eprintln!(
+                    "\x1b[31m{} is not a doubly-migrated workspace — nothing to un-nest\x1b[0m",
+                    ws.display()
+                );
+                return 1;
+            };
+            println!("workspace  {}", ws.display());
+            println!(
+                "nested     {} (agent '{slug}' is a workspace of its own)",
+                dir.display()
+            );
+            println!(
+                "action     promote it to the root; the bare outer host is kept as {}",
+                migrate::NESTED_BACKUP
+            );
+            println!(
+                "\n\x1b[33m  Close any thClaws window or `--serve` on this workspace first.\x1b[0m"
+            );
+            if !yes {
+                print!("\nType `yes` to continue: ");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    println!("cancelled — nothing was moved.");
+                    return 1;
+                }
+            }
+            match migrate::unnest(&ws) {
+                Ok(r) => {
+                    println!("moved      {} entries to the root", r.moved);
+                    println!("kept       {}", r.host_backup.display());
+                    if !r.rewritten_schedules.is_empty() {
+                        println!("schedules  {}", r.rewritten_schedules.join(", "));
+                    }
+                    // The layout is fixed; the agent's own paths are not. An
+                    // agent installed before agents learned $THCLAWS_AGENT_DIR
+                    // still looks for its state at the workspace root, and it
+                    // reports that as an empty project rather than an error —
+                    // "No book yet" for a book that is right there.
+                    println!(
+                        "\n\x1b[33m  The layout is fixed. If '{slug}' still shows nothing, it \
+                         was installed before agents learned to find their own files — \
+                         `thclaws bots fix-paths` repairs it, or get the agent again.\x1b[0m"
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m{e}\x1b[0m");
+                    1
+                }
+            }
+        }
+        BotsCmd::Unmigrate { yes, path } => {
+            let ws = resolve(path);
+            println!("\n\x1b[1mthClaws workspace — back to a single agent (v3 → v2)\x1b[0m\n");
+            println!("  workspace  {}", ws.display());
+            println!(
+                "  moves      {} back to the root",
+                ws.join(".thclaws/bots/main").display()
+            );
+            println!(
+                "  keeps      the host's .thclaws/ at {}",
+                ws.join(migrate::HOST_BACKUP).display()
+            );
+            println!(
+                "\n\x1b[33m  Close any thClaws window or `--serve` on this workspace first.\x1b[0m"
+            );
+            if !yes {
+                print!("\nType `yes` to continue: ");
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    println!("cancelled — nothing was moved.");
+                    return 1;
+                }
+            }
+            match migrate::unmigrate(&ws) {
+                Ok(report) => {
+                    println!("\n\x1b[32m✓ back to a single agent\x1b[0m");
+                    println!("  {} entries moved back to the root", report.moved);
+                    if !report.rewritten_schedules.is_empty() {
+                        println!("  rewrote {} schedule(s)", report.rewritten_schedules.len());
+                    }
+                    println!(
+                        "  the host's old tree is at {} and can be deleted",
+                        report.host_backup.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("\n\x1b[31m{e}\x1b[0m");
+                    1
+                }
+            }
         }
     }
 }
@@ -1383,6 +2239,22 @@ async fn run_agent_subcommand(cmd: AgentCmd) -> i32 {
 }
 
 async fn run_cloud_subcommand(cmd: CloudCmd, _cloud_url: Option<String>) -> i32 {
+    if let CloudCmd::Login { browser: true, .. } = cmd {
+        let settings = thclaws_core::config::ProjectConfig::load().unwrap_or_default();
+        let url =
+            thclaws_core::cloud::resolve_cloud_url(_cloud_url.as_deref(), settings.cloud.as_ref());
+        eprintln!("Signing in to {url} in your browser…");
+        return match thclaws_core::cloud::browser_login::login(&url).await {
+            Ok(()) => {
+                eprintln!("✓ signed in — token stored for this machine");
+                0
+            }
+            Err(e) => {
+                eprintln!("✗ {e}");
+                1
+            }
+        };
+    }
     // Every `thclaws cloud …` subcommand now redirects to the
     // in-session slash equivalent (or the GUI Settings panel for
     // login/logout). The clap subcommand structure stays so users
@@ -1394,12 +2266,36 @@ async fn run_cloud_subcommand(cmd: CloudCmd, _cloud_url: Option<String>) -> i32 
         // panel (and the equivalent IPC `cloud_config_set` for
         // headless). Same reason as publish/get below: no token
         // through shell argv or env.
-        CloudCmd::Login { .. } => Err("`thclaws cloud login` was removed. Open thclaws, go to \
+        CloudCmd::Login { .. } => Err("`thclaws cloud login --token` was removed — use \
+                 `thclaws cloud login --browser`, or open thclaws, go to \
                  Settings → thClaws.cloud, paste your CLI token from the \
                  dashboard (https://thclaws.cloud/dashboard). The token \
                  is stored in the OS keychain and used via the \
                  Authorization header — never through shell argv."
             .to_string()),
+        // An org-gateway build signs out of its organisation's cloud: revoke
+        // the token server-side, then forget it.
+        CloudCmd::Logout if thclaws_core::policy::thclaws_cloud_url().is_some() => {
+            let url = thclaws_core::policy::thclaws_cloud_url().unwrap_or_default();
+            match thclaws_core::cloud::browser_login::sign_out(&url).await {
+                Ok(thclaws_core::cloud::browser_login::SignOut::Revoked) => {
+                    eprintln!("✓ signed out of {url}");
+                    Ok(())
+                }
+                Ok(thclaws_core::cloud::browser_login::SignOut::NotSignedIn) => {
+                    eprintln!("not signed in to {url}");
+                    Ok(())
+                }
+                Ok(thclaws_core::cloud::browser_login::SignOut::LocalOnly(why)) => {
+                    eprintln!(
+                        "✓ signed out on this machine — but not revoked on the server ({why}); \
+                         the sign-in stays valid until it expires or an admin revokes it"
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
         CloudCmd::Logout => Err("`thclaws cloud logout` was removed. Open thclaws, go to \
                  Settings → thClaws.cloud, click the clear button next to \
                  the CLI token field."
@@ -1917,5 +2813,16 @@ async fn run_shell_subcommand(cmd: ShellCmd) -> i32 {
                 }
             }
         }
+    }
+}
+
+/// A `--…-file` argument: the file's text, or stdin for "-".
+fn read_text_arg(path: &std::path::Path) -> std::io::Result<String> {
+    if path.as_os_str() == "-" {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path)
     }
 }

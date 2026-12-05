@@ -68,6 +68,7 @@ pub async fn dispatch(
             }
         }
         SlashCommand::Version => emit(events_tx, crate::version::one_line()),
+        SlashCommand::Logs { panic, lines } => emit(events_tx, crate::util::tail_log(panic, lines)),
         SlashCommand::Cwd => {
             let cwd = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -205,9 +206,28 @@ pub async fn dispatch(
                 "tasks are maintained by the agent's `Task` tool during a turn; ask the agent to list them.".into(),
             );
         }
+        SlashCommand::Todo { clear } => {
+            // clear_todos broadcasts the empty list, so the sidebar empties too.
+            let root = std::env::current_dir().unwrap_or_default();
+            let text = if clear {
+                crate::tools::todo::clear_todos(&root);
+                "todos cleared".to_string()
+            } else {
+                crate::tools::todo::render_todos(&crate::tools::todo::read_todos_from_disk(&root))
+            };
+            emit(events_tx, text);
+        }
         SlashCommand::Usage => {
-            let tracker =
-                crate::usage::UsageTracker::new(crate::usage::UsageTracker::default_path());
+            // A multiuser pod books each member's turns under their own
+            // usage dir; the default path is the pod's, which they never
+            // write.
+            let tracker = crate::usage::UsageTracker::new(
+                state
+                    .session_roots
+                    .as_ref()
+                    .map(|r| r.usage_dir.clone())
+                    .unwrap_or_else(crate::usage::UsageTracker::default_path),
+            );
             emit(events_tx, tracker.summary());
         }
         SlashCommand::Doctor { fix } => {
@@ -226,6 +246,28 @@ pub async fn dispatch(
             use crate::providers::ProviderTier;
             let current = state.config.detect_provider_kind().ok();
             let mut out = String::from("Providers:\n");
+            if crate::shared::gateway_providers_locked() {
+                out.push_str("\nAvailable on this deployment (through its gateway):\n");
+                let hint = crate::providers::locked_sign_in_hint();
+                if let Some(h) = &hint {
+                    out.push_str(&format!("  {h}\n"));
+                }
+                let kinds = if hint.is_some() {
+                    crate::providers::locked_offered_providers()
+                } else {
+                    crate::providers::locked_install_providers(&state.config)
+                };
+                for kind in kinds {
+                    let marker = if Some(kind) == current { "*" } else { " " };
+                    out.push_str(&format!(
+                        "  {marker} {:<12} → {}\n",
+                        kind.name(),
+                        kind.default_model(),
+                    ));
+                }
+                emit(events_tx, out);
+                return;
+            }
             let mut last_tier: Option<ProviderTier> = None;
             for kind in crate::providers::ProviderKind::display_ordered() {
                 let tier = kind.tier();
@@ -383,43 +425,54 @@ pub async fn dispatch(
                 rows.retain(|(_, e)| e.input_per_mtok.is_some() && e.output_per_mtok.is_some());
             }
 
-            // Ollama is per-machine, so the catalogue alone can't know what
-            // the user has pulled — hit `/api/tags` too and union any new
-            // ids (without context until `/model <id>` auto-scans them).
+            // Providers whose endpoint the USER points at can't be known
+            // from a shipped catalogue: Ollama is per-machine (`/api/tags`
+            // lists what's pulled), and `openai-compat` is whatever sits at
+            // `OPENAI_COMPAT_BASE_URL` — a vLLM box, LiteLLM, an internal
+            // proxy. Ask the endpoint itself and render exactly what it
+            // reports; the CLI has always done this, the GUI listed the
+            // catalogue alone and so showed openai-compat users nothing.
             let is_ollama = matches!(
                 kind,
                 crate::providers::ProviderKind::Ollama
                     | crate::providers::ProviderKind::OllamaAnthropic,
             );
+            // LiteLLM / vLLM / llama.cpp / LMStudio / openai-compat are the
+            // same case: the routable ids are the operator's own aliases, so
+            // the catalogue can never carry them.
+            let asks_endpoint = kind.lists_from_endpoint();
             let mut live_note: Option<String> = None;
-            if is_ollama {
+            let mut live_count = 0usize;
+            if asks_endpoint {
                 if let Ok(p) = crate::repl::build_provider(&state.config) {
                     match p.list_models().await {
                         Ok(live) => {
-                            let have: std::collections::HashSet<String> =
-                                rows.iter().map(|(id, _)| id.clone()).collect();
+                            // The endpoint owns the list: what it reports IS
+                            // the set. Catalogue rows only join back in as
+                            // metadata for the ids it confirms — otherwise a
+                            // context window cached by an earlier `/model`
+                            // switch (`upsert_cache_entry`) keeps advertising
+                            // a model the proxy has since stopped serving.
+                            let meta: std::collections::HashMap<String, _> =
+                                rows.drain(..).collect();
+                            live_count = live.len();
                             for m in live {
-                                if !have.contains(&m.id) {
-                                    rows.push((
-                                        m.id,
-                                        crate::model_catalogue::ModelEntry {
-                                            context: None,
-                                            max_output: None,
-                                            source: None,
-                                            verified_at: None,
-                                            free: None,
-                                            chat: None,
-                                            ..Default::default()
-                                        },
-                                    ));
-                                }
+                                let entry = meta.get(&m.id).cloned().unwrap_or_default();
+                                rows.push((m.id, entry));
                             }
                             rows.sort_by(|a, b| a.0.cmp(&b.0));
                         }
                         Err(e) => {
-                            live_note = Some(format!(
-                                "(could not reach Ollama /api/tags: {e}; showing catalogue only)"
-                            ));
+                            // An endpoint that isn't OpenAI-shaped answers
+                            // with an HTML error page; pasting the whole
+                            // thing into the chat buries the one line that
+                            // matters.
+                            let why = one_line(&e.to_string(), 160);
+                            live_note = Some(if is_ollama {
+                                format!("(could not reach Ollama /api/tags: {why}; showing catalogue only)")
+                            } else {
+                                format!("(could not list models from your endpoint: {why}; showing catalogue only)")
+                            });
                         }
                     }
                 }
@@ -432,6 +485,23 @@ pub async fn dispatch(
                         "no free OpenRouter models in the catalogue. Turn off 'Free only' in Settings or run /models refresh."
                             .to_string(),
                     );
+                } else if asks_endpoint {
+                    // Nothing catalogued AND the endpoint gave us nothing —
+                    // for a user-pointed provider that's an endpoint problem,
+                    // not a stale catalogue, so don't send them to `refresh`.
+                    let base = crate::providers::endpoint_hint(kind);
+                    emit(
+                        events_tx,
+                        format!(
+                            "no models available from {}{}. {}",
+                            base,
+                            live_note
+                                .as_deref()
+                                .map(|n| format!(" {n}"))
+                                .unwrap_or_default(),
+                            "Check the endpoint is up and serves GET /models."
+                        ),
+                    );
                 } else {
                     emit(
                         events_tx,
@@ -441,10 +511,21 @@ pub async fn dispatch(
                 return;
             }
 
+            // Name the source honestly: openai-compat has no catalogue rows
+            // at all, so "from catalogue + N live" would credit a list that
+            // contributed nothing.
+            let catalogued = rows.len().saturating_sub(live_count);
+            let source = match (catalogued, live_count) {
+                (0, n) if n > 0 && is_ollama => "from /api/tags".to_string(),
+                (0, n) if n > 0 => "live from your endpoint".to_string(),
+                (_, n) if n > 0 && is_ollama => "from catalogue + /api/tags".to_string(),
+                (_, n) if n > 0 => format!("from catalogue + {n} live from your endpoint"),
+                _ => "from catalogue".to_string(),
+            };
             let mut out = format!(
-                "models — {provider_name} ({} entries, from catalogue{}{})\n",
+                "models — {provider_name} ({} entries, {}{})\n",
                 rows.len(),
-                if is_ollama { " + /api/tags" } else { "" },
+                source,
                 if free_only { ", free only" } else { "" },
             );
             for (id, entry) in &rows {
@@ -463,7 +544,16 @@ pub async fn dispatch(
             if let Some(note) = live_note {
                 out.push_str(&format!("\n{note}\n"));
             }
-            out.push_str("\ntype /models refresh to re-seed from openrouter/vendor lists\n");
+            // `refresh` re-downloads the shipped catalogue — pointless advice
+            // for a provider whose list came from the user's own endpoint.
+            if asks_endpoint && catalogued == 0 {
+                out.push_str(&format!(
+                    "\nlisted live from {} — /models refresh won't change this\n",
+                    crate::providers::endpoint_hint(kind)
+                ));
+            } else {
+                out.push_str("\ntype /models refresh to re-seed from openrouter/vendor lists\n");
+            }
             emit(events_tx, out);
         }
         SlashCommand::Model(arg) => {
@@ -479,53 +569,19 @@ pub async fn dispatch(
                 );
                 // GUI side: also broadcast a model_picker_open event so
                 // the existing ModelPickerModal opens with the active
-                // provider's catalogue. Skipped only when there's nothing
-                // to choose (<2 entries) and for runtime-loaded backends
-                // (Ollama / LMStudio) whose model lists come from the live
-                // runtime, not the catalogue. (Was <3, which wrongly hid the
-                // picker for 2-model providers like DeepSeek — flash/pro is a
-                // real choice.) Closes #25.
-                let runtime_loaded = matches!(
-                    prov,
-                    "ollama" | "ollama-anthropic" | "lmstudio" | "vllm" | "llamacpp"
-                );
-                if !runtime_loaded {
-                    let cat = crate::model_catalogue::EffectiveCatalogue::load();
-                    let mut models = cat.list_models_for_provider(prov);
-                    models.retain(|(_, e)| e.chat != Some(false));
-                    if prov == "openrouter" && state.config.openrouter_free_only {
-                        models.retain(|(_, e)| e.free == Some(true));
-                    }
-                    // Strictly metered via gateway → hide unpriced rows.
-                    if crate::providers::thclaws_gateway::hides_unpriced_models(&state.config, prov)
-                    {
-                        models.retain(|(_, e)| {
-                            e.input_per_mtok.is_some() && e.output_per_mtok.is_some()
-                        });
-                    }
-                    if models.len() >= 2 {
-                        let _ = crate::providers::ProviderKind::detect(&state.config.model);
-                        let model_rows: Vec<serde_json::Value> = models
-                            .iter()
-                            .map(|(id, e)| {
-                                let canonical =
-                                    crate::model_catalogue::canonical_model_id(prov, id);
-                                serde_json::json!({
-                                    "id": canonical,
-                                    "context": e.context,
-                                    "max_output": e.max_output,
-                                    "free": e.free,
-                                })
-                            })
-                            .collect();
-                        let payload = serde_json::json!({
-                            "type": "model_picker_open",
-                            "provider": prov,
-                            "current": state.config.model,
-                            "models": model_rows,
-                        });
-                        let _ = events_tx.send(ViewEvent::ModelPickerOpen(payload.to_string()));
-                    }
+                // provider's list. Skipped only when there's nothing to
+                // choose (<2 entries). (Was <3, which wrongly hid the picker
+                // for 2-model providers like DeepSeek — flash/pro is a real
+                // choice.) Closes #25.
+                //
+                // Runtime-loaded backends (Ollama / LMStudio / LiteLLM / …)
+                // used to be excluded outright because the catalogue can't
+                // know their models. It doesn't have to: the shared builder
+                // lists them from the endpoint itself.
+                if let Some(payload) =
+                    crate::providers::build_model_picker_payload(&state.config, 2).await
+                {
+                    let _ = events_tx.send(ViewEvent::ModelPickerOpen(payload));
                 }
             } else {
                 // Strict mode: user named a specific model. A typo
@@ -647,16 +703,30 @@ pub async fn dispatch(
             let title = title.trim();
             if title.is_empty() {
                 emit(events_tx, "usage: /rename <title>".into());
-            } else {
-                state.session.title = Some(title.to_string());
-                if let Some(store) = &state.session_store {
-                    let history = state.agent.history_snapshot();
-                    if !history.is_empty() {
-                        state.session.sync(history);
-                    }
-                    let _ = store.save(&mut state.session);
+            } else if let Some(store) = &state.session_store {
+                // A title lives only as a `rename` line in the file, which
+                // `save` never writes — the sidebar and /sessions read it from
+                // there. Same order as the CLI: land the file, then rename.
+                let history = state.agent.history_snapshot();
+                if !history.is_empty() {
+                    state.session.sync(history);
                 }
-                emit(events_tx, format!("session renamed → {title}"));
+                match store
+                    .save(&mut state.session)
+                    .and_then(|_| store.rename(&state.session.id, title))
+                {
+                    Ok(updated) => {
+                        state.session.title = updated.title;
+                        emit(events_tx, format!("session renamed → {title}"));
+                        let _ = events_tx.send(ViewEvent::SessionListRefresh(build_session_list(
+                            &state.session_store,
+                            &state.session.id,
+                        )));
+                    }
+                    Err(e) => emit(events_tx, format!("rename failed: {e}")),
+                }
+            } else {
+                emit(events_tx, "no session store available".into());
             }
         }
 
@@ -680,6 +750,8 @@ pub async fn dispatch(
                          see chapter 21)"
                     ),
                 );
+            } else if let Some(msg) = permissions_change_refusal(&mode) {
+                emit(events_tx, msg);
             } else {
                 // Three settable modes here:
                 // - auto / ask → persisted to settings.json; survive restart.
@@ -800,26 +872,35 @@ pub async fn dispatch(
             }
         }
         SlashCommand::Thinking(arg) => {
+            use crate::providers::ThinkingLevel;
             let arg = arg.trim();
             if arg.is_empty() {
-                let budget = state.agent.thinking_budget.unwrap_or(0);
                 emit(
                     events_tx,
-                    format!("thinking budget: {budget} tokens (0 = off)"),
+                    format!(
+                        "thinking: {}\n  levels: 0 off · 1 low · 2 medium · 3 high · 4 xhigh · 5 max · auto",
+                        ThinkingLevel::describe(state.agent.thinking_budget)
+                    ),
                 );
             } else {
-                match arg.parse::<u32>() {
-                    Ok(0) => {
-                        state.agent.thinking_budget = None;
-                        state.config.thinking_budget = None;
-                        emit(events_tx, "thinking disabled".into());
+                match ThinkingLevel::parse(arg) {
+                    Some(b) => {
+                        state.agent.thinking_budget = b;
+                        state.config.thinking_budget = b;
+                        let _ = crate::config::ProjectConfig::persist_thinking_budget(b);
+                        emit(
+                            events_tx,
+                            format!("thinking → {}", ThinkingLevel::describe(b)),
+                        );
+                        let _ = events_tx.send(ViewEvent::KmsUpdate(
+                            ThinkingLevel::update_payload(b).to_string(),
+                        ));
                     }
-                    Ok(n) => {
-                        state.agent.thinking_budget = Some(n);
-                        state.config.thinking_budget = Some(n);
-                        emit(events_tx, format!("thinking budget → {n} tokens"));
-                    }
-                    Err(_) => emit(events_tx, "usage: /thinking BUDGET (integer)".into()),
+                    None => emit(
+                        events_tx,
+                        "usage: /thinking 0-5 | off|low|medium|high|xhigh|max | auto | <tokens>"
+                            .into(),
+                    ),
                 }
             }
         }
@@ -830,6 +911,7 @@ pub async fn dispatch(
             );
         }
         SlashCommand::Cost { reset } => {
+            crate::shared_session::sync_session_cost(state);
             if reset {
                 state.session_cost_usd = 0.0;
                 #[cfg(feature = "cost_bridge")]
@@ -1271,26 +1353,50 @@ pub async fn dispatch(
             max_iter,
             score_threshold_pct,
             max_pages,
-            budget_tokens: _,
             budget_time_secs,
+            max_notes,
+            novelty_pct,
+            append,
+            dry_run,
+            legacy,
+            digest_model,
+            language,
         } => {
-            let mut cfg = crate::research::JobConfig::default();
-            cfg.kms_target = kms_target;
-            if let Some(v) = min_iter {
-                cfg.min_iter = v;
-            }
-            if let Some(v) = max_iter {
-                cfg.max_iter = v;
-            }
-            if let Some(pct) = score_threshold_pct {
-                cfg.score_threshold = (pct as f32 / 100.0).clamp(0.0, 1.0);
-            }
-            if let Some(v) = max_pages {
-                cfg.max_pages = v;
-            }
-            if let Some(secs) = budget_time_secs {
-                cfg.time_budget = std::time::Duration::from_secs(secs);
-            }
+            let cfg = crate::research::JobConfig::from_flags(crate::research::StartFlags {
+                kms_target,
+                min_iter,
+                max_iter,
+                score_threshold_pct,
+                max_pages,
+                budget_time_secs,
+                max_notes,
+                novelty_pct,
+                append,
+                dry_run,
+                legacy,
+                digest_model,
+                // Disk is what the sidebar checkbox writes; memory is what
+                // `/kms use` updates. Prefer disk so a checkbox tick counts.
+                language,
+                attached_kms: crate::config::ProjectConfig::load()
+                    .and_then(|c| c.kms.map(|k| k.active))
+                    .unwrap_or_else(|| state.config.kms_active.clone()),
+            });
+            let target_desc = match &cfg.kms_target {
+                Some(k) => format!("into KMS '{k}'"),
+                None => "into a new KMS named from the query (attach one or pass --kms to build on an existing graph)".to_string(),
+            };
+            let target_desc = format!(
+                "{target_desc} · worker model: {}",
+                cfg.digest_model
+                    .as_deref()
+                    .unwrap_or("(your current model)")
+            );
+            let digest_provider = cfg.digest_model.as_ref().and_then(|dm| {
+                let mut c2 = state.config.clone();
+                c2.model = dm.clone();
+                crate::repl::build_provider(&c2).ok()
+            });
             let provider = match crate::repl::build_provider(&state.config) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1299,11 +1405,12 @@ pub async fn dispatch(
                 }
             };
             let model = state.config.model.clone();
-            match crate::research::start(query.clone(), cfg, provider, model).await {
+            match crate::research::start(query.clone(), cfg, provider, model, digest_provider).await
+            {
                 Ok(id) => emit(
                     events_tx,
                     format!(
-                        "[research started: id={id}] query: {query}\n  \
+                        "[research started: id={id}] query: {query}\n  {target_desc}\n  \
                          /research status {id}     check progress\n  \
                          /research show {id}       stream result\n  \
                          /research cancel {id}     cancel"
@@ -1312,7 +1419,75 @@ pub async fn dispatch(
                 Err(e) => emit(events_tx, format!("/research start failed: {e}")),
             }
         }
+        SlashCommand::ResearchRefresh {
+            kms,
+            slugs,
+            all,
+            older_than_days,
+            digest_model,
+            language,
+        } => {
+            let attached: Vec<String> = crate::config::ProjectConfig::load()
+                .and_then(|c| c.kms.map(|k| k.active))
+                .unwrap_or_else(|| state.config.kms_active.clone());
+            let Some(kms) = kms.or_else(|| attached.last().cloned()) else {
+                emit(
+                    events_tx,
+                    "/research refresh: no KMS given and none attached — /research refresh <kms> <slug>".into(),
+                );
+                return;
+            };
+            let cfg = crate::research::JobConfig::from_flags(crate::research::StartFlags {
+                kms_target: Some(kms.clone()),
+                digest_model,
+                language,
+                ..Default::default()
+            });
+            let digest_provider = cfg.digest_model.as_ref().and_then(|dm| {
+                let mut c2 = state.config.clone();
+                c2.model = dm.clone();
+                crate::repl::build_provider(&c2).ok()
+            });
+            let provider = match crate::repl::build_provider(&state.config) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit(
+                        events_tx,
+                        format!("/research refresh: provider unavailable: {e}"),
+                    );
+                    return;
+                }
+            };
+            let _ = all;
+            match crate::research::start_refresh(
+                kms.clone(),
+                slugs,
+                older_than_days.unwrap_or(30),
+                cfg,
+                provider,
+                state.config.model.clone(),
+                digest_provider,
+                None,
+            )
+            .await
+            {
+                Ok(ids) => {
+                    let list: Vec<String> =
+                        ids.iter().map(|(id, s)| format!("{id} → {s}")).collect();
+                    emit(
+                        events_tx,
+                        format!(
+                            "[research refresh queued: {} note(s) in KMS '{kms}']\n  {}\n  runs one after another; the Research panel follows each job",
+                            ids.len(),
+                            list.join("\n  ")
+                        ),
+                    );
+                }
+                Err(e) => emit(events_tx, format!("/research refresh failed: {e}")),
+            }
+        }
         SlashCommand::ResearchList => {
+            let _ = crate::config::ProjectConfig::sync_kms_active(&mut state.config);
             let jobs = crate::research::manager().list();
             if jobs.is_empty() {
                 emit(events_tx, "no research jobs (try /research <query>)".into());
@@ -1320,9 +1495,10 @@ pub async fn dispatch(
                 let mut out = String::new();
                 for j in jobs {
                     out.push_str(&format!(
-                        "{}  {}  iter={}  src={}  score={}  query={}\n",
+                        "{}  {}  ⏱{}  iter={}  src={}  score={}  query={}\n",
                         j.id,
                         j.status.as_str(),
+                        j.elapsed_str(),
                         j.iterations_done,
                         j.source_count,
                         j.last_score
@@ -1339,39 +1515,52 @@ pub async fn dispatch(
             None => emit(events_tx, format!("no research job '{id}'")),
         },
         SlashCommand::ResearchShow { id } => match crate::research::manager().get(&id) {
-            Some(j) => match (j.status, &j.result_page) {
-                (crate::research::JobStatus::Done, Some(path)) => {
-                    let parts: Vec<&str> = path.splitn(2, '/').collect();
-                    if parts.len() == 2 {
-                        if let Some(kref) = crate::kms::resolve(parts[0]) {
-                            let p = kref.pages_dir().join(parts[1]);
-                            match std::fs::read_to_string(&p) {
-                                Ok(body) => emit(events_tx, body),
-                                Err(e) => {
-                                    emit(events_tx, format!("cannot read {}: {e}", p.display()))
+            Some(j) => {
+                // Re-open / focus the right-edge Research panel on this job
+                // (the panel forwards any `research_*` payload verbatim).
+                let _ = events_tx.send(crate::shared_session::ViewEvent::ResearchUpdate(
+                    serde_json::json!({"type": "research_focus", "id": j.id}).to_string(),
+                ));
+                match (j.status, &j.result_page) {
+                    (crate::research::JobStatus::Done, Some(path)) => {
+                        let parts: Vec<&str> = path.splitn(2, '/').collect();
+                        if parts.len() == 2 {
+                            if let Some(kref) = crate::kms::resolve(parts[0]) {
+                                // v2 `--dry-run` reports `runs/<file>` (KMS root),
+                                // everything else is a page under `pages/`.
+                                let p = if parts[1].starts_with("runs/") {
+                                    kref.root.join(parts[1])
+                                } else {
+                                    kref.pages_dir().join(parts[1])
+                                };
+                                match std::fs::read_to_string(&p) {
+                                    Ok(body) => emit(events_tx, body),
+                                    Err(e) => {
+                                        emit(events_tx, format!("cannot read {}: {e}", p.display()))
+                                    }
                                 }
+                            } else {
+                                emit(events_tx, format!("KMS '{}' not found", parts[0]));
                             }
                         } else {
-                            emit(events_tx, format!("KMS '{}' not found", parts[0]));
+                            emit(events_tx, format!("malformed result_page: {path}"));
                         }
-                    } else {
-                        emit(events_tx, format!("malformed result_page: {path}"));
                     }
-                }
-                (status, _) => emit(
-                    events_tx,
-                    format!(
-                        "status: {} — phase: {} (iter {}, src {}, score {})",
-                        status.as_str(),
-                        j.phase,
-                        j.iterations_done,
-                        j.source_count,
-                        j.last_score
-                            .map(|s| format!("{s:.2}"))
-                            .unwrap_or_else(|| "—".into()),
+                    (status, _) => emit(
+                        events_tx,
+                        format!(
+                            "status: {} — phase: {} (iter {}, src {}, score {})",
+                            status.as_str(),
+                            j.phase,
+                            j.iterations_done,
+                            j.source_count,
+                            j.last_score
+                                .map(|s| format!("{s:.2}"))
+                                .unwrap_or_else(|| "—".into()),
+                        ),
                     ),
-                ),
-            },
+                }
+            }
             None => emit(events_tx, format!("no research job '{id}'")),
         },
         SlashCommand::ResearchCancel { id } => {
@@ -1440,6 +1629,9 @@ pub async fn dispatch(
         }
 
         // ─── sso (EE Phase 4) ───────────────────────────────────────
+        SlashCommand::PolicyStatus => {
+            emit(events_tx, crate::policy::status_text());
+        }
         SlashCommand::Sso { sub } => {
             let policy = crate::policy::active()
                 .and_then(|a| a.policy.policies.sso.as_ref())
@@ -1527,6 +1719,7 @@ pub async fn dispatch(
             // Resolve marketplace name → install_url (or fall through
             // for a URL). See `repl::resolve_skill_install_target` for
             // the same logic in the CLI surface.
+            crate::marketplace::refresh_private().await;
             let (effective_url, effective_name, abort_msg) =
                 resolve_skill_install_target_gui(&git_url, name.as_deref());
             if let Some(msg) = abort_msg {
@@ -1560,6 +1753,31 @@ pub async fn dispatch(
                 Err(e) => emit(events_tx, format!("skill install failed: {e}")),
             }
         }
+        SlashCommand::SkillUpdate { name, project } => {
+            crate::marketplace::refresh_private().await;
+            let (url, _, abort_msg) = resolve_skill_install_target_gui(&name, None);
+            if let Some(msg) = abort_msg {
+                emit(events_tx, msg);
+                return;
+            }
+            match crate::skills::update_from_url(&url, &name, project).await {
+                Ok(report) => {
+                    let refreshed = crate::skills::SkillStore::discover();
+                    if let Ok(mut store) = state.skill_store.lock() {
+                        *store = refreshed;
+                    }
+                    state.rebuild_system_prompt();
+                    if let Err(e) = state.rebuild_agent(true) {
+                        emit(events_tx, format!("rebuild failed: {e}"));
+                        return;
+                    }
+                    let mut out = report.join("\n");
+                    out.push_str("\n(the new version is live in this session — no restart needed)");
+                    emit(events_tx, out);
+                }
+                Err(e) => emit(events_tx, format!("skill update failed: {e}")),
+            }
+        }
         SlashCommand::SkillMarketplace { refresh } => {
             if refresh {
                 match crate::marketplace::refresh_from_remote().await {
@@ -1577,6 +1795,7 @@ pub async fn dispatch(
                     ),
                 }
             }
+            crate::marketplace::refresh_private().await;
             let mp = crate::marketplace::load();
             // M6.11 (H2): include cache freshness in the header so
             // users see how old their snapshot is at a glance.
@@ -1672,6 +1891,7 @@ pub async fn dispatch(
                     emit(events_tx, format!("refresh failed: {e}"));
                 }
             }
+            crate::marketplace::refresh_private().await;
             let mp = crate::marketplace::load();
             let age_suffix = match crate::marketplace::cache_age_label() {
                 Some(label) => format!(", {label}"),
@@ -1745,6 +1965,7 @@ pub async fn dispatch(
             }
         }
         SlashCommand::SubagentInstall { arg, name, project } => {
+            crate::marketplace::refresh_private().await;
             let (effective_url, abort_msg) =
                 crate::agent_defs::resolve_subagent_install_target(&arg);
             if let Some(msg) = abort_msg {
@@ -1783,6 +2004,7 @@ pub async fn dispatch(
                     emit(events_tx, format!("refresh failed: {e}"));
                 }
             }
+            crate::marketplace::refresh_private().await;
             let mp = crate::marketplace::load();
             // Installed-name sets for the [installed ✓] badges. Skills
             // from the live SkillStore; subagents from the loaded defs
@@ -1816,6 +2038,7 @@ pub async fn dispatch(
                     emit(events_tx, format!("refresh failed: {e}"));
                 }
             }
+            crate::marketplace::refresh_private().await;
             let mp = crate::marketplace::load();
             let age_suffix = match crate::marketplace::cache_age_label() {
                 Some(label) => format!(", {label}"),
@@ -1931,6 +2154,7 @@ pub async fn dispatch(
                     emit(events_tx, format!("refresh failed: {e}"));
                 }
             }
+            crate::marketplace::refresh_private().await;
             let mp = crate::marketplace::load();
             let age_suffix = match crate::marketplace::cache_age_label() {
                 Some(label) => format!(", {label}"),
@@ -2058,6 +2282,10 @@ pub async fn dispatch(
             }
         }
         SlashCommand::KmsUse(name) => {
+            // Settle on the base's real name before anything is compared or
+            // saved: `resolve` also finds a base by slug, and recording the
+            // spelling that found it would attach one base under two names.
+            let name = crate::kms::resolve(&name).map(|k| k.name).unwrap_or(name);
             if crate::kms::resolve(&name).is_none() {
                 emit(
                     events_tx,
@@ -2094,6 +2322,9 @@ pub async fn dispatch(
                     .register(std::sync::Arc::new(crate::tools::KmsAppendTool));
                 state
                     .tool_registry
+                    .register(std::sync::Arc::new(crate::tools::KmsEditTool));
+                state
+                    .tool_registry
                     .register(std::sync::Arc::new(crate::tools::KmsDeleteTool));
                 state.rebuild_system_prompt();
                 if let Err(e) = state.rebuild_agent(true) {
@@ -2108,6 +2339,10 @@ pub async fn dispatch(
             }
         }
         SlashCommand::KmsOff(name) => {
+            // Settle on the base's real name before anything is compared or
+            // saved: `resolve` also finds a base by slug, and recording the
+            // spelling that found it would attach one base under two names.
+            let name = crate::kms::resolve(&name).map(|k| k.name).unwrap_or(name);
             let before = state.config.kms_active.len();
             state.config.kms_active.retain(|n| n != &name);
             if state.config.kms_active.len() == before {
@@ -2126,6 +2361,7 @@ pub async fn dispatch(
                     state.tool_registry.remove("KmsSearch");
                     state.tool_registry.remove("KmsWrite");
                     state.tool_registry.remove("KmsAppend");
+                    state.tool_registry.remove("KmsEdit");
                     // M6.38.2 audit fix (Bug A): KmsDelete was added in
                     // M6.27 (`/dream` work) but never paired with a remove
                     // here. After the last /kms off it lingered in the
@@ -2178,8 +2414,29 @@ pub async fn dispatch(
             let source = if source.is_absolute() {
                 source
             } else {
-                state.cwd.join(&source)
+                // state.cwd is the agent's own folder under a workspace host;
+                // the user's files are at the workspace root (dev-plan/61).
+                crate::workdir::current_workdir().join(&source)
             };
+            // A directory ingests every supported file under it. Seeding
+            // a KMS from a notes folder or a docs tree was otherwise a
+            // shell loop over single-file ingests.
+            if source.is_dir() {
+                match crate::kms::ingest_dir(&k, &source, force) {
+                    Ok(r) => {
+                        let mut msg = format!("ingested {} → {}", source.display(), r.summary());
+                        for (path, why) in r.skipped.iter().take(10) {
+                            msg.push_str(&format!("\n  skipped {path}: {why}"));
+                        }
+                        if r.skipped.len() > 10 {
+                            msg.push_str(&format!("\n  … and {} more", r.skipped.len() - 10));
+                        }
+                        emit(events_tx, msg);
+                    }
+                    Err(e) => emit(events_tx, format!("directory ingest failed: {e}")),
+                }
+                return;
+            }
             match crate::kms::ingest(&k, &source, alias.as_deref(), force) {
                 Ok(r) => {
                     let verb = if r.overwrote { "replaced" } else { "ingested" };
@@ -2196,9 +2453,10 @@ pub async fn dispatch(
                     emit(
                         events_tx,
                         format!(
-                            "{verb} → {} — {}{images}{cascade}",
+                            "{verb} → {} — {}{images}{cascade}{}",
                             r.target.display(),
-                            r.summary
+                            r.summary,
+                            r.notes()
                         ),
                     );
                 }
@@ -2227,9 +2485,10 @@ pub async fn dispatch(
                     emit(
                         events_tx,
                         format!(
-                            "{verb} {url} → {} — {}{cascade}",
+                            "{verb} {url} → {} — {}{cascade}{}",
                             r.target.display(),
-                            r.summary
+                            r.summary,
+                            r.notes()
                         ),
                     );
                 }
@@ -2255,9 +2514,11 @@ pub async fn dispatch(
             let source = if source.is_absolute() {
                 source
             } else {
-                state.cwd.join(&source)
+                // state.cwd is the agent's own folder under a workspace host;
+                // the user's files are at the workspace root (dev-plan/61).
+                crate::workdir::current_workdir().join(&source)
             };
-            match crate::kms::ingest_pdf(&k, &source, alias.as_deref(), force).await {
+            match crate::kms::ingest_pdf(&k, &source, alias.as_deref(), force, None).await {
                 Ok(r) => {
                     let verb = if r.overwrote { "replaced" } else { "ingested" };
                     let cascade = if r.cascaded > 0 {
@@ -2268,10 +2529,11 @@ pub async fn dispatch(
                     emit(
                         events_tx,
                         format!(
-                            "{verb} {} → {} — {}{cascade}",
+                            "{verb} {} → {} — {}{cascade}{}",
                             source.display(),
                             r.target.display(),
-                            r.summary
+                            r.summary,
+                            r.notes()
                         ),
                     );
                 }
@@ -2445,6 +2707,28 @@ pub async fn dispatch(
                 }
             }
         }
+        SlashCommand::KmsRename { old, new } => match crate::kms::rename(&old, &new) {
+            Ok(r) => {
+                let was_attached = state.config.kms_active.iter().any(|n| n == &old);
+                for n in state.config.kms_active.iter_mut() {
+                    if *n == old {
+                        *n = new.clone();
+                    }
+                }
+                emit(
+                    events_tx,
+                    format!("renamed KMS '{old}' → '{new}' ({})", r.root.display()),
+                );
+                if was_attached {
+                    // The system prompt names attached KMSes.
+                    if let Err(e) = state.rebuild_agent(true) {
+                        emit(events_tx, format!("warning: agent rebuild failed: {e}"));
+                    }
+                }
+                broadcast_kms_update(events_tx);
+            }
+            Err(e) => emit(events_tx, format!("/kms rename failed: {e}")),
+        },
         SlashCommand::KmsDrop { name, force } => {
             let Some(k) = crate::kms::resolve(&name) else {
                 emit(events_tx, format!("no KMS named '{name}'"));
@@ -2478,10 +2762,11 @@ pub async fn dispatch(
                     emit(
                         events_tx,
                         format!(
-                            "deleted KMS '{name}' ({} page(s), {} source(s)) from {}.",
+                            "dropped KMS '{name}' ({} page(s), {} source(s)). It is kept for {} days — `/kms restore {}` brings it back.",
                             report.pages_removed,
                             report.sources_removed,
-                            report.root.display()
+                            crate::kms_trash::KEEP_DAYS,
+                            crate::repl::quote_slash_arg(&name)
                         ),
                     );
                     // Refresh the GUI sidebar so the dropped KMS
@@ -2589,33 +2874,106 @@ pub async fn dispatch(
             emit(events_tx, out);
         }
         SlashCommand::KmsReindex(name) => {
-            // dev-plan/36 Tier 3.B: rebuild the BM25 index from
-            // pages/ on disk. Mirrors the CLI handler in repl.rs.
+            // Rebuilds all three derived artefacts (source catalogue,
+            // index.md, BM25 index). Mirrors the CLI handler in repl.rs.
             let Some(k) = crate::kms::resolve(&name) else {
                 emit(events_tx, format!("no KMS named '{name}'"));
                 return;
             };
-            #[cfg(feature = "kms_search_index")]
-            {
-                emit(events_tx, format!("/kms reindex {name} — rebuilding…"));
-                match crate::kms_search_index::full_rebuild(&k.root) {
-                    Ok(n) => emit(
-                        events_tx,
-                        format!("/kms reindex {name} — indexed {n} page(s)"),
-                    ),
-                    Err(e) => emit(events_tx, format!("/kms reindex {name} failed: {e}")),
-                }
+            emit(events_tx, format!("/kms reindex {name} — rebuilding…"));
+            match crate::kms::reindex(&k) {
+                Ok(r) => emit(events_tx, format!("/kms reindex {name} — {}", r.summary())),
+                Err(e) => emit(events_tx, format!("/kms reindex {name} failed: {e}")),
             }
-            #[cfg(not(feature = "kms_search_index"))]
-            {
-                let _ = k;
+        }
+        SlashCommand::KmsTrash(name) => match crate::kms_trash::apply_list(&name) {
+            Ok(msg) => emit(events_tx, msg),
+            Err(e) => emit(events_tx, format!("/kms trash: {e}")),
+        },
+        SlashCommand::KmsRestore { name, page } => {
+            match crate::kms_trash::apply_restore(&name, page.as_deref()) {
+                Ok(msg) => {
+                    emit(events_tx, msg);
+                    broadcast_kms_update(events_tx);
+                }
+                Err(e) => emit(events_tx, format!("/kms restore: {e}")),
+            }
+        }
+        SlashCommand::KmsEntry { name, set, clear } => {
+            let Some(kname) = name.or_else(|| state.config.kms_active.last().cloned()) else {
                 emit(
                     events_tx,
-                    "/kms reindex requires the kms_search_index feature; \
-                     this binary was built without it. Use the official \
-                     thClaws release (which ships with the feature on)."
-                        .to_string(),
+                    "/kms entry: no KMS attached to this session. Run `/kms use <name>` first, or pass a name."
+                        .into(),
                 );
+                return;
+            };
+            match crate::kms::apply_entry(&kname, set.as_deref(), clear) {
+                Ok(msg) => {
+                    emit(events_tx, msg);
+                    broadcast_kms_update(events_tx);
+                }
+                Err(e) => emit(events_tx, format!("/kms entry: {e}")),
+            }
+        }
+        SlashCommand::KmsVerify {
+            name,
+            llm,
+            stale_days,
+            page,
+            fix,
+            ground,
+        } => {
+            let Some(kname) = name.or_else(|| state.config.kms_active.last().cloned()) else {
+                emit(
+                    events_tx,
+                    "/kms verify: no KMS attached to this session. Run `/kms use <name>` first, or pass a name."
+                        .into(),
+                );
+                return;
+            };
+            let opts = crate::kms_verify::VerifyOptions {
+                stale_days: stale_days.unwrap_or(crate::kms_verify::DEFAULT_STALE_DAYS),
+                page,
+                llm,
+                fix,
+                ground,
+            };
+            let provider = if llm {
+                match crate::repl::build_provider(&state.config) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        emit(
+                            events_tx,
+                            format!("/kms verify --llm: provider unavailable: {e}"),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            if llm {
+                emit(
+                    events_tx,
+                    format!(
+                        "/kms verify {kname} --llm: auditing each cited page with `{}` (8 at a time)…",
+                        state.config.model
+                    ),
+                );
+            }
+            match crate::kms_verify::run(
+                &kname,
+                &opts,
+                provider,
+                &state.config.model,
+                std::time::Duration::from_secs(180),
+                &state.cancel,
+            )
+            .await
+            {
+                Ok(msg) => emit(events_tx, msg),
+                Err(e) => emit(events_tx, format!("/kms verify failed: {e}")),
             }
         }
         SlashCommand::KmsLint(name) => {
@@ -2937,6 +3295,10 @@ pub async fn dispatch(
                 trusted: false,
                 engine_managed: false,
             };
+            if let Some(reason) = crate::mcp::multiuser_stdio_refusal(&cfg) {
+                emit(events_tx, reason);
+                return;
+            }
             persist_and_register_mcp(state, events_tx, cfg, user).await;
         }
         SlashCommand::McpReauth { name } => {
@@ -3041,6 +3403,7 @@ pub async fn dispatch(
         }
         SlashCommand::PluginInstall { url, user, force } => {
             // Resolve marketplace slug → install_url (no-op for URLs).
+            crate::marketplace::refresh_private().await;
             let (effective_url, abort_msg) = crate::repl::resolve_plugin_install_target(&url);
             if let Some(msg) = abort_msg {
                 emit(events_tx, msg);
@@ -3615,11 +3978,19 @@ pub async fn dispatch(
                 );
             }
 
-            let scope_note = if all_sessions {
-                "\n\n[scope: ALL_SESSIONS — process every .jsonl file under .thclaws/sessions/, not just the 10 most recent. Widen Pass 3b targeted reconciliation to every page Pass 3 touched.]"
-            } else {
-                ""
-            };
+            let (mine, live) = crate::session::dream_session_globs();
+            let scope_note = format!(
+                "\n\n[sessions: your sessions are `{mine}`. A session id is LIVE if its file matches any of: {}. Use these patterns wherever the procedure says `.thclaws/sessions/`.]{}",
+                live.iter()
+                    .map(|g| format!("`{g}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if all_sessions {
+                    "\n\n[scope: ALL_SESSIONS — process every one of your session files, not just the 10 most recent. Widen Pass 3b targeted reconciliation to every page Pass 3 touched.]"
+                } else {
+                    ""
+                }
+            );
             let prompt = if focus.trim().is_empty() {
                 format!(
                     "Consolidate the project's knowledge by mining recent sessions into per-session digests and canonical topic pages. Follow your standard multi-pass procedure.{scope_note}"
@@ -3668,7 +4039,7 @@ pub async fn dispatch(
                 return;
             };
             let events_tx_clone = events_tx.clone();
-            tokio::spawn(async move {
+            crate::workdir::spawn_scoped(async move {
                 let args = crate::deploy_client::DeployArgs {
                     pod: pod_url,
                     token: Some(token_val),
@@ -3695,6 +4066,39 @@ pub async fn dispatch(
                 )));
             });
         }
+        SlashCommand::PublishApp { path } => {
+            let cloud_cfg = crate::config::ProjectConfig::load().and_then(|c| c.cloud.clone());
+            let events_tx_clone = events_tx.clone();
+            let input_tx_clone = input_tx.clone();
+            // Spawned: the upload is network-bound and the chat tab must
+            // stay responsive, same as every other cloud command here.
+            crate::workdir::spawn_scoped(async move {
+                match crate::cloud::cmd::publish_app_result(&path, None, cloud_cfg.as_ref()).await {
+                    Ok(app) => {
+                        // Back to the worker loop rather than out as
+                        // `SlashOutput`: the link belongs in the agent's
+                        // history, where it renders as markdown and
+                        // survives a reload. This task cannot reach
+                        // `WorkerState` itself — see `ShellInput::PublishedApp`.
+                        let _ =
+                            input_tx_clone.send(crate::shared_session::ShellInput::PublishedApp {
+                                detail: crate::cloud::cmd::publish_detail_line(&app),
+                                url: app.url,
+                                // As typed, not the sandbox-resolved
+                                // absolute path: the reader recognises
+                                // what they asked for, not where it
+                                // happened to live on disk.
+                                file: path,
+                            });
+                    }
+                    // A refusal is not something to keep in the
+                    // conversation — it says nothing a day later.
+                    Err(e) => {
+                        let _ = events_tx_clone.send(ViewEvent::SlashOutput(e));
+                    }
+                }
+            });
+        }
         SlashCommand::Cloud(sub) => {
             let cloud_cfg = crate::config::ProjectConfig::load().and_then(|c| c.cloud.clone());
             let events_tx_clone = events_tx.clone();
@@ -3702,7 +4106,10 @@ pub async fn dispatch(
             // are different directories, and every cloud command below reads or
             // overwrites the one it is handed.
             let cwd = state.cwd.clone();
-            tokio::spawn(async move {
+            // push / pull / revision move the workspace; publish / get keep
+            // `cwd`, the agent's own folder under a host.
+            let sync_root = crate::workdir::cloud_sync_root(&cwd);
+            crate::workdir::spawn_scoped(async move {
                 // Stream every progress line the moment it is produced, so
                 // long-running syncs show life instead of a silent wait.
                 let mut emit = |line: String| {
@@ -3768,13 +4175,21 @@ pub async fn dispatch(
                                 .await;
                         emit(lines.join("\n"));
                     }
+                    CloudSlash::Doctor => {
+                        let url = crate::cloud::resolve_cloud_url(None, cloud_cfg.as_ref());
+                        emit(
+                            crate::cloud::browser_login::doctor_lines(&url)
+                                .await
+                                .join("\n"),
+                        );
+                    }
                     CloudSlash::Unbind => {
                         // Single block, same reasoning as Status above.
                         emit(crate::cloud::cmd::unbind_lines().join("\n"));
                     }
                     CloudSlash::Revision { workspace } => {
                         let lines = crate::cloud::cmd::revision_lines(
-                            &cwd,
+                            &sync_root,
                             None,
                             cloud_cfg.as_ref(),
                             workspace.as_deref(),
@@ -3790,7 +4205,7 @@ pub async fn dispatch(
                         force,
                     } => {
                         crate::cloud::cmd::push_streaming(
-                            &cwd,
+                            &sync_root,
                             None,
                             cloud_cfg.as_ref(),
                             crate::cloud::cmd::SyncOpts {
@@ -3812,7 +4227,7 @@ pub async fn dispatch(
                         force,
                     } => {
                         crate::cloud::cmd::pull_streaming(
-                            &cwd,
+                            &sync_root,
                             None,
                             cloud_cfg.as_ref(),
                             crate::cloud::cmd::SyncOpts {
@@ -4061,14 +4476,83 @@ async fn switch_model(
                 ),
             }
         }
-        if !resolved_via_ollama {
+        // Same idea for `openai-compat`: the endpoint is the user's own, so
+        // the shipped catalogue can never carry its models. Ask it — LiteLLM
+        // answers `/model/info`, vLLM publishes `max_model_len` on `/models`
+        // — and cache what comes back. Without this the switch silently keeps
+        // the fallback context AND sends an uncapped `max_tokens`, which the
+        // upstream rejects when the real ceiling is lower.
+        // `litellm` is the same shape — a user-pointed endpoint whose aliases
+        // the catalogue can't know — and it is the one that actually answers
+        // `/model/info`.
+        let mut resolved_via_endpoint = false;
+        let probe_kind = match new_kind {
+            Some(k @ crate::providers::ProviderKind::OpenAICompat)
+            | Some(k @ crate::providers::ProviderKind::LiteLlm) => Some(k),
+            _ => None,
+        };
+        if let Some(probe_kind) = probe_kind {
+            let model_id = state.config.model.clone();
+            match crate::providers::openai::probe_compat_limits(probe_kind, &model_id).await {
+                Some((n, max_out, source)) => {
+                    let entry = crate::model_catalogue::ModelEntry {
+                        context: Some(n),
+                        max_output: max_out,
+                        source: Some(source.clone()),
+                        verified_at: Some(crate::model_catalogue::today_iso()),
+                        free: None,
+                        chat: None,
+                        ..Default::default()
+                    };
+                    match crate::model_catalogue::upsert_cache_entry(
+                        crate::model_catalogue::provider_kind_name(probe_kind),
+                        &model_id,
+                        entry,
+                    ) {
+                        Ok(()) => {
+                            emit(
+                                events_tx,
+                                format!(
+                                    "auto-scanned '{model_id}' via {source} → {n} tokens{}; cached for next time",
+                                    max_out
+                                        .map(|m| format!(", max output {m}"))
+                                        .unwrap_or_default()
+                                ),
+                            );
+                            resolved_via_endpoint = true;
+                        }
+                        Err(e) => emit(
+                            events_tx,
+                            format!("scanned context ({n} tokens) but cache write failed: {e}"),
+                        ),
+                    }
+                }
+                None => emit(
+                    events_tx,
+                    format!(
+                        "'{model_id}': {} publishes no model limits (tried /model/info and /models)",
+                        crate::providers::endpoint_hint(probe_kind)
+                    ),
+                ),
+            }
+        }
+        if !resolved_via_ollama && !resolved_via_endpoint {
+            // `/models refresh` re-downloads the shipped catalogue, which by
+            // definition can't learn a user-hosted endpoint's models — point
+            // those users at the override instead.
+            let remedy = if probe_kind.is_some() {
+                format!(
+                    "Set it yourself: \"modelOverrides\": {{ \"{}\": {{ \"context\": <n>, \"maxOutput\": <n> }} }} in .thclaws/settings.json.",
+                    state.config.model
+                )
+            } else {
+                "Run /models refresh to pick up newer entries.".to_string()
+            };
             emit(
                 events_tx,
                 format!(
-                    "⚠ no catalogue entry for '{}' — using {} ({} tokens). Run /models refresh to pick up newer entries.",
-                    state.config.model,
-                    provider,
-                    ctx
+                    "⚠ no catalogue entry for '{}' — using {} ({} tokens). {remedy}",
+                    state.config.model, provider, ctx
                 ),
             );
         }
@@ -4146,6 +4630,17 @@ fn doctor_report(state: &WorkerState) -> String {
         state.tool_registry.names().len(),
         state.agent.history_snapshot().len(),
     )
+}
+
+/// Squash a multi-line upstream error into one readable line, capped.
+/// Endpoints that aren't OpenAI-shaped reply with a whole HTML page.
+fn one_line(msg: &str, max: usize) -> String {
+    let flat = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max).collect();
+    format!("{cut}…")
 }
 
 fn emit(events_tx: &broadcast::Sender<ViewEvent>, text: String) {
@@ -4364,7 +4859,7 @@ async fn run_workflow_inline(
     script: String,
     resume: Option<(String, Vec<(String, String)>)>,
 ) {
-    let cwd_for_persist = std::env::current_dir().ok();
+    let cwd_for_persist = crate::workdir::scoped_root().or_else(|| std::env::current_dir().ok());
     let (workflow_id, cache, is_resume) = match resume {
         Some((id, c)) => (id, c, true),
         None => (crate::workflow::generate_workflow_id(), Vec::new(), false),
@@ -4420,7 +4915,7 @@ async fn run_workflow_inline(
     );
     let started = std::time::Instant::now();
     let outcome: std::result::Result<WfBlockingOut, tokio::task::JoinError> =
-        tokio::task::spawn_blocking(move || {
+        crate::workdir::spawn_blocking_scoped(move || {
             crate::workflow::set_task_tool(task_tool);
             crate::workflow::set_logger(logger_for_thread);
             crate::workflow::set_usage_sink(true);
@@ -4617,6 +5112,28 @@ fn dispatch_workflow_inspect(prefix: String, events_tx: &broadcast::Sender<ViewE
     emit(events_tx, lines.join("\n"));
 }
 
+/// `/permissions <mode>` is refused when the org pins the mode, and in a
+/// multiuser pod, where the mode is one process-wide value for every member.
+fn permissions_change_refusal(arg: &str) -> Option<String> {
+    if crate::workdir::is_multiuser() {
+        return Some(
+            "Permission mode is fixed (auto) in shared workspaces — it applies to every member."
+                .into(),
+        );
+    }
+    permissions_arg_mode(arg).and_then(crate::policy::permission_mode_refusal)
+}
+
+fn permissions_arg_mode(arg: &str) -> Option<crate::permissions::PermissionMode> {
+    use crate::permissions::PermissionMode;
+    match arg.trim().to_lowercase().as_str() {
+        "auto" | "yolo" => Some(PermissionMode::Auto),
+        "ask" | "default" => Some(PermissionMode::Ask),
+        "linegated" | "line" => Some(PermissionMode::LineGated),
+        _ => None,
+    }
+}
+
 /// When LINE is currently bridged and the user just chose `auto` or
 /// `ask`, swap `state.approver` back to the pre-LINE (desktop) approver
 /// so future approval prompts surface locally rather than getting
@@ -4724,7 +5241,8 @@ fn resolve_skill_install_target_gui(
             String::new(),
             None,
             Some(format!(
-                "no skill named '{arg}' in marketplace and not a URL — try /skill search <query> or pass a git URL"
+                "no skill named '{arg}' in marketplace and not a URL — {}",
+                crate::marketplace::not_found_hint("try /skill search <query> or pass a git URL")
             )),
         ),
     }
@@ -5106,4 +5624,24 @@ fn mcp_server_names(name: &str) -> Option<Vec<String>> {
     let mut names: Vec<String> = manifest.mcp_servers.keys().cloned().collect();
     names.sort();
     Some(names)
+}
+
+#[cfg(test)]
+mod dispatch_helper_tests {
+    /// A box that isn't OpenAI-shaped answers `/models` with an HTML error
+    /// page. The note has to name the failure, not paste the page.
+    #[test]
+    fn one_line_flattens_and_caps_upstream_errors() {
+        let html = "http 404: <!DOCTYPE HTML>\n<html>\n  <head>\n    <title>Error response</title>\n  </head>\n</html>";
+        let out = super::one_line(html, 40);
+        assert!(!out.contains('\n'), "single line: {out}");
+        assert!(out.ends_with('…'), "truncated: {out}");
+        assert_eq!(out.chars().count(), 41, "40 chars + ellipsis");
+
+        // Short messages pass through whole, just de-wrapped.
+        assert_eq!(
+            super::one_line("connection\n  refused", 80),
+            "connection refused"
+        );
+    }
 }
