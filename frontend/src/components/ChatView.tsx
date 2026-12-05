@@ -1057,17 +1057,20 @@ export function ChatView({ active, modalOpen }: Props) {
   useEffect(() => {
     if (!active) return;
     const onCopyKey = (e: KeyboardEvent) => {
+      // Desktop webview ONLY. In browser mode (--serve) never intercept:
+      // over plain HTTP (e.g. :8444 via nginx) navigator.clipboard doesn't
+      // exist (secure-context-only), and the IPC fallback writes to the
+      // SERVER's clipboard, not the user's machine — while preventDefault
+      // had already killed the native copy, so Ctrl+C appeared dead
+      // (bug-log S446). Native Ctrl+C copies selected text in any browser.
+      if (typeof window === "undefined" || !window.ipc) return;
       const isMac = navigator.platform.startsWith("Mac");
       const mod = isMac ? e.metaKey : e.ctrlKey;
       if (!mod || e.altKey || (e.key !== "c" && e.key !== "C")) return;
       const sel = window.getSelection()?.toString() ?? "";
       if (!sel) return; // no page selection → let the input / browser handle it
       e.preventDefault();
-      if (typeof window !== "undefined" && !window.ipc && navigator.clipboard) {
-        navigator.clipboard.writeText(sel).catch(() => {});
-      } else {
-        send({ type: "clipboard_write", text: sel });
-      }
+      send({ type: "clipboard_write", text: sel });
     };
     document.addEventListener("keydown", onCopyKey, true);
     return () => document.removeEventListener("keydown", onCopyKey, true);
@@ -1530,7 +1533,7 @@ export function ChatView({ active, modalOpen }: Props) {
             className={`flex ${msg.role === "user" ? "justify-end" : isSystem || isError ? "justify-center" : "justify-start"}${needsTurnGap ? " pt-4" : ""}`}
           >
             <div
-              className={`group relative max-w-[92%] sm:max-w-[80%] rounded-lg py-2 pl-3 pr-9 text-sm ${isAssistant ? "" : "whitespace-pre-wrap"}`}
+              className={`group relative max-w-[92%] sm:max-w-[80%] rounded-lg py-2 pl-3 pr-9 text-sm overflow-wrap-anywhere ${isAssistant ? "" : "whitespace-pre-wrap"}`}
               style={{
                 background:
                   msg.role === "user"

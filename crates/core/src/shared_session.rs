@@ -5096,6 +5096,19 @@ async fn handle_line(
         return;
     }
 
+    // S391: the prompt is built once per session (rebuild fires only on
+    // discrete events — model switch, MCP add, cwd change), so a long-lived
+    // service kept injecting its boot date ("Today's date: 2026-09-10" while
+    // the clock read 09-12 — bug-log S391). Refresh when the date rolled:
+    // byte-identical within a day, so the per-turn cost is one substring scan
+    // and the rebuild fires only at midnight.
+    {
+        let date_line = format!("Today's date: {}", crate::context::prompt_date());
+        if !state.system_prompt.contains(&date_line) {
+            state.rebuild_system_prompt();
+        }
+    }
+
     // Before each turn: if the in-memory history is over the soft
     // threshold (80% of budget_tokens), run a cheap drop-oldest
     // compaction and persist the checkpoint. Keeps the wire request
@@ -5160,6 +5173,16 @@ async fn handle_line_with_images(
         &state.lead_log,
         &format!("\n\x1b[36m❯ {display}\x1b[0m\n\x1b[32m"),
     );
+
+    // S391 date-line refresh — same rationale as the other turn entry
+    // (image-attach path): the prompt's "Today's date" goes stale across
+    // midnight in a long-lived service. See the first call site.
+    {
+        let date_line = format!("Today's date: {}", crate::context::prompt_date());
+        if !state.system_prompt.contains(&date_line) {
+            state.rebuild_system_prompt();
+        }
+    }
 
     maybe_auto_compact(state, events_tx).await;
 

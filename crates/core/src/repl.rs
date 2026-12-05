@@ -7602,7 +7602,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     // isn't stranded under an erroring teammate.
                     let _ = mailbox.write_status(agent_name, "error", None);
                     if let Some(tid) = &claimed_task_id {
-                        let _ = tq.release(tid, agent_name);
+                        let _ = tq.release(tid);
                     }
                     let note = crate::team::make_failure_notification(
                         agent_name,
@@ -7615,7 +7615,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                     // incomplete (so it re-drives rather than assuming success).
                     let _ = mailbox.write_status(agent_name, "idle", None);
                     if let Some(tid) = &claimed_task_id {
-                        let _ = tq.release(tid, agent_name);
+                        let _ = tq.release(tid);
                     }
                     let reason = if capped {
                         "hit max_iterations — incomplete"
@@ -7653,7 +7653,7 @@ pub async fn run_repl(mut config: AppConfig) -> Result<()> {
                             } else {
                                 "turn ended without TeamTaskComplete — released to retry"
                             };
-                            let _ = tq.release(tid, agent_name);
+                            let _ = tq.release(tid);
                             let note = crate::team::make_blocked_notification(
                                 agent_name,
                                 Some(tid),

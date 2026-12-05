@@ -133,6 +133,13 @@ html, body, #root {
   text-underline-offset: 2px;
   overflow-wrap: anywhere;
 }
+/* Long unbroken tokens (URLs, hashes, code runs) must break inside
+   message bubbles, not spill past them — Mayth report S513 ("text
+   longer than the bubble", intermittent = only token-shaped text). */
+.markdown-body,
+.overflow-wrap-anywhere {
+  overflow-wrap: anywhere;
+}
 .markdown-body a:hover { color: var(--accent-dim); }
 .markdown-body hr {
   border: none;
