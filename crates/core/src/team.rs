@@ -205,8 +205,7 @@ pub fn kill_my_teammates() {
     // end-of-options marker is REQUIRED: the pattern starts with `--`,
     // which pkill's getopt otherwise parses as an unknown long option (no
     // teammates get killed, issue #163 Bug 2).
-    #[cfg(unix)]
-    if let Some(ref dir) = dir {
+    #[cfg(unix)]    if let Some(ref dir) = dir {
         let pattern = format!("--team-dir {}", dir);
         let _ = std::process::Command::new("pkill")
             .args(["-f", "--", &pattern])
@@ -223,6 +222,38 @@ pub fn kill_my_teammates() {
         }
         let _ = mb.reap_stale_tasks();
     }
+}
+
+/// SIGSTOP a teammate subprocess (fork-only capability, ipc.rs `team_pause`).
+/// Writes "paused" to status.json immediately — the stopped process can't
+/// update itself. No-op when this process isn't a team lead with a live dir.
+pub fn pause_teammate(name: &str) {
+    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
+        Some(d) => d,
+        None => return,
+    };
+    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
+    let _ = std::process::Command::new("pkill")
+        .args(["-STOP", "-f", &pattern])
+        .status();
+    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
+    let _ = mb.write_status(name, "paused", None);
+}
+
+/// SIGCONT a previously paused teammate (fork-only `team_resume`). Writes
+/// "active" to status.json so the UI updates before the process's next
+/// heartbeat.
+pub fn resume_teammate(name: &str) {
+    let dir = match lead_team_dir_slot().lock().ok().and_then(|g| g.clone()) {
+        Some(d) => d,
+        None => return,
+    };
+    let pattern = format!("--team-agent {} --team-dir {}", name, dir);
+    let _ = std::process::Command::new("pkill")
+        .args(["-CONT", "-f", &pattern])
+        .status();
+    let mb = Mailbox::new(std::path::PathBuf::from(&dir));
+    let _ = mb.write_status(name, "active", None);
 }
 
 /// True when (a) a git merge is currently in progress in the repo that
