@@ -39,6 +39,7 @@ import { GoalSidebar } from "./components/GoalSidebar";
 import { PaymentsSidebar } from "./components/PaymentsSidebar";
 import { TodoSidebar } from "./components/TodoSidebar";
 import { ResearchSidebar } from "./components/ResearchSidebar";
+import { BackgroundAgentsSidebar } from "./components/BackgroundAgentsSidebar";
 import { MobilePanelDrawer } from "./components/MobilePanelDrawer";
 import {
   KmsBrowserSidebar,
