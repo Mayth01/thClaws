@@ -261,17 +261,9 @@ pub fn render_chat_dispatches(ev: &ViewEvent) -> Vec<String> {
             vec![payload.to_string()]
         }
         ViewEvent::PermissionModeChanged(mode) => {
-            let mode_str = match mode {
-                crate::permissions::PermissionMode::Auto => "auto",
-                crate::permissions::PermissionMode::Ask => "ask",
-                crate::permissions::PermissionMode::Plan => "plan",
-                crate::permissions::PermissionMode::LineGated => "linegated",
-                crate::permissions::PermissionMode::TelegramGated => "telegramgated",
-                crate::permissions::PermissionMode::MessengerGated => "messengergated",
-            };
             let payload = serde_json::json!({
                 "type": "chat_permission_mode",
-                "mode": mode_str,
+                "mode": permission_mode_str(mode),
             });
             vec![payload.to_string()]
         }
@@ -331,6 +323,60 @@ pub fn render_chat_dispatches(ev: &ViewEvent) -> Vec<String> {
         })
         .to_string()],
     }
+}
+
+// ── Plan snapshot replay (#245) ────────────────────────────────────
+//
+// Plan state and permission mode are push-only: the live frames exist
+// only as `ViewEvent::PlanUpdate` / `PermissionModeChanged` broadcasts.
+// A page that subscribed after the last broadcast — refresh, WS
+// reconnect, a hidden per-bot tree re-activating — never learned a plan
+// was awaiting approval, and the agent loop then waited forever on an
+// approval it could never receive. These snapshot builders emit the
+// SAME frames the live broadcasts do, so `frontend_ready` and the
+// `plan_status` IPC arm can replay current state onto any (re)connect.
+
+/// The `mode` string a `chat_permission_mode` frame carries.
+fn permission_mode_str(mode: &crate::permissions::PermissionMode) -> &'static str {
+    match mode {
+        crate::permissions::PermissionMode::Auto => "auto",
+        crate::permissions::PermissionMode::Ask => "ask",
+        crate::permissions::PermissionMode::Plan => "plan",
+        crate::permissions::PermissionMode::LineGated => "linegated",
+        crate::permissions::PermissionMode::TelegramGated => "telegramgated",
+        crate::permissions::PermissionMode::MessengerGated => "messengergated",
+    }
+}
+
+/// Pure core of [`plan_snapshot_frames`], so the frame shapes stay
+/// testable without touching the process-global plan slot / mode slot.
+fn plan_snapshot_frames_for(
+    plan: Option<&crate::tools::plan_state::Plan>,
+    mode: Option<crate::permissions::PermissionMode>,
+) -> Vec<String> {
+    let mut out = vec![serde_json::json!({
+        "type": "chat_plan_update",
+        "plan": plan,
+    })
+    .to_string()];
+    if let Some(mode) = mode {
+        out.push(serde_json::json!({
+            "type": "chat_permission_mode",
+            "mode": permission_mode_str(&mode),
+        })
+        .to_string());
+    }
+    out
+}
+
+/// The current plan + permission mode as the live-broadcast frames.
+/// A `None` plan serializes as `null` — the frontend treats that as "no
+/// plan", matching a live `PlanUpdate(null)` clear.
+pub fn plan_snapshot_frames() -> Vec<String> {
+    plan_snapshot_frames_for(
+        crate::tools::plan_state::get().as_ref(),
+        crate::permissions::live_mode(),
+    )
 }
 
 // ── GUI Shell-shaped translator (dev-plan/33) ─────────────────────
@@ -835,6 +881,44 @@ mod ansi_strip_tests {
 #[cfg(test)]
 mod chat_render_tests {
     use super::*;
+
+    /// The plan snapshot must emit the exact frames the live broadcasts
+    /// emit — the frontend (PlanSidebar) has one parser for both paths.
+    #[test]
+    fn plan_snapshot_frames_mirror_the_live_broadcast_shapes() {
+        use crate::permissions::PermissionMode;
+        use crate::tools::plan_state::{Plan, PlanStep, StepStatus};
+
+        let plan = Plan {
+            id: "plan-test".into(),
+            steps: vec![PlanStep {
+                id: "s0".into(),
+                title: "Step 0".into(),
+                description: String::new(),
+                status: StepStatus::Todo,
+                note: None,
+                output: None,
+            }],
+        };
+        let frames = plan_snapshot_frames_for(Some(&plan), Some(PermissionMode::Plan));
+        assert_eq!(frames.len(), 2);
+        let a: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        let b: serde_json::Value = serde_json::from_str(&frames[1]).unwrap();
+        assert_eq!(a["type"], "chat_plan_update");
+        assert_eq!(a["plan"]["id"], "plan-test");
+        assert_eq!(a["plan"]["steps"][0]["status"], "todo");
+        assert_eq!(b["type"], "chat_permission_mode");
+        assert_eq!(b["mode"], "plan");
+
+        // No plan, mode never set: just the null-plan frame. `null` is
+        // what a live `PlanUpdate(None)` clear emits, so the frontend
+        // treats the snapshot exactly like a broadcast clear.
+        let frames = plan_snapshot_frames_for(None, None);
+        assert_eq!(frames.len(), 1);
+        let a: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(a["type"], "chat_plan_update");
+        assert!(a["plan"].is_null());
+    }
 
     #[test]
     fn user_prompt_renders_chat_user_message_with_ansi_stripped() {

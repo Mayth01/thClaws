@@ -1411,7 +1411,7 @@ async fn supervisor_ws(
     Query(q): Query<BotQuery>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let origin = headers.get(axum::http::header::ORIGIN).cloned();
+    let origin = browser_origin(&headers).cloned();
     // dev-plan/59 §6.3: the UI holds one socket per bot, so the slug travels
     // in the URL rather than in every frame. No `?bot=` is the plain
     // single-bot case and the pre-UI default.
@@ -2932,6 +2932,24 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, resolved_shared, browser))
 }
 
+/// The Origin header a trusted reverse proxy forwarded for the browser,
+/// consulted only when the terminal hop's own `Origin` is absent. Route-B
+/// fronting (nginx `proxy_set_header Origin ""`, required by the loopback
+/// guard) blanks the real header, so the proxy carries the browser's value
+/// in `X-Forwarded-Origin` instead. Same rules — and the same
+/// non-guarantee — as `Origin` itself: a hint that a browser tab is on the
+/// other end, never authentication (a local process holding the token can
+/// forge either).
+const FORWARDED_ORIGIN: &str = "x-forwarded-origin";
+
+/// The browser's Origin as the last hop saw it: the connection's own
+/// `Origin`, else the proxy-forwarded one.
+fn browser_origin(headers: &axum::http::HeaderMap) -> Option<&axum::http::HeaderValue> {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .or_else(|| headers.get(FORWARDED_ORIGIN))
+}
+
 /// #3 defense in depth: a browser always sends `Origin` on a WebSocket
 /// handshake; a bare client (curl, a script an agent wrote) need not. The PTY
 /// and the shell-tab switch open a shell outside the Bash sandbox, so they
@@ -2942,8 +2960,7 @@ async fn ws_handler(
 /// approval) rather than one that gets a shell outright. On a loopback bind
 /// `serve_loopback_guard` has already refused any non-loopback Origin.
 fn browser_client(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::ORIGIN)
+    browser_origin(headers)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .is_some_and(|o| !o.is_empty() && o != "null")
@@ -4577,6 +4594,32 @@ mod tests {
         assert!(!with(None));
         assert!(!with(Some("null")));
         assert!(!with(Some("  ")));
+    }
+
+    /// Route-B fronting: nginx blanks the connection's `Origin` (loopback
+    /// guard) and forwards the browser's value in `X-Forwarded-Origin`.
+    /// The forwarded header is the fallback — a real `Origin` wins — and
+    /// the same rules apply: `null` (sandboxed iframe) and blank earn
+    /// nothing.
+    #[test]
+    fn proxied_browser_origin_is_honored_via_forwarded_header() {
+        let with = |o: Option<&str>, f: Option<&str>| {
+            let mut h = axum::http::HeaderMap::new();
+            if let Some(o) = o {
+                h.insert(axum::http::header::ORIGIN, o.parse().unwrap());
+            }
+            if let Some(f) = f {
+                h.insert(FORWARDED_ORIGIN, f.parse().unwrap());
+            }
+            browser_client(&h)
+        };
+        assert!(with(None, Some("http://100.102.113.118:8444")));
+        assert!(!with(None, Some("null")));
+        assert!(!with(None, Some("  ")));
+        assert!(!with(None, None));
+        // The connection's own Origin takes precedence over the forwarded one.
+        assert!(with(Some("http://127.0.0.1:1"), Some("null")));
+        assert!(!with(Some("null"), Some("http://x.example")));
     }
 
     /// so "no token configured" must behave exactly as before.

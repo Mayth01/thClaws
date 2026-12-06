@@ -121,6 +121,12 @@ export function PlanSidebar({
         });
       }
     });
+    // Plan + mode are push-only broadcasts otherwise: a page that mounted
+    // after the last broadcast (refresh, WS reconnect, bot switch into a
+    // previously hidden tree) would never learn a plan is waiting — the
+    // agent loop then waits on an approval it can never receive (#245).
+    // Server replies with the same frames this handler already parses.
+    send({ type: "plan_status" });
     return () => {
       if (replanTimer) clearTimeout(replanTimer);
       unsub();
@@ -310,7 +316,7 @@ export function PlanSidebar({
             <button
               type="button"
               onClick={() => {
-                send({ type: "plan_cancel" });
+                send({ type: "plan_cancel", plan_id: plan.id });
                 setStalled(null);
               }}
               className="px-2 py-0.5 rounded transition-colors"
@@ -336,7 +342,7 @@ export function PlanSidebar({
         >
           <button
             type="button"
-            onClick={() => send({ type: "plan_approve" })}
+            onClick={() => send({ type: "plan_approve", plan_id: plan.id })}
             className="flex-1 px-2 py-1 rounded text-xs font-medium transition-colors"
             style={{
               background: "var(--accent)",
@@ -350,7 +356,7 @@ export function PlanSidebar({
           </button>
           <button
             type="button"
-            onClick={() => send({ type: "plan_cancel" })}
+            onClick={() => send({ type: "plan_cancel", plan_id: plan.id })}
             className="px-2 py-1 rounded text-xs transition-colors"
             style={{
               background: "transparent",
@@ -504,7 +510,7 @@ export function PlanSidebar({
                     </button>
                     <button
                       type="button"
-                      onClick={() => send({ type: "plan_cancel" })}
+                      onClick={() => send({ type: "plan_cancel", plan_id: plan.id })}
                       className="px-2 py-0.5 rounded transition-colors"
                       style={{
                         background: "transparent",

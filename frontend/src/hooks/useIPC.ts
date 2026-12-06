@@ -232,11 +232,30 @@ function connect(conn: BotConn) {
 
 const RECONNECT_MAX_MS = 5000;
 
+/// Plan-panel frames survive a CLOSED socket. On mobile the tab is
+/// backgrounded mid-review for seconds at a time; dropping the tap there
+/// wedges the agent loop forever — it waits on an approval that never
+/// arrives, with no timeout (#245). Stale frames are safe: approve is
+/// guarded by `has_unfinished_plan`, and approve/cancel carry a `plan_id`
+/// the server matches against the current slot.
+const PLAN_FRAMES = new Set([
+  "plan_approve",
+  "plan_cancel",
+  "plan_retry_step",
+  "plan_skip_step",
+  "plan_stalled_continue",
+  "plan_status",
+]);
+
 function rawSend(conn: BotConn, msg: IPCMessage) {
   const ws = conn.ws;
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+    conn.queue.push(msg);
+  } else if (typeof msg.type === "string" && PLAN_FRAMES.has(msg.type)) {
+    // Closed (mobile backgrounding) — queue instead of dropping; the
+    // flush on the next open replays it.
     conn.queue.push(msg);
   } else {
     console.warn("[ipc] ws not open, dropped:", msg);

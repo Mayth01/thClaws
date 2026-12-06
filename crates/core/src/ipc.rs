@@ -1086,6 +1086,13 @@ fn multiuser_refusal_frame(ty: &str, msg: &Value, reason: &str) -> String {
         "shell_tab_enabled_set" => serde_json::json!({
             "type": "shell_tab_enabled_result", "enabled": false, "ok": false, "error": reason,
         }),
+        // Typed so TrustBanner can surface the reason. The generic
+        // `ipc_refused` shape is one it ignores, which read exactly like
+        // a lost tap: the button spun forever, nothing was written, and
+        // the prompt re-asked on every refresh (#244).
+        "workspace_trust" => serde_json::json!({
+            "type": "workspace_trust_result", "ok": false, "error": reason,
+        }),
         t if t.starts_with("gui_shell_") => {
             let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
             return shell_reply(id, serde_json::json!({ "error": reason }));
@@ -1199,6 +1206,13 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
             // waits forever. The modal drops ids it already holds.
             for req in ctx.approver.unresolved_requests() {
                 (ctx.dispatch)(req.frame(false).to_string());
+            }
+            // Same replay for plan state (see the plan_status arm): plan +
+            // mode were mutation-only broadcasts, so a remounted App never
+            // learned a plan was awaiting approval and the loop waited
+            // forever on an approval it could never receive (#245).
+            for frame in crate::event_render::plan_snapshot_frames() {
+                (ctx.dispatch)(frame);
             }
             let dispatch = ctx.dispatch.clone();
             crate::desktop_update::listen(
@@ -3910,33 +3924,72 @@ pub fn handle_ipc(msg: Value, ctx: &IpcContext) -> bool {
         }
 
         // ── Plan sidebar (M6.36 SERVE9b — migrated from gui.rs) ─────
+        "plan_status" => {
+            // Ask-for-snapshot (the workspace_trust_status pattern): plan
+            // state is push-only otherwise, so a page that mounted after
+            // the last broadcast — refresh, WS reconnect, a hidden bot
+            // tree re-activating — would never learn a plan was waiting
+            // and the loop would wait forever on an approval it can
+            // never receive (#245).
+            for frame in crate::event_render::plan_snapshot_frames() {
+                (ctx.dispatch)(frame);
+            }
+        }
+
         "plan_approve" => {
             // M6.9 BUG C2 guard preserved: only act if there's an
             // unfinished plan to approve. Stale clicks / malformed IPCs
             // / races otherwise flip mode to Auto with no plan in scope.
             use crate::tools::plan_state::StepStatus;
             let plan = crate::tools::plan_state::get();
-            let has_unfinished_plan = plan
-                .as_ref()
-                .map(|p| p.steps.iter().any(|s| s.status != StepStatus::Done))
-                .unwrap_or(false);
-            if has_unfinished_plan {
-                crate::permissions::set_current_mode_and_broadcast(
-                    crate::permissions::PermissionMode::Auto,
-                );
-                let _ = ctx
-                    .shared
-                    .input_tx
-                    .send(ShellInput::Line("Begin executing the plan.".to_string()));
+            // A queued approve flushed after a reconnect must not approve
+            // a plan it was never shown: when the page names the plan it
+            // approved, a mismatch means the slot moved on — re-sync the
+            // page and ignore. Absent plan_id keeps the prior behavior.
+            let stale = matches!(
+                (plan.as_ref(), msg.get("plan_id").and_then(|v| v.as_str())),
+                (Some(p), Some(id)) if p.id != id
+            );
+            if stale {
+                for frame in crate::event_render::plan_snapshot_frames() {
+                    (ctx.dispatch)(frame);
+                }
+            } else {
+                let has_unfinished_plan = plan
+                    .as_ref()
+                    .map(|p| p.steps.iter().any(|s| s.status != StepStatus::Done))
+                    .unwrap_or(false);
+                if has_unfinished_plan {
+                    crate::permissions::set_current_mode_and_broadcast(
+                        crate::permissions::PermissionMode::Auto,
+                    );
+                    let _ = ctx.shared.input_tx.send(ShellInput::Line(
+                        "Begin executing the plan.".to_string(),
+                    ));
+                }
             }
         }
 
         "plan_cancel" => {
-            // Restore pre-plan mode + clear the plan slot.
-            let restored = crate::permissions::take_pre_plan_mode()
-                .unwrap_or(crate::permissions::PermissionMode::Ask);
-            crate::permissions::set_current_mode_and_broadcast(restored);
-            crate::tools::plan_state::clear();
+            // Same stale-frame guard as plan_approve: a queued cancel
+            // flushed after the model re-planned must not kill the new
+            // plan it was never shown.
+            let plan = crate::tools::plan_state::get();
+            let stale = matches!(
+                (plan.as_ref(), msg.get("plan_id").and_then(|v| v.as_str())),
+                (Some(p), Some(id)) if p.id != id
+            );
+            if stale {
+                for frame in crate::event_render::plan_snapshot_frames() {
+                    (ctx.dispatch)(frame);
+                }
+            } else {
+                // Restore pre-plan mode + clear the plan slot.
+                let restored = crate::permissions::take_pre_plan_mode()
+                    .unwrap_or(crate::permissions::PermissionMode::Ask);
+                crate::permissions::set_current_mode_and_broadcast(restored);
+                crate::tools::plan_state::clear();
+            }
         }
 
         "plan_retry_step" => {
@@ -8943,10 +8996,12 @@ mod tests {
         assert!(input_rx.try_recv().is_err(), "nothing reached the worker");
         let frames = dispatched.lock().unwrap();
         assert_eq!(frames.len(), 2);
-        assert!(
-            frames.iter().all(|f| f.contains("ipc_refused")),
-            "{frames:?}"
-        );
+        // workspace_trust is typed so TrustBanner surfaces the reason
+        // (#244); workspace_trust_apply stays the generic refusal.
+        let trust: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(trust["type"], "workspace_trust_result");
+        assert_eq!(trust["ok"], false);
+        assert!(frames[1].contains("ipc_refused"), "{frames:?}");
     }
 
     /// C2: pod-global arms are refused for a multiuser member; file arms
@@ -8981,6 +9036,18 @@ mod tests {
         .unwrap();
         assert_eq!(frame["type"], "pty_open_result");
         assert_eq!(frame["ok"], false);
+
+        // workspace_trust refusals are typed so TrustBanner surfaces the
+        // reason instead of spinning silently (#244).
+        let frame: Value = serde_json::from_str(&multiuser_refusal_frame(
+            "workspace_trust",
+            &serde_json::json!({}),
+            "A folder is trusted only from a browser tab or the desktop window.",
+        ))
+        .unwrap();
+        assert_eq!(frame["type"], "workspace_trust_result");
+        assert_eq!(frame["ok"], false);
+        assert!(frame["error"].is_string());
     }
 
     /// dev-plan/39 Tier 3: the `gui_shell_approval_respond` IPC arm
