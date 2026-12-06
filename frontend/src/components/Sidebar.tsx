@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { Plus } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
+import { safeId } from "../lib/safeId";
 import { useBranding } from "../hooks/useBranding";
 import { ModelPickerDropdown } from "./ModelPickerDropdown";
 import { KmsCreateModal, type KmsCreateMode } from "./KmsCreateModal";
@@ -102,10 +103,7 @@ function platformConfirm(opts: {
       resolve(window.confirm(`${opts.title}\n\n${opts.message}`));
       return;
     }
-    const id =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `cf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const id = safeId("cf");
     const unsub = subscribe((msg) => {
       if (msg.type === "confirm_result" && msg.id === id) {
         unsub();

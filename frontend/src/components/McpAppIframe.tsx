@@ -63,6 +63,7 @@ import {
   GripHorizontal,
 } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
+import { safeId } from "../lib/safeId";
 import { useTheme } from "../hooks/useTheme";
 
 type ToolResultContent = {
@@ -490,10 +491,7 @@ export function McpAppIframe({
               break;
             }
             const qualifiedName = `${serverPrefix}__${bareName}`;
-            const requestId =
-              typeof crypto?.randomUUID === "function"
-                ? crypto.randomUUID()
-                : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            const requestId = safeId();
             // 60s timeout — generative tools (image2image) routinely
             // run for tens of seconds. Anything longer is a stuck
             // call we should fail loudly rather than wait on.

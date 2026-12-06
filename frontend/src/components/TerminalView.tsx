@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { send, subscribe } from "../hooks/useIPC";
+import { safeId } from "../lib/safeId";
 import { currentBranding } from "../hooks/useBranding";
 import { promptHistory, recordPrompt } from "../hooks/promptHistory";
 import { useTheme } from "../hooks/useTheme";
@@ -144,7 +145,7 @@ export function TerminalView({ active, modalOpen }: Props) {
     } catch {
       return;
     }
-    const id = crypto.randomUUID();
+    const id = safeId();
     droppedUploadIds.current.add(id);
     const safeName = (file.name.split(/[/\\]/).pop() || "file").trim() || "file";
     send({ type: "file_upload", id, path: `_uploads/${safeName}`, data });

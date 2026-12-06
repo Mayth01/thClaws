@@ -28,6 +28,7 @@ import {
   type IngestMode,
 } from "./kmsIngestModes";
 import { assetUrl, workspacePrefix } from "../lib/assetUrl";
+import { safeId } from "../lib/safeId";
 import { parentDir } from "../lib/markdownRoundTrip";
 import { useTheme } from "../hooks/useTheme";
 import { MarkdownEditor } from "./MarkdownEditor";
@@ -77,10 +78,7 @@ function platformConfirm(opts: {
       resolve(window.confirm(`${opts.title}\n\n${opts.message}`));
       return;
     }
-    const id =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `cf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const id = safeId("cf");
     const unsub = subscribe((msg) => {
       if (msg.type === "confirm_result" && msg.id === id) {
         unsub();

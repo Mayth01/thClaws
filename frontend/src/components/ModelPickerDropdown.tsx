@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { send, subscribe } from "../hooks/useIPC";
+import { safeId } from "../lib/safeId";
 import { FusionConfigModal } from "./FusionConfigModal";
 
 /// One model row from the backend's `all_models_list` response.
@@ -90,10 +91,7 @@ export function ModelPickerDropdown({ current, onClose }: Props) {
   //  - A deadline. If no reply comes at all, the panel used to sit on
   //    "Loading models…" for as long as the user cared to look at it.
   useEffect(() => {
-    const requestId =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `mp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const requestId = safeId("mp");
     let settled = false;
     const unsub = subscribe((msg) => {
       if (msg.type !== "all_models_list") return;

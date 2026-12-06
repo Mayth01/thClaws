@@ -5,6 +5,7 @@ import rehypeHighlight from "rehype-highlight";
 import { resolveAssetSrc } from "../lib/fileAsset";
 import { Check, Copy, Loader2, Mic, Paperclip, SendHorizontal, Square, Volume2, VolumeX } from "lucide-react";
 import { basePath, botQuery, send, subscribe } from "../hooks/useIPC";
+import { safeId } from "../lib/safeId";
 import { useBranding } from "../hooks/useBranding";
 import { promptHistory, recordPrompt } from "../hooks/promptHistory";
 import { useTheme } from "../hooks/useTheme";
@@ -413,7 +414,7 @@ export function ChatView({ active, modalOpen }: Props) {
       const previewUrl = `data:${blob.type};base64,${data}`;
       setAttachments((prev) => [
         ...prev,
-        { id: crypto.randomUUID(), mediaType: blob.type, data, previewUrl },
+        { id: safeId(), mediaType: blob.type, data, previewUrl },
       ]);
     } catch {
       // Encoding failure is rare (only if the blob is unreadable);
@@ -441,7 +442,7 @@ export function ChatView({ active, modalOpen }: Props) {
       showAttachmentError(`Couldn't read ${file.name}`);
       return;
     }
-    const id = crypto.randomUUID();
+    const id = safeId();
     droppedUploadIds.current.add(id);
     const safeName =
       (file.name.split(/[/\\]/).pop() || "file").trim() || "file";
