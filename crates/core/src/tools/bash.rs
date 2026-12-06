@@ -2885,8 +2885,9 @@ mod tests {
         std::fs::create_dir_all(&venv).unwrap();
         std::fs::write(venv.join("activate"), "").unwrap();
         let wrapped = maybe_wrap_with_venv("uvicorn main:app --port 8800", dir.path());
-        assert!(wrapped.contains("source"));
-        assert!(wrapped.contains("activate"));
+        // POSIX dot-activate, not `source` (fork S332: harness shell is
+        // /bin/sh — `source` exits 127).
+        assert!(wrapped.contains(". ") && wrapped.contains("bin/activate"));
         assert!(wrapped.contains("uvicorn main:app --port 8800"));
     }
 
