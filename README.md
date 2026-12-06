@@ -1,5 +1,25 @@
 <div align="center">
 
+> ### 📱 Mayth's fork — a phone-first daily driver
+>
+> This is a fork of [**thClaws/thClaws**](https://github.com/thClaws/thClaws) — the original project (below, untouched) gets all the credit, and upstream remains where real development happens. We run our bugs and fixes back upstream as issues.
+>
+> **Why this fork exists:** I build and code from my phone most of the time. Upstream is desktop-first, so this fork carries the changes that make thClaws actually comfortable as a **mobile-first** harness, plus a few ops fixes from running it as a personal 24/7 agent box.
+>
+> **Carried on top of upstream v0.159.0** (branch `upgrade/v0.60.0`):
+>
+> - **Composer, phone rules** — Enter = newline, Shift+Enter = send. The send button is a color signal: **green** = waiting, **red** = streaming with a standing *"hold to stop"* caption; **press-and-hold ~400ms interrupts** (icon morphs to ■). Desktop keeps Esc/Cmd+. as well.
+> - **Mobile agent rail fold** — the desktop 44 px rail hides below 640 px; the same list (order, status dot, crash warning, tap-to-switch) lives as an **Agents** tab in the mobile panel drawer.
+> - **Todos fit the phone** — the embedded todo panel fills the drawer instead of keeping its desktop 260 px column.
+> - **Browser copy fixed** — the per-message copy button used to write to the *server's* clipboard over plain HTTP; it now copies in your browser.
+> - **Ops/harness fixes** — confiner `FS_REFER` handling (EXDEV on cross-directory link/rename), POSIX dot-activate for the `/bin/sh` harness shell, explicit-interpreter passthrough (`python3 -m …` no longer hijacked into a venv), fork team features (pause/resume teammates) carried through the 0.159 re-merge.
+>
+> Nothing here is anti-upstream: anything upstream-relevant gets reported upstream.
+
+---
+
+<div align="center">
+
 # thClaws 🦞
 
 **The open-source agent harness, in your terminal and on your desktop.**
