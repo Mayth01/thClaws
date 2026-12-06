@@ -1309,13 +1309,12 @@ export function ChatView({ active, modalOpen }: Props) {
         return;
       }
     }
-    // Multi-line textarea behaviour:
-    //   Enter           → submit
-    //   Shift+Enter     → newline
-    // The form's onSubmit picks up plain Enter via this synthetic
-    // submit; Shift+Enter falls through to the textarea's default
-    // newline insertion.
-    if (e.key === "Enter" && !e.shiftKey) {
+    // Multi-line textarea behaviour (UNIFIED composer — T1 test build):
+    //   Shift+Enter     → submit
+    //   Enter           → newline
+    // Shift+Enter submits via this synthetic form submit; plain Enter
+    // falls through to the textarea's default newline insertion.
+    if (e.key === "Enter" && e.shiftKey) {
       e.preventDefault();
       e.currentTarget.form?.requestSubmit();
       return;
@@ -2127,35 +2126,56 @@ export function ChatView({ active, modalOpen }: Props) {
             }}
           />
           {streaming && !awaitingUserAnswer ? (
-            // While the agent is generating, the Send button is
-            // disabled anyway — repurpose the slot for a Stop button
-            // that fires shell_cancel. Mirrors the Cmd+. / Esc
-            // hotkeys with a discoverable affordance for users who
-            // don't know the keyboard shortcut yet.
-            <button
-              type="button"
-              onClick={() => send({ type: "shell_cancel" })}
-              className="px-4 py-2 rounded text-sm font-medium transition-colors inline-flex items-center gap-1.5"
-              style={{
-                background: "var(--danger, #c0392b)",
-                color: "#fff",
-                cursor: "pointer",
-              }}
-              title="Stop the agent (Esc / Cmd+. / Ctrl+.)"
-              aria-label="Stop"
-            >
-              <span
-                aria-hidden="true"
+            // Streaming: BOTH controls stay visible side by side —
+            // the interrupt is always one tap away (mobile keyboards
+            // have no Esc), and a typed message can be queued without
+            // interrupting the turn (submit while streaming = mid-turn
+            // injection). Send gates on submitDisabled (text required;
+            // slash-only and attachments take no inject path in v1).
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => send({ type: "shell_cancel" })}
+                className="px-4 py-2 rounded text-sm font-medium transition-colors inline-flex items-center gap-1.5"
                 style={{
-                  display: "inline-block",
-                  width: 10,
-                  height: 10,
-                  background: "#fff",
-                  borderRadius: 1,
+                  background: "var(--danger, #c0392b)",
+                  color: "#fff",
+                  cursor: "pointer",
                 }}
-              />
-              Stop
-            </button>
+                title="Stop the agent (Esc / Cmd+. / Ctrl+.)"
+                aria-label="Stop"
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    display: "inline-block",
+                    width: 10,
+                    height: 10,
+                    background: "#fff",
+                    borderRadius: 1,
+                  }}
+                />
+                Stop
+              </button>
+              <button
+                type="submit"
+                disabled={submitDisabled}
+                className="px-4 py-2 rounded text-sm font-medium transition-colors"
+                style={{
+                  background: submitDisabled
+                    ? "var(--bg-tertiary)"
+                    : "var(--accent)",
+                  color: submitDisabled
+                    ? "var(--text-secondary)"
+                    : "var(--accent-fg)",
+                  cursor: submitDisabled ? "not-allowed" : "pointer",
+                }}
+                title="Queue this message — the agent folds it in at the next tool boundary without stopping"
+                aria-label="Queue send"
+              >
+                Send
+              </button>
+            </div>
           ) : (
             <button
               type="submit"
