@@ -3,7 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { resolveAssetSrc } from "../lib/fileAsset";
-import { Check, Copy, Loader2, Mic, Paperclip, Volume2, VolumeX } from "lucide-react";
+import { Check, Copy, Loader2, Mic, Paperclip, SendHorizontal, Square, Volume2, VolumeX } from "lucide-react";
 import { basePath, botQuery, send, subscribe } from "../hooks/useIPC";
 import { useBranding } from "../hooks/useBranding";
 import { promptHistory, recordPrompt } from "../hooks/promptHistory";
@@ -309,16 +309,6 @@ export function ChatView({ active, modalOpen }: Props) {
   const holdTimerRef = useRef<number | null>(null);
   const holdFiredRef = useRef(false);
   const [holdActive, setHoldActive] = useState(false);
-  // One-time discoverability hint: shown on streaming turns until the
-  // first successful hold, then remembered (private windows: shows every
-  // time — harmless).
-  const [holdHintUsed, setHoldHintUsed] = useState(() => {
-    try {
-      return window.localStorage.getItem("thclaws.holdHint") === "1";
-    } catch {
-      return false;
-    }
-  });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   // IDs of drag-drop `file_upload` requests in flight, so the shared
@@ -371,7 +361,24 @@ export function ChatView({ active, modalOpen }: Props) {
 
   const copyMessage = useCallback((msg: ChatMessage, index: number) => {
     if (!msg.content) return;
-    send({ type: "clipboard_write", text: msg.content });
+    if (typeof window !== "undefined" && window.ipc) {
+      // Desktop webview: the wry bridge writes the CLIENT clipboard.
+      send({ type: "clipboard_write", text: msg.content });
+    } else {
+      // Browser (S446 sibling, S515: the button ALWAYS took the IPC path,
+      // so over :8444 the text landed on the SERVER's clipboard while the
+      // UI showed ✓). navigator.clipboard needs a secure context — plain
+      // HTTP :8444 doesn't have one — so: hidden-textarea execCommand
+      // copy, deprecated but the only user-side clipboard write on HTTP.
+      const ta = document.createElement("textarea");
+      ta.value = msg.content;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
     setCopiedMessageIndex(index);
     if (copiedTimerRef.current !== null) {
       window.clearTimeout(copiedTimerRef.current);
@@ -1376,14 +1383,6 @@ export function ChatView({ active, modalOpen }: Props) {
         navigator.vibrate(20); // tactile "stopped" tick (Android; no-op elsewhere)
       }
       send({ type: "shell_cancel" });
-      if (!holdHintUsed) {
-        setHoldHintUsed(true);
-        try {
-          window.localStorage.setItem("thclaws.holdHint", "1");
-        } catch {
-          /* private window — hint just shows again next turn */
-        }
-      }
     }, HOLD_MS);
   };
 
@@ -2179,23 +2178,18 @@ export function ChatView({ active, modalOpen }: Props) {
             }}
           />
           {streaming && !awaitingUserAnswer ? (
-            // Streaming: ONE button, two gestures (T1 ruling — single ➤,
-            // hold = stop). Quick tap = queue-send (submit while streaming
-            // = mid-turn injection); press ≥400ms = interrupt, button
-            // morphs to Stop while held. Desktop keeps Esc / Cmd+. /
-            // Ctrl+. too. The button is deliberately never `disabled`
-            // while streaming — a disabled button swallows pointer
-            // events, which would kill hold-to-stop; the empty-input tap
-            // is suppressed in the click-capture handler instead.
-            <>
-              {!holdHintUsed && (
-                <span
-                  className="text-[10px] shrink-0"
-                  style={{ color: "var(--text-secondary)", opacity: 0.7 }}
-                >
-                  hold to stop
-                </span>
-              )}
+            // Streaming: RED button, color-as-signal (T1 ruling v2 —
+            // Mayth: green = waiting for send, red = streaming, caption
+            // while red). Arrowhead icon; quick tap still queues a typed
+            // message; press ≥400ms interrupts (icon morphs to ■, slight
+            // darken). The "hold to stop" caption lives UNDER the button
+            // as a standing affordance — no one-time hint, always visible
+            // while red. Desktop keeps Esc / Cmd+. / Ctrl+. too. The
+            // button is deliberately never `disabled` while streaming —
+            // a disabled button swallows pointer events, which would kill
+            // hold-to-stop; the empty-input tap is suppressed in the
+            // click-capture handler instead.
+            <div className="flex flex-col items-center gap-0.5 shrink-0">
               <button
                 type="submit"
                 onPointerDown={onSendPointerDown}
@@ -2219,19 +2213,12 @@ export function ChatView({ active, modalOpen }: Props) {
                   }
                 }}
                 onContextMenu={(e) => e.preventDefault()}
-                className="px-4 py-2 rounded text-sm font-medium transition-colors"
+                className="p-2.5 rounded-full transition-colors inline-flex items-center justify-center"
                 style={{
-                  background: holdActive
-                    ? "var(--danger, #c0392b)"
-                    : submitDisabled
-                      ? "var(--bg-tertiary)"
-                      : "var(--accent)",
-                  color: holdActive
-                    ? "#fff"
-                    : submitDisabled
-                      ? "var(--text-secondary)"
-                      : "var(--accent-fg)",
+                  background: "var(--danger, #c0392b)",
+                  color: "#fff",
                   cursor: "pointer",
+                  filter: holdActive ? "brightness(0.8)" : "none",
                   userSelect: "none",
                   WebkitTouchCallout: "none",
                   touchAction: "manipulation",
@@ -2243,25 +2230,37 @@ export function ChatView({ active, modalOpen }: Props) {
                 }
                 aria-label="Send (hold to stop)"
               >
-                {holdActive ? "Stop" : "Send"}
+                {holdActive ? (
+                  <Square size={15} fill="currentColor" />
+                ) : (
+                  <SendHorizontal size={18} />
+                )}
               </button>
-            </>
+              <span
+                className="text-[9px] leading-none"
+                style={{ color: "var(--text-secondary)", opacity: 0.8 }}
+              >
+                hold to stop
+              </span>
+            </div>
           ) : (
+            // Idle: GREEN arrowhead = waiting for send (dimmed when there
+            // is nothing to send yet).
             <button
               type="submit"
               disabled={submitDisabled}
-              className="px-4 py-2 rounded text-sm font-medium transition-colors"
+              className="p-2.5 rounded-full transition-colors inline-flex items-center justify-center shrink-0"
               style={{
                 background: submitDisabled
                   ? "var(--bg-tertiary)"
-                  : "var(--accent)",
-                color: submitDisabled
-                  ? "var(--text-secondary)"
-                  : "var(--accent-fg)",
+                  : "var(--success, #6cc070)",
+                color: submitDisabled ? "var(--text-secondary)" : "#fff",
                 cursor: submitDisabled ? "not-allowed" : "pointer",
               }}
+              aria-label={awaitingUserAnswer ? "Reply" : "Send"}
+              title="Send (Enter = newline · Shift+Enter = send)"
             >
-              {awaitingUserAnswer ? "Reply" : "Send"}
+              <SendHorizontal size={18} />
             </button>
           )}
         </div>
