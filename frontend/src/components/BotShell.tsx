@@ -12,6 +12,7 @@ import {
 } from "../hooks/useIPC";
 import { BotRail, type BotStatus } from "./BotRail";
 import { HostPanel } from "./HostPanel";
+import { BotWorkspaceProvider } from "../hooks/useBotWorkspace";
 
 // dev-plan/59 §6.3: the workspace shell.
 //
@@ -37,6 +38,11 @@ type BotRow = {
 const POLL_MS = 4000;
 /** Rail width, mirrored into CSS so `App`'s fixed root can offset by it. */
 const RAIL_W = "44px";
+/** Same breakpoint `MobilePanelDrawer` uses (`sm:hidden`): below it the
+    rail is re-homed into the drawer's Agents tab (T1 rail fold), so the
+    rail must vanish AND the offset must go to zero — otherwise chat is
+    indented by 44px for an invisible strip. */
+const WIDE_MQ = "(min-width: 640px)";
 /** Remembered per workspace so a reload lands on the bot you were using. */
 const LAST_BOT_KEY = "thclaws.lastBot";
 
@@ -66,6 +72,17 @@ export function BotShell() {
   >({});
   const [hostOpen, setHostOpen] = useState(false);
   const [needsApproval, setNeedsApproval] = useState<string | null>(null);
+  // Track the drawer breakpoint so the rail (desktop supervisor) and the
+  // drawer's Agents tab (mobile) never render at the same time.
+  const [isWide, setIsWide] = useState(
+    () => typeof window === "undefined" || window.matchMedia(WIDE_MQ).matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(WIDE_MQ);
+    const onChange = (e: MediaQueryListEvent) => setIsWide(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   // Read by the `subscribeAny` listener, which is registered once and must
   // not re-subscribe on every switch.
   const activeRef = useRef<string | null>(null);
@@ -172,11 +189,12 @@ export function BotShell() {
   }, []);
 
   // The rail is `fixed`, and so is `App`'s root (deliberately — issue #168),
-  // so the offset travels through CSS rather than through layout.
+  // so the offset travels through CSS rather than through layout. On mobile
+  // (<640px) the rail is re-homed into the drawer, so the offset is zero.
   useEffect(() => {
-    const show = Array.isArray(bots) && bots.length > 0;
+    const show = Array.isArray(bots) && bots.length > 0 && isWide;
     document.documentElement.style.setProperty("--rail-w", show ? RAIL_W : "0px");
-  }, [bots]);
+  }, [bots, isWide]);
 
   const select = useCallback((slug: string) => {
     if (typeof window !== "undefined" && window.ipc) {
@@ -211,13 +229,17 @@ export function BotShell() {
   }));
 
   return (
-    <>
-      <BotRail
-        bots={rows}
-        active={active}
-        onSelect={select}
-        onOpenHost={() => setHostOpen(true)}
-      />
+    <BotWorkspaceProvider
+      value={{ bots: rows, active, select, openHost: () => setHostOpen(true) }}
+    >
+      {isWide && (
+        <BotRail
+          bots={rows}
+          active={active}
+          onSelect={select}
+          onOpenHost={() => setHostOpen(true)}
+        />
+      )}
       {needsApproval && (
         <button
           onClick={() => select(needsApproval)}
@@ -240,6 +262,6 @@ export function BotShell() {
           onChanged={isWry ? async () => send({ type: "bots_list" }) : reload}
         />
       )}
-    </>
+    </BotWorkspaceProvider>
   );
 }

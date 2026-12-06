@@ -301,6 +301,24 @@ export function ChatView({ active, modalOpen }: Props) {
   // into promptHistory(). savedDraft restores the draft on Down past the newest.
   const histIndexRef = useRef(-1);
   const savedDraftRef = useRef("");
+  // Hold-to-stop on the streaming Send button (T1 composer ruling):
+  // press ≥400ms = interrupt, quick tap = queue-send. The timer lives in
+  // a ref (no re-render per event); `holdActive` drives the visual morph;
+  // `holdFiredRef` suppresses the click that browsers still fire after a
+  // long-press so hold doesn't ALSO queue the draft.
+  const holdTimerRef = useRef<number | null>(null);
+  const holdFiredRef = useRef(false);
+  const [holdActive, setHoldActive] = useState(false);
+  // One-time discoverability hint: shown on streaming turns until the
+  // first successful hold, then remembered (private windows: shows every
+  // time — harmless).
+  const [holdHintUsed, setHoldHintUsed] = useState(() => {
+    try {
+      return window.localStorage.getItem("thclaws.holdHint") === "1";
+    } catch {
+      return false;
+    }
+  });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
   // IDs of drag-drop `file_upload` requests in flight, so the shared
@@ -1334,6 +1352,41 @@ export function ChatView({ active, modalOpen }: Props) {
     }
   };
 
+  // Hold-to-stop (T1): pointer timers work identically for touch and
+  // mouse — virtual keyboards don't report hold duration for Enter, but
+  // a pressed pointer is a pressed pointer. 400ms is comfortably above
+  // accidental-tap range and below slow-tap annoyance.
+  const HOLD_MS = 400;
+  const cancelHold = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    setHoldActive(false);
+  };
+  const onSendPointerDown = (e: React.PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    holdFiredRef.current = false;
+    setHoldActive(true);
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      holdFiredRef.current = true;
+      setHoldActive(false);
+      if (typeof navigator !== "undefined" && navigator.vibrate) {
+        navigator.vibrate(20); // tactile "stopped" tick (Android; no-op elsewhere)
+      }
+      send({ type: "shell_cancel" });
+      if (!holdHintUsed) {
+        setHoldHintUsed(true);
+        try {
+          window.localStorage.setItem("thclaws.holdHint", "1");
+        } catch {
+          /* private window — hint just shows again next turn */
+        }
+      }
+    }, HOLD_MS);
+  };
+
   // Auto-grow the textarea up to ~6 lines, then let it scroll. Resets
   // to one row when the input is cleared (after Send / on attachment
   // submit) so the composer doesn't stay tall after a multi-line reply.
@@ -2126,56 +2179,73 @@ export function ChatView({ active, modalOpen }: Props) {
             }}
           />
           {streaming && !awaitingUserAnswer ? (
-            // Streaming: BOTH controls stay visible side by side —
-            // the interrupt is always one tap away (mobile keyboards
-            // have no Esc), and a typed message can be queued without
-            // interrupting the turn (submit while streaming = mid-turn
-            // injection). Send gates on submitDisabled (text required;
-            // slash-only and attachments take no inject path in v1).
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => send({ type: "shell_cancel" })}
-                className="px-4 py-2 rounded text-sm font-medium transition-colors inline-flex items-center gap-1.5"
-                style={{
-                  background: "var(--danger, #c0392b)",
-                  color: "#fff",
-                  cursor: "pointer",
-                }}
-                title="Stop the agent (Esc / Cmd+. / Ctrl+.)"
-                aria-label="Stop"
-              >
+            // Streaming: ONE button, two gestures (T1 ruling — single ➤,
+            // hold = stop). Quick tap = queue-send (submit while streaming
+            // = mid-turn injection); press ≥400ms = interrupt, button
+            // morphs to Stop while held. Desktop keeps Esc / Cmd+. /
+            // Ctrl+. too. The button is deliberately never `disabled`
+            // while streaming — a disabled button swallows pointer
+            // events, which would kill hold-to-stop; the empty-input tap
+            // is suppressed in the click-capture handler instead.
+            <>
+              {!holdHintUsed && (
                 <span
-                  aria-hidden="true"
-                  style={{
-                    display: "inline-block",
-                    width: 10,
-                    height: 10,
-                    background: "#fff",
-                    borderRadius: 1,
-                  }}
-                />
-                Stop
-              </button>
+                  className="text-[10px] shrink-0"
+                  style={{ color: "var(--text-secondary)", opacity: 0.7 }}
+                >
+                  hold to stop
+                </span>
+              )}
               <button
                 type="submit"
-                disabled={submitDisabled}
+                onPointerDown={onSendPointerDown}
+                onPointerUp={cancelHold}
+                onPointerCancel={cancelHold}
+                onPointerLeave={cancelHold}
+                onClickCapture={(e) => {
+                  if (holdFiredRef.current) {
+                    // The long-press already interrupted; browsers still
+                    // fire a click on release — swallow it so the stop
+                    // doesn't ALSO queue the draft.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    holdFiredRef.current = false;
+                    return;
+                  }
+                  if (submitDisabled) {
+                    // Mirror the disabled-button no-op without actually
+                    // being disabled (see above).
+                    e.preventDefault();
+                  }
+                }}
+                onContextMenu={(e) => e.preventDefault()}
                 className="px-4 py-2 rounded text-sm font-medium transition-colors"
                 style={{
-                  background: submitDisabled
-                    ? "var(--bg-tertiary)"
-                    : "var(--accent)",
-                  color: submitDisabled
-                    ? "var(--text-secondary)"
-                    : "var(--accent-fg)",
-                  cursor: submitDisabled ? "not-allowed" : "pointer",
+                  background: holdActive
+                    ? "var(--danger, #c0392b)"
+                    : submitDisabled
+                      ? "var(--bg-tertiary)"
+                      : "var(--accent)",
+                  color: holdActive
+                    ? "#fff"
+                    : submitDisabled
+                      ? "var(--text-secondary)"
+                      : "var(--accent-fg)",
+                  cursor: "pointer",
+                  userSelect: "none",
+                  WebkitTouchCallout: "none",
+                  touchAction: "manipulation",
                 }}
-                title="Queue this message — the agent folds it in at the next tool boundary without stopping"
-                aria-label="Queue send"
+                title={
+                  holdActive
+                    ? "Release to stop the agent"
+                    : "Send — hold to stop the agent (Esc / Cmd+. / Ctrl+. work too)"
+                }
+                aria-label="Send (hold to stop)"
               >
-                Send
+                {holdActive ? "Stop" : "Send"}
               </button>
-            </div>
+            </>
           ) : (
             <button
               type="submit"

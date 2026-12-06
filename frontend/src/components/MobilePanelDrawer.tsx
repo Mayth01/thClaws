@@ -4,17 +4,21 @@ import { TodoSidebar } from "./TodoSidebar";
 import { PlanSidebar } from "./PlanSidebar";
 import { ResearchSidebar } from "./ResearchSidebar";
 import { GoalSidebar } from "./GoalSidebar";
+import { AgentsSidebar } from "./AgentsSidebar";
+import { useBotWorkspace } from "../hooks/useBotWorkspace";
 
-/// Mobile-only pull-down drawer for the four right-edge panels (Goal /
+/// Mobile-only pull-down drawer for the right-edge panels (Goal /
 /// Todo / Plan / Research) that on desktop render as fixed 240-300px
-/// columns next to Chat. A phone screen is tall, not wide — a side
-/// column there just squeezes Chat into a sliver — so on mobile these
-/// four instead live here: a slim always-visible tab strip directly
-/// under the top tab bar, draggable down to reveal (default 50% of the
-/// screen height, expandable to 85% — never the full screen, so Chat
-/// stays reachable underneath) and up to hide.
+/// columns next to Chat — plus, since T1, the Agents list (the mobile
+/// re-homing of the desktop rail; hidden ≥640px where the rail lives).
+/// A phone screen is tall, not wide — a side column there just
+/// squeezes Chat into a sliver — so on mobile these instead live here:
+/// a slim always-visible tab strip directly under the top tab bar,
+/// draggable down to reveal (default 50% of the screen height,
+/// expandable to 85% — never the full screen, so Chat stays reachable
+/// underneath) and up to hide.
 ///
-/// All four panels stay mounted at all times (just height-collapsed
+/// All panels stay mounted at all times (just height-collapsed
 /// when closed) so their IPC subscriptions (`chat_todo_update` etc.)
 /// keep listening — that's what lets a fresh update auto pull the
 /// drawer open even while it's closed. Each panel is the same
@@ -22,7 +26,7 @@ import { GoalSidebar } from "./GoalSidebar";
 /// TodoSidebar/PlanSidebar/ResearchSidebar/GoalSidebar) — same data
 /// logic, no chrome duplication.
 
-type PanelId = "todos" | "plan" | "research" | "goal";
+type PanelId = "todos" | "plan" | "research" | "goal" | "agents";
 
 const PANELS: { id: PanelId; label: string }[] = [
   { id: "todos", label: "Todos" },
@@ -56,6 +60,10 @@ export function MobilePanelDrawer() {
   // the drawer was already open — a small dot on their tab instead of
   // yanking focus away from whatever the user is currently reading.
   const [unseen, setUnseen] = useState<Set<PanelId>>(new Set());
+  // The Agents tab exists only in a workspace host (desktop keeps the
+  // rail there — same data, different surface).
+  const ws = useBotWorkspace();
+  const tabs = ws ? [...PANELS, { id: "agents" as PanelId, label: "Agents" }] : PANELS;
 
   const contentRef = useRef<HTMLDivElement>(null);
   const dragging = useRef<{ startY: number; startHeight: number } | null>(null);
@@ -150,7 +158,7 @@ export function MobilePanelDrawer() {
           />
         </button>
         <div className="flex items-center gap-1 overflow-x-auto">
-          {PANELS.map((p) => (
+          {tabs.map((p) => (
             <button
               key={p.id}
               type="button"
@@ -206,6 +214,9 @@ export function MobilePanelDrawer() {
         </div>
         <div style={{ height: "100%", display: activeTab === "goal" ? "block" : "none" }}>
           <GoalSidebar embedded onUpdate={onPanelUpdate("goal")} />
+        </div>
+        <div style={{ height: "100%", display: activeTab === "agents" ? "block" : "none" }}>
+          <AgentsSidebar onClose={() => setHeightPct(CLOSED)} />
         </div>
       </div>
     </div>

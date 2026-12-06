@@ -130,7 +130,11 @@ export function TodoSidebar({
     <div
       className={embedded ? "flex flex-col h-full" : "flex flex-col shrink-0 border-l"}
       style={{
-        width: "260px",
+        // Embedded (mobile drawer): fill the drawer — the fixed 260px
+        // desktop column cramped the status footer on a phone (T1:
+        // "todos status size not fit"; the other three sidebars already
+        // drop their width in embedded mode — this was the last one).
+        width: embedded ? "100%" : "260px",
         background: "var(--bg-secondary)",
         borderColor: "var(--border)",
       }}
