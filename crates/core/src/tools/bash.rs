@@ -204,7 +204,8 @@ impl Tool for BashTool {
             Some(ref srv) => {
                 let venv_activate = resolved_cwd.join(".venv/bin/activate");
                 if venv_activate.exists() {
-                    format!("source {} && {}", venv_activate.display(), srv)
+                    // POSIX dot, not bashism `source` — harness shell is /bin/sh (fork S332).
+                    format!(". {} && {}", venv_activate.display(), srv)
                 } else {
                     srv.clone()
                 }
@@ -660,20 +661,28 @@ fn maybe_wrap_with_venv(cmd: &str, cwd: &std::path::Path) -> String {
     if !needs_venv(cmd) {
         return cmd.to_string();
     }
+    // Explicit-interpreter invocation (`python3 -m pytest`, `python -m uvicorn`)
+    // — the user picked the interpreter; don't hijack it with activation.
+    // (Fork S335: upstream reverts this and wraps `-m` calls into a venv.)
+    if cmd.contains(" -m ") {
+        return cmd.to_string();
+    }
     // Already inside a venv (e.g. the command itself sources activate)?
     if cmd.contains("activate") || cmd.contains("venv/bin/") || cmd.contains(".venv/bin/") {
         return cmd.to_string();
     }
     let venv_dir = cwd.join(".venv");
     if venv_dir.join("bin/activate").exists() {
-        // venv exists but isn't activated — activate it.
+        // venv exists but isn't activated — activate it. `.` (POSIX) not
+        // `source` (bashism): the harness shell is /bin/sh — `source`
+        // exits 127 (fork S332: pytest/docker compose exit 127).
         eprintln!("\x1b[33m[auto-activating .venv before pip]\x1b[0m");
-        format!("source {}/bin/activate && {}", venv_dir.display(), cmd)
+        format!(". {}/bin/activate && {}", venv_dir.display(), cmd)
     } else {
         // No venv at all — create + activate.
         eprintln!("\x1b[33m[creating .venv and activating before pip]\x1b[0m");
         format!(
-            "python3 -m venv {} && source {}/bin/activate && {}",
+            "python3 -m venv {} && . {}/bin/activate && {}",
             venv_dir.display(),
             venv_dir.display(),
             cmd
@@ -2792,7 +2801,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let wrapped = maybe_wrap_with_venv("pip install fastapi", dir.path());
         assert!(wrapped.contains("python3 -m venv"));
-        assert!(wrapped.contains("source"));
+        assert!(
+            wrapped.contains("bin/activate") && !wrapped.contains("source"),
+            "must activate via POSIX dot — bashism `source` 127s under /bin/sh (fork S332): {wrapped}"
+        );
         assert!(wrapped.contains("pip install fastapi"));
     }
 
@@ -2807,8 +2819,16 @@ mod tests {
             !wrapped.contains("python3 -m venv"),
             "should not recreate venv"
         );
-        assert!(wrapped.contains("source"));
-        assert!(wrapped.contains("activate"));
+        assert!(wrapped.contains(". ") && wrapped.contains("bin/activate"));
+        assert!(!wrapped.contains("source"));
+    }
+
+    #[test]
+    fn venv_wrap_skips_explicit_interpreter() {
+        // Fork S335: `python3 -m pytest` names the interpreter — never wrap.
+        let dir = tempdir().unwrap();
+        let wrapped = maybe_wrap_with_venv("python3 -m pytest tests/", dir.path());
+        assert_eq!(wrapped, "python3 -m pytest tests/", "must not wrap -m calls");
     }
 
     #[test]

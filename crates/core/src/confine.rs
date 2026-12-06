@@ -796,6 +796,12 @@ mod linux {
     const FS_MAKE_FIFO: u64 = 1 << 10;
     const FS_MAKE_BLOCK: u64 = 1 << 11;
     const FS_MAKE_SYM: u64 = 1 << 12;
+    // S513: without REFER in the HANDLED set, link(2)/rename(2) across two
+    // GRANTED directories answer EXDEV — cargo test (rmeta .o linking between
+    // incremental session dirs) dies with "Invalid cross-device link" inside
+    // the confiner. REFER needs ABI v2+; older kernels simply won't enforce
+    // it as handled (best-effort), which keeps confinement working.
+    const FS_REFER: u64 = 1 << 13;
     const WRITE_ACCESS: u64 = FS_WRITE_FILE
         | FS_REMOVE_DIR
         | FS_REMOVE_FILE
@@ -805,7 +811,8 @@ mod linux {
         | FS_MAKE_SOCK
         | FS_MAKE_FIFO
         | FS_MAKE_BLOCK
-        | FS_MAKE_SYM;
+        | FS_MAKE_SYM
+        | FS_REFER;
     // Read/exec bits for the multiuser read-mask (dev-plan/45). Handling
     // these makes every unlisted path unreadable — including `/proc`
     // (same-uid `/proc/<pid>/environ` credential exfil) and co-tenants'
