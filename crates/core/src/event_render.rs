@@ -350,6 +350,11 @@ fn permission_mode_str(mode: &crate::permissions::PermissionMode) -> &'static st
 
 /// Pure core of [`plan_snapshot_frames`], so the frame shapes stay
 /// testable without touching the process-global plan slot / mode slot.
+///
+/// Both frames carry `"replay": true` — the frontend must treat a
+/// snapshot as re-displayed state, never as a live event: PlanSidebar
+/// pops the mobile drawer open on live plan frames, and a snapshot of
+/// a plan the user already ✕'d must not yank it back open.
 fn plan_snapshot_frames_for(
     plan: Option<&crate::tools::plan_state::Plan>,
     mode: Option<crate::permissions::PermissionMode>,
@@ -357,12 +362,14 @@ fn plan_snapshot_frames_for(
     let mut out = vec![serde_json::json!({
         "type": "chat_plan_update",
         "plan": plan,
+        "replay": true,
     })
     .to_string()];
     if let Some(mode) = mode {
         out.push(serde_json::json!({
             "type": "chat_permission_mode",
             "mode": permission_mode_str(&mode),
+            "replay": true,
         })
         .to_string());
     }
@@ -907,8 +914,10 @@ mod chat_render_tests {
         assert_eq!(a["type"], "chat_plan_update");
         assert_eq!(a["plan"]["id"], "plan-test");
         assert_eq!(a["plan"]["steps"][0]["status"], "todo");
+        assert_eq!(a["replay"], true, "snapshots must be marked as replays");
         assert_eq!(b["type"], "chat_permission_mode");
         assert_eq!(b["mode"], "plan");
+        assert_eq!(b["replay"], true);
 
         // No plan, mode never set: just the null-plan frame. `null` is
         // what a live `PlanUpdate(None)` clear emits, so the frontend

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, X } from "lucide-react";
 import { send, subscribe } from "../hooks/useIPC";
 
@@ -42,6 +42,30 @@ const STATUS_COLOR: Record<StepStatus, string> = {
   failed: "var(--danger, #e06c75)",
 };
 
+// Dismissal persistence (✕ on the plan panel). Keyed by plan id: the
+// panel stays hidden for THAT plan across refresh/reconnect, and a
+// different plan id opens it again. localStorage, not module state —
+// module state dies with the page, which is exactly the reload this
+// has to survive.
+const DISMISS_KEY = "thclaws_plan_dismissed_id";
+
+function storedDismissedPlanId(): string | null {
+  try {
+    return localStorage.getItem(DISMISS_KEY);
+  } catch {
+    return null; // private mode — dismissal is per-page-session only
+  }
+}
+
+function persistDismissal(id: string | null) {
+  try {
+    if (id) localStorage.setItem(DISMISS_KEY, id);
+    else localStorage.removeItem(DISMISS_KEY);
+  } catch {
+    // same as above — degrade to in-memory only
+  }
+}
+
 export function PlanSidebar({
   embedded = false,
   onClose,
@@ -52,10 +76,11 @@ export function PlanSidebar({
   /// chevron state — the drawer owns show/hide there.
   embedded?: boolean;
   /// Embedded mode only: X-button closes the drawer instead of setting
-  /// local `dismissed` state.
+  /// the persisted per-plan dismissal.
   onClose?: () => void;
-  /// Embedded mode only: fires on a fresh plan submission, so the
-  /// drawer can auto pull-down to 50%.
+  /// Embedded mode only: fires on a genuinely NEW plan submission (a
+  /// plan id this page hasn't seen — never replays or step progress),
+  /// so the drawer can auto pull-down to 50%.
   onUpdate?: () => void;
 } = {}) {
   const [plan, setPlan] = useState<Plan | null>(null);
@@ -66,10 +91,16 @@ export function PlanSidebar({
   /// envelope lands so we don't flash the wrong badge.
   const [mode, setMode] = useState<string | null>(null);
   /// User can dismiss the sidebar without clearing the plan; the
-  /// chevron tab on the collapsed edge re-opens it. State is local
-  /// to the component (resets on app restart) — that's intentional
-  /// for M1, the sidebar always opens on the next plan update.
-  const [dismissed, setDismissed] = useState(false);
+  /// chevron tab on the collapsed edge re-opens it. Keyed by plan id
+  /// and persisted: dismissal survives a page refresh / socket
+  /// reconnect for the SAME plan, and a genuinely new submission
+  /// (different id) opens the panel again. Without the key, the ✕
+  /// read as broken — any plan frame (step progress, reconnect
+  /// replay) re-opened what the user had just hidden.
+  const [dismissedId, setDismissedId] = useState<string | null>(
+    storedDismissedPlanId(),
+  );
+  const lastSeenPlanIdRef = useRef<string | null>(null);
   /// Briefly highlight a replan when SubmitPlan replaces an existing
   /// plan (M4.3). Without this, the sidebar steps just shuffle and
   /// the user has to re-read the list to figure out anything changed.
@@ -89,23 +120,51 @@ export function PlanSidebar({
     let replanTimer: ReturnType<typeof setTimeout> | null = null;
     const unsub = subscribe((msg) => {
       if (msg.type === "chat_plan_update") {
+        // `replay: true` = the server re-displaying state (frontend_ready
+        // snapshot / plan_status reply), NOT a live event. Replays update
+        // the data but must never pop the drawer open or un-dismiss the
+        // panel — on mobile the ✕ would otherwise undo itself on every
+        // socket reconnect.
+        const replay = msg.replay === true;
         const next = (msg.plan as Plan | null) ?? null;
         // Replan detection: SubmitPlan generates a fresh plan id
         // each time, so an id change with both sides non-null is a
         // resubmission, not a routine status update.
         setPlan((prev) => {
-          if (prev && next && prev.id !== next.id) {
+          if (!replay && prev && next && prev.id !== next.id) {
             setReplanBadge(true);
             if (replanTimer) clearTimeout(replanTimer);
             replanTimer = setTimeout(() => setReplanBadge(false), 5000);
           }
           return next;
         });
-        // A fresh plan resets dismissal — the sidebar re-opens on
-        // every new submission so the user notices.
         if (next) {
-          setDismissed(false);
-          onUpdate?.();
+          // Only a genuinely NEW submission re-opens the panel: a fresh
+          // plan id the page hasn't seen, arriving as a live frame. Step
+          // progress on the same plan must not pop the drawer, and a
+          // replay of a plan the user already ✕'d must not either —
+          // the drawer owns visibility in embedded mode and would
+          // otherwise snap back open right after every ✕.
+          const isNewSubmission = !replay && lastSeenPlanIdRef.current !== next.id;
+          lastSeenPlanIdRef.current = next.id;
+          if (dismissedId === next.id) {
+            // user hid this exact plan — stay hidden
+          } else {
+            if (dismissedId !== null) {
+              // a different plan is active now — stale dismissal
+              setDismissedId(null);
+              persistDismissal(null);
+            }
+            if (isNewSubmission) {
+              onUpdate?.();
+            }
+          }
+        } else {
+          // Plan cleared — leave dismissal state clean.
+          if (dismissedId !== null) {
+            setDismissedId(null);
+            persistDismissal(null);
+          }
         }
         // Any plan update means progress was made — clear any
         // stale "stuck" banner.
@@ -131,7 +190,7 @@ export function PlanSidebar({
       if (replanTimer) clearTimeout(replanTimer);
       unsub();
     };
-  }, [onUpdate]);
+  }, [onUpdate, dismissedId]);
 
   const counts = useMemo(() => {
     if (!plan) return { done: 0, total: 0 };
@@ -169,11 +228,14 @@ export function PlanSidebar({
 
   // Collapsed: just a chevron tab on the right edge that re-opens.
   // The drawer owns show/hide in embedded mode.
-  if (!embedded && dismissed) {
+  if (!embedded && dismissedId && plan && dismissedId === plan.id) {
     return (
       <button
         type="button"
-        onClick={() => setDismissed(false)}
+        onClick={() => {
+          setDismissedId(null);
+          persistDismissal(null);
+        }}
         className="flex items-center justify-center shrink-0 border-l"
         style={{
           width: "20px",
@@ -255,7 +317,14 @@ export function PlanSidebar({
         </div>
         <button
           type="button"
-          onClick={() => (embedded ? onClose?.() : setDismissed(true))}
+          onClick={() => {
+            if (embedded) {
+              onClose?.();
+            } else if (plan) {
+              setDismissedId(plan.id);
+              persistDismissal(plan.id);
+            }
+          }}
           className="p-0.5 rounded hover:bg-white/10"
           style={{ color: "var(--text-secondary)" }}
           title="Hide sidebar (plan stays active)"
