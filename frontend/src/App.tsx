@@ -64,7 +64,13 @@ import {
 } from "./components/ModelPickerModal";
 import { ContextWarningBanner } from "./components/ContextWarningBanner";
 import { useEditingShortcuts } from "./hooks/useEditingShortcuts";
-import { send, subscribe, type IPCMessage } from "./hooks/useIPC";
+import {
+  send,
+  subscribe,
+  basePath,
+  botQuery,
+  type IPCMessage,
+} from "./hooks/useIPC";
 import { useBranding } from "./hooks/useBranding";
 import { DesktopUpdateBanner } from "./components/DesktopUpdateBanner";
 import { ConfinementBanner } from "./components/ConfinementBanner";
@@ -342,6 +348,11 @@ function StartupModal({
   // situation on some macOS x86 cross-compiled builds where the
   // wry IPC bridge doesn't inject `window.ipc`.
   const [ipcDead, setIpcDead] = useState(false);
+  // Browser mode only: the backend answered 401, i.e. this tab holds no
+  // valid key — usually Android discarded the tab and the restored URL no
+  // longer carries ?token= (fork S518). A different message than the wry
+  // dead-air screen: the fix is reopening the bookmark, not a bridge bug.
+  const [authLost, setAuthLost] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -402,6 +413,17 @@ function StartupModal({
     // indefinite blank screen.
     const deadline = setTimeout(() => {
       if (!gotResponse) setIpcDead(true);
+      // In the browser (--serve) the likeliest cause is auth, not a dead
+      // bridge: the tab lost its token (nothing in sessionStorage, no
+      // ?token= in the restored URL). /bots is the cheapest gated probe —
+      // a 401 there pins this screen to "your session key is gone".
+      if (typeof window !== "undefined" && !window.ipc) {
+        fetch(`${basePath()}bots${botQuery()}`)
+          .then((r) => {
+            if (r.status === 401) setAuthLost(true);
+          })
+          .catch(() => {});
+      }
     }, 3000);
     return () => {
       unsub();
@@ -425,6 +447,62 @@ function StartupModal({
           className="fixed inset-0 flex items-center justify-center"
           style={{ background: "var(--bg-primary)" }}
         />
+      );
+    }
+    if (authLost) {
+      const reentry = `${window.location.origin}${window.location.pathname}?token=`;
+      return (
+        <div
+          className="fixed inset-0 flex items-center justify-center p-6"
+          style={{ background: "var(--bg-primary)", color: "var(--text-primary)" }}
+        >
+          <div
+            className="rounded-lg shadow-2xl p-6 max-w-xl w-full"
+            style={{
+              background: "var(--bg-secondary)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <h2 className="text-sm font-semibold mb-3">Session key lost</h2>
+            <p
+              className="text-xs mb-3"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              The backend rejected this tab (401): its access key is gone —
+              usually because the phone discarded the tab and the restored URL
+              no longer carries <code className="font-mono">?token=</code>.
+              Reopen the page with the key appended.
+            </p>
+            <ol
+              className="text-[11px] list-decimal pl-5 space-y-1 mb-3"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <li>
+                On the server:{" "}
+                <code className="font-mono">source /SINGULARITY/.env</code>
+              </li>
+              <li>
+                Open:{" "}
+                <code className="font-mono break-all">
+                  {reentry}$THCLAWS_SERVE_TOKEN
+                </code>
+              </li>
+            </ol>
+            <button
+              className="px-3 py-1.5 rounded text-xs"
+              style={{
+                background: "var(--accent)",
+                color: "#fff",
+                border: "1px solid var(--accent)",
+              }}
+              onClick={() =>
+                navigator.clipboard?.writeText(reentry).catch(() => {})
+              }
+            >
+              Copy the URL prefix
+            </button>
+          </div>
+        </div>
       );
     }
     // IPC dead-air fallback — diagnostic UI so the user isn't staring
@@ -455,9 +533,11 @@ function StartupModal({
             style={{ color: "var(--text-secondary)" }}
           >
             The frontend loaded, but no reply came back from the Rust side after
-            3 seconds. Usually means the WebView↔Rust IPC bridge failed to
-            initialise — common on older macOS x86 builds or when a dependency
-            is blocked by security software.
+            3 seconds. Inside the desktop shell that usually means the
+            WebView↔Rust IPC bridge failed to initialise — common on older
+            macOS x86 builds or when a dependency is blocked by security
+            software. In a plain browser it means the backend is unreachable
+            or refusing this tab.
           </p>
           <ul
             className="text-[11px] list-disc pl-5 space-y-1 mb-3"
@@ -465,7 +545,11 @@ function StartupModal({
           >
             <li>
               <code className="font-mono">window.ipc</code> available:{" "}
-              <strong>{ipcPresent ? "yes" : "no (this is the problem)"}</strong>
+              <strong>{ipcPresent ? "yes" : "no"}</strong>
+              {!ipcPresent &&
+                ` (in a browser this is normal — see ${
+                  authLost ? "the 401 above" : "the backend status"
+                })`}
             </li>
             <li>
               Platform: <code className="font-mono">{navigator.platform}</code>

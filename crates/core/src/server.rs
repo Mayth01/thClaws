@@ -1884,6 +1884,7 @@ async fn serve_token_gate(State(single_user): State<bool>, req: Request, next: N
         && !public_index(&req)
         && !serve_token_ok(req.headers(), req.uri().query())
         && !cookie_asset_ok(&req)
+        && !cookie_session_ok(&req)
     {
         eprintln!(
             "\x1b[33m[serve] {} rejected: bad or missing bearer\x1b[0m",
@@ -1895,19 +1896,24 @@ async fn serve_token_gate(State(single_user): State<bool>, req: Request, next: N
         }
         return r;
     }
-    // A gui-shell page opened with `?token=` loads its relative assets
-    // (style.css, main.js) without the query. A cookie covers those GETs
-    // only. Cookies are not scoped by port, so any other server on this host
-    // the browser visits receives it: it carries a digest, never the token,
-    // and authorises nothing but gui-shell asset reads.
+    // A page opened with `?token=` mints a persistent digest cookie (fork
+    // S518 outage: Android discards background tabs, sessionStorage dies
+    // with the tab, and the restored page reloads with the token stripped
+    // from its URL — without the cookie the webapp can never reach the
+    // backend again). It covers the gui-shell asset GETs AND the whole serve
+    // gate (`cookie_session_ok`): WS upgrades, /bots, uploads. Still only a
+    // digest — cookies are not scoped by port, so any other server on this
+    // host the browser visits receives it, but it carries no token and a
+    // token rotation invalidates it. Max-Age so it outlives the browser,
+    // which is the point; a stale digest just keeps 401ing until a valid
+    // `?token=` re-mints it.
     let token_in_query = query_token(req.uri().query()).is_some();
     let set_cookie = match (single_user, serve_token()) {
         (true, Some(t))
-            if req.uri().path().starts_with("/gui-shell/")
-                && query_token(req.uri().query()).is_some_and(|q| token_matches(&t, &q)) =>
+            if query_token(req.uri().query()).is_some_and(|q| token_matches(&t, &q)) =>
         {
             Some(format!(
-                "{}={}; HttpOnly; SameSite=Strict; Path=/",
+                "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
                 serve_cookie_name(req.headers()),
                 asset_cookie_value(&t)
             ))
@@ -1971,15 +1977,32 @@ fn cookie_asset_ok(req: &Request) -> bool {
     {
         return false;
     }
-    let want = asset_cookie_value(&t);
-    let name = serve_cookie_name(req.headers());
-    req.headers()
+    cookie_digest_ok(req.headers(), &asset_cookie_value(&t))
+}
+
+/// The same digest cookie as a full session credential for the serve UI
+/// (fork S518). The webapp keeps its token copy in sessionStorage, which an
+/// Android tab discard destroys; the restored page reloads bare and every
+/// bridge request it makes must then ride on the cookie alone — including
+/// the WebSocket upgrade, so no method or path restriction here. Minted by
+/// any `?token=` request in `serve_token_gate`; a wrong digest is just 401.
+fn cookie_session_ok(req: &Request) -> bool {
+    let Some(t) = serve_token() else {
+        return false;
+    };
+    cookie_digest_ok(req.headers(), &asset_cookie_value(&t))
+}
+
+/// Does the request carry the per-port cookie with exactly this digest?
+fn cookie_digest_ok(headers: &axum::http::HeaderMap, want: &str) -> bool {
+    let name = serve_cookie_name(headers);
+    headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|c| c.trim().split_once('='))
-        .any(|(k, v)| k == name && token_matches(&want, v))
+        .any(|(k, v)| k == name && token_matches(want, v))
 }
 
 /// Cookies are scoped by host, not port, so two `--serve` on one machine
@@ -4662,10 +4685,10 @@ mod tests {
         );
         assert!(!serve_token_ok(&bad, None));
 
-        // Cookie form — set after `?token=` so a gui-shell's relative assets
-        // load; named per port so two servers on one host don't collide.
-        // The cookie is a digest and opens gui-shell asset GETs only; it is
-        // never a credential for the API, uploads or a WebSocket.
+        // Cookie form — set after `?token=`; named per port so two servers
+        // on one host don't collide. The cookie is a digest, never the raw
+        // token. It opens gui-shell asset GETs (`cookie_asset_ok`) and, as
+        // the session lane, the whole serve gate (`cookie_session_ok`).
         let digest = asset_cookie_value("s3cret-value");
         assert_ne!(digest, "s3cret-value");
         let req = |method: &str, path: &str, host: &str, cookie: &str, upgrade: bool| {
@@ -4721,6 +4744,53 @@ mod tests {
             "box:8460",
             "thclaws_serve_8460=s3cret-value",
             false
+        )));
+        // The session lane (fork S518): the same digest authorises the whole
+        // serve gate — WS upgrades, /bots, POSTs — so a discarded Android
+        // tab (sessionStorage gone, URL token stripped) still reconnects.
+        assert!(cookie_session_ok(&req(
+            "GET",
+            "/ws",
+            "box:8460",
+            &good,
+            true
+        )));
+        assert!(cookie_session_ok(&req(
+            "POST",
+            "/bots",
+            "box:8460",
+            &good,
+            false
+        )));
+        assert!(cookie_session_ok(&req(
+            "GET",
+            "/api/egress",
+            "box:8460",
+            &good,
+            false
+        )));
+        // Still per-port, digest-only, and exact: another port's name, the
+        // raw token, or a stale digest all fail.
+        assert!(!cookie_session_ok(&req(
+            "GET",
+            "/ws",
+            "box:8470",
+            &good,
+            true
+        )));
+        assert!(!cookie_session_ok(&req(
+            "GET",
+            "/ws",
+            "box:8460",
+            "thclaws_serve_8460=s3cret-value",
+            true
+        )));
+        assert!(!cookie_session_ok(&req(
+            "GET",
+            "/ws",
+            "box:8460",
+            "thclaws_serve_8460=0000",
+            true
         )));
         assert!(public_index(&req("GET", "/", "box:8460", "", false)));
         assert!(!public_index(&req("GET", "/", "box:8460", "", true)));
